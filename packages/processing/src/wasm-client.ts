@@ -1,3 +1,5 @@
+import { fileOutputTargetExtension } from "./output-format";
+export { fileOutputTargetExtension, outputTextFormatHint } from "./output-format";
 // Run the OSS geospatial tools entirely in the browser via WebAssembly - a
 // drop-in alternative to the Python sidecar. `geolibre-wasm/tools` is a superset
 // of `whitebox-wasm/tools`: the same `wbtools_oss` engine (compiled to a WASI
@@ -7,12 +9,27 @@
 // single-threaded execution (use the sidecar for very large data).
 import type { FeatureCollection } from "geojson";
 import { convertGeoTiffToCog } from "./cog-convert";
+import type { RasterData } from "./raster-client";
+import {
+  crsTransform,
+  epsgDefinition,
+  geojsonEpsg,
+  rasterCrsDefinition,
+  rasterEpsg,
+} from "./raster-geo";
 import {
   identifierWords,
   isMultipleWhiteboxDatasetParameter,
   normalizeVectorOutputFormat,
 } from "./sidecar-client";
 import { runWasmToolInBackground } from "./wasm-tool-runner";
+import {
+  MAX_WASM_BINARY_INPUT_BYTES,
+  WasmInputTooLargeError,
+  readBoundedResponseBytes,
+  validateWasmBinaryInput,
+  wasmByteLimitForKind,
+} from "./wasm-input-limits";
 import type {
   RunWhiteboxToolRequest,
   VectorOutputFormat,
@@ -530,29 +547,6 @@ function paramKind(p: WhiteboxToolParameter): string {
   return dataKind;
 }
 
-/**
- * Extension (without the dot) the WASM runner should give a `file_out` file so
- * the tool's own format check passes. Whitebox tools infer a table/report
- * format from the output path's extension, so we honor the extension of the
- * user-chosen output path; when none is present we sniff the intended text
- * format from the parameter's name/description (e.g. an "Output JSON report
- * path."), default a `table` output to CSV, and fall back to an opaque `.dat`.
- *
- * @param param - The output parameter (carries `data_kind`/`schema`).
- * @param requested - The user-chosen output path, if any.
- * @returns A lowercase extension without a leading dot (e.g. `csv`, `json`, `dat`).
- */
-export function fileOutputTargetExtension(
-  param: WhiteboxToolParameter,
-  requested: unknown,
-): string {
-  if (typeof requested === "string") {
-    const match = requested.match(/\.([A-Za-z0-9]+)$/);
-    if (match) return match[1].toLowerCase();
-  }
-  return outputTextFormatHint(param) ?? "dat";
-}
-
 /** A point cloud file extension the WASM runner reads and writes. */
 export type LidarFileExtension = "las" | "laz" | "copc.laz";
 
@@ -598,47 +592,6 @@ export function lidarBytesExtension(bytes: Uint8Array): LidarFileExtension {
     return "copc.laz";
   }
   return (bytes[104] & 0xc0) !== 0 ? "laz" : "las";
-}
-
-/**
- * The text/tabular output format a `file_out` parameter declares through its
- * name, description, or `table` data kind, as a bare extension (`csv`/`html`/
- * `json`/...), or `null` when nothing recognizable is found. Shared by the
- * WASM runner's {@link fileOutputTargetExtension} and the dialog's
- * default-name and download-naming code so the two hint lists cannot drift
- * apart.
- *
- * @param param - The output parameter.
- * @returns A bare extension, or `null` if no text format is implied.
- */
-export function outputTextFormatHint(param: WhiteboxToolParameter): string | null {
-  // An explicit "<ext> recommended" in the description is the tool author's
-  // own guidance and wins over every heuristic below. `excel_to_table`'s
-  // output is `data_kind: "table"` but its writer is the generic vector
-  // format dispatch (same as GeoParquet/GPKG tools), which has no CSV driver
-  // -- defaulting a blank path to ".csv" made the tool reject its own default,
-  // the same failure mode as #1074.
-  // The capture must start with a letter so a decimal in the prose ("a
-  // tolerance of 0.5 recommended") cannot be mistaken for an extension.
-  const recommended = (param.description ?? "").match(/\.([a-z][a-z0-9]*)\s+recommended/i);
-  if (recommended) return recommended[1].toLowerCase();
-  // Split the name into words first: `_` is a word character, so `\bcsv\b`
-  // alone never matches inside `output_csv`.
-  const nameWords = identifierWords(param.name ?? "").join(" ");
-  const hint = `${nameWords} ${param.description ?? ""} ${param.type ?? ""}`;
-  if (/\bcsv\b/i.test(hint)) return "csv";
-  if (/\bhtml\b/i.test(hint)) return "html";
-  if (/\bjson\b/i.test(hint)) return "json";
-  const schema =
-    param.schema && typeof param.schema === "object"
-      ? (param.schema as Record<string, unknown>)
-      : {};
-  const dataset =
-    schema.dataset && typeof schema.dataset === "object"
-      ? (schema.dataset as Record<string, unknown>)
-      : {};
-  const dataKind = String(param.data_kind ?? dataset.kind ?? param.type ?? "").toLowerCase();
-  return dataKind === "table" ? "csv" : null;
 }
 
 function isFeatureCollection(value: unknown): value is FeatureCollection {
@@ -726,6 +679,185 @@ export function prepareGeographicBufferInput(
   };
 }
 
+/** Resolved CRS metadata read from a GeoTIFF input for aligning vector inputs. */
+export interface RasterCrsInfo {
+  epsg: number | null;
+  definition: string;
+}
+
+/**
+ * Check whether a FeatureCollection contains at least one coordinate and all of
+ * its finite coordinates fall within WGS84 longitude/latitude bounds.
+ */
+function looksGeographicFeatureCollection(geojson: FeatureCollection): boolean {
+  let hasCoordinate = false;
+  let allGeographic = true;
+
+  const inspectCoords = (coords: unknown): void => {
+    if (!allGeographic || !Array.isArray(coords)) return;
+    if (coords.length >= 2 && typeof coords[0] === "number" && typeof coords[1] === "number") {
+      const [x, y] = coords as [number, number];
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        hasCoordinate = true;
+        if (Math.abs(x) > 180 || Math.abs(y) > 90) {
+          allGeographic = false;
+        }
+      }
+      return;
+    }
+    for (const item of coords) inspectCoords(item);
+  };
+
+  const inspectGeometry = (geometry: FeatureCollection["features"][number]["geometry"]): void => {
+    if (!allGeographic || !geometry) return;
+    if (geometry.type === "GeometryCollection") {
+      for (const member of geometry.geometries) inspectGeometry(member);
+      return;
+    }
+    if ("coordinates" in geometry) inspectCoords(geometry.coordinates);
+  };
+
+  for (const feature of geojson.features) {
+    inspectGeometry(feature.geometry);
+    if (!allGeographic) return false;
+  }
+  return hasCoordinate;
+}
+
+/**
+ * Clone a FeatureCollection and transform every coordinate `[x, y, ...rest]`,
+ * preserving Z/M coordinates and dropping stale bounding boxes.
+ */
+function transformFeatureCollectionCoordinates(
+  geojson: FeatureCollection,
+  forward: (coord: [number, number]) => [number, number],
+): FeatureCollection {
+  const transformCoords = (coords: unknown): unknown => {
+    if (!Array.isArray(coords)) return coords;
+    if (coords.length >= 2 && typeof coords[0] === "number" && typeof coords[1] === "number") {
+      const [x, y, ...rest] = coords as number[];
+      const [nx, ny] = forward([x, y]);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+        throw new Error(`Reprojection produced non-finite coordinate from [${x}, ${y}].`);
+      }
+      return [nx, ny, ...rest];
+    }
+    return coords.map(transformCoords);
+  };
+
+  const cloned = structuredClone(geojson) as FeatureCollection & {
+    bbox?: unknown;
+    crs?: { type: "name"; properties: { name: string } };
+  };
+  delete cloned.bbox;
+
+  const transformGeometry = (geometry: FeatureCollection["features"][number]["geometry"]): void => {
+    if (!geometry) return;
+    delete (geometry as { bbox?: unknown }).bbox;
+    if (geometry.type === "GeometryCollection") {
+      for (const member of geometry.geometries) transformGeometry(member);
+      return;
+    }
+    if ("coordinates" in geometry) {
+      geometry.coordinates = transformCoords(geometry.coordinates) as never;
+    }
+  };
+
+  for (const feature of cloned.features) {
+    delete (feature as { bbox?: unknown }).bbox;
+    transformGeometry(feature.geometry);
+  }
+  return cloned;
+}
+
+/**
+ * Read the CRS (EPSG code and proj4 definition) from a GeoTIFF's header
+ * GeoKeys, or return `null` when the TIFF carries no resolvable CRS.
+ */
+export async function readRasterCrsFromTiffBytes(
+  bytes: Uint8Array,
+  toolId: string,
+): Promise<RasterCrsInfo | null> {
+  try {
+    const { fromArrayBuffer } = await import("geotiff");
+    // Avoid copying when the view covers the whole ArrayBuffer; fall back to
+    // `new Uint8Array(bytes).buffer` (not `bytes.slice().buffer`, which returns
+    // a pooled view on Node Buffers) so subarrays stay bounded to the TIFF.
+    const buffer =
+      bytes.byteOffset === 0 &&
+      bytes.byteLength === bytes.buffer.byteLength &&
+      bytes.buffer instanceof ArrayBuffer
+        ? bytes.buffer
+        : new Uint8Array(bytes).buffer;
+    const tiff = await fromArrayBuffer(buffer);
+    const image = await tiff.getImage();
+    const geoKeys = (image.getGeoKeys() as Record<string, unknown>) ?? {};
+    if (!Object.keys(geoKeys).length) return null;
+    const epsg = rasterEpsg({ geoKeys });
+    const definition = await rasterCrsDefinition({ geoKeys } as RasterData, toolId);
+    return { epsg, definition };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Align a GeoJSON vector input to a raster input's CRS for Whitebox tools that
+ * consume both a raster and a vector (e.g. `viewshed`,
+ * `extract_raster_values_at_points`, `clip_raster_to_polygon`).
+ *
+ * Map layers in GeoLibre are always RFC 7946 WGS84 (`EPSG:4326`), whereas a
+ * loaded DEM or raster retains its native CRS (often UTM or another projected
+ * CRS). Whitebox evaluates vector coordinates directly in the raster's grid
+ * coordinate system without reprojecting them, so unaligned WGS84 points fall
+ * outside a projected raster's extent (GeoLibre#4235).
+ *
+ * When the GeoJSON's CRS differs from the raster's CRS, reprojects the
+ * coordinates into the raster's CRS and tags the `crs` member when an EPSG code
+ * is known (so `geolibre-wasm` reprojects any GeoJSON `vector_out` back to
+ * WGS84 automatically). Leaves the input untouched when the CRSs already match,
+ * when the GeoJSON has no `crs` member and its coordinates are already outside
+ * WGS84 bounds, or when no transform is available.
+ */
+export async function alignVectorInputToRasterCrs(
+  geojson: FeatureCollection,
+  rasterCrs: RasterCrsInfo,
+): Promise<FeatureCollection> {
+  const hasExplicitCrs = (geojson as { crs?: unknown }).crs != null;
+  let vectorEpsg: number;
+  try {
+    vectorEpsg = geojsonEpsg(geojson);
+  } catch {
+    return geojson;
+  }
+  if (rasterCrs.epsg != null && vectorEpsg === rasterCrs.epsg) return geojson;
+  if (!hasExplicitCrs && rasterCrs.definition === "EPSG:4326") return geojson;
+  if (!hasExplicitCrs && !looksGeographicFeatureCollection(geojson)) return geojson;
+
+  let sourceDef: string;
+  try {
+    sourceDef = await epsgDefinition(vectorEpsg);
+  } catch {
+    return geojson;
+  }
+  if (sourceDef === rasterCrs.definition) return geojson;
+
+  try {
+    const forward = await crsTransform(sourceDef, rasterCrs.definition);
+    const aligned = transformFeatureCollectionCoordinates(geojson, forward) as FeatureCollection & {
+      crs?: { type: "name"; properties: { name: string } };
+    };
+    if (rasterCrs.epsg != null && rasterCrs.epsg !== 4326) {
+      aligned.crs = { type: "name", properties: { name: `EPSG:${rasterCrs.epsg}` } };
+    } else {
+      delete aligned.crs;
+    }
+    return aligned;
+  } catch {
+    return geojson;
+  }
+}
+
 /**
  * Whether bytes start with the TIFF signature: "II" (little-endian) or "MM"
  * (big-endian) followed by the version number in the byte order's own
@@ -764,13 +896,18 @@ function describeBytes(b: Uint8Array): string {
     .join(" ")}]`;
 }
 
-async function fetchBytes(source: unknown): Promise<Uint8Array | null> {
+async function fetchBytes(
+  source: unknown,
+  maxBytes: number,
+  inputName: string,
+): Promise<Uint8Array | null> {
   if (typeof source !== "string" || source.length === 0) return null;
   try {
     const res = await fetch(source);
     if (!res.ok) return null;
-    return new Uint8Array(await res.arrayBuffer());
-  } catch {
+    return await readBoundedResponseBytes(res, maxBytes, inputName);
+  } catch (error) {
+    if (error instanceof WasmInputTooLargeError) throw error;
     return null;
   }
 }
@@ -880,6 +1017,16 @@ export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Prom
     request.vector_output_format,
   );
 
+  // Track GeoJSON vector inputs and the first raster input so we can align
+  // WGS84 map layers to a projected raster's CRS regardless of parameter order
+  // (GeoLibre#4235).
+  const pendingVectorGeojsons: {
+    file: string;
+    geojson: FeatureCollection;
+    isBufferInput: boolean;
+  }[] = [];
+  let firstRasterBytes: Uint8Array | null = null;
+
   for (const param of request.tool?.params ?? []) {
     const kind = paramKind(param);
     const name = param.name;
@@ -900,7 +1047,7 @@ export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Prom
               : [String(provided)];
         layerInputs = await Promise.all(
           paths.map(async (path) => {
-            const bytes = (await fetchBytes(path)) ?? undefined;
+            const bytes = (await fetchBytes(path, MAX_WASM_BINARY_INPUT_BYTES, name)) ?? undefined;
             // A fetched URL is untyped: parse it as GeoJSON when it is one, and
             // fail fast on an unrecognised payload (e.g. an HTML error page)
             // rather than handing Whitebox an opaque `.dat`.
@@ -930,14 +1077,19 @@ export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Prom
       // Cartesian. Run them in Web Mercator; the EPSG tag makes the GeoJSON
       // writer return WGS84.
       const files = layerInputs.map((item, index) => {
-        const geojson =
-          name === "input" && geographicBufferInput ? geographicBufferInput : item.geojson;
+        const bufferGeojson = name === "input" ? geographicBufferInput : null;
+        const isBufferInput = Boolean(bufferGeojson);
+        const geojson = bufferGeojson ?? item.geojson;
         const extension = item.geojson
           ? "geojson"
           : (item.name.match(/\.([A-Za-z0-9]+)$/)?.[1]?.toLowerCase() ?? "dat");
         const file =
           layerInputs.length === 1 ? `${name}.${extension}` : `${name}_${index + 1}.${extension}`;
-        input[file] = geojson ? encoder.encode(JSON.stringify(geojson)) : item.bytes!;
+        if (geojson) {
+          pendingVectorGeojsons.push({ file, geojson, isBufferInput });
+        } else {
+          input[file] = item.bytes!;
+        }
         return `/work/${file}`;
       });
       args.push(`--${name}=${files.join(",")}`);
@@ -957,9 +1109,10 @@ export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Prom
           : hasValue
             ? [provided]
             : [];
+      const maxBytes = wasmByteLimitForKind(kind);
       const byteInputs = suppliedInputs.length
         ? suppliedInputs.map((item) => item.bytes ?? null)
-        : await Promise.all(paths.map((path) => fetchBytes(path)));
+        : await Promise.all(paths.map((path) => fetchBytes(path, maxBytes, name)));
       if (!byteInputs.length || byteInputs.some((bytes) => !bytes)) {
         // An optional data input the user left blank is simply omitted rather
         // than force-fetched: e.g. extract_cog_subset's `input` when a `url` is
@@ -980,6 +1133,12 @@ export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Prom
         throw new Error(
           `Input "${name}" is not a readable LAS/LAZ file in the browser. Load LAS/LAZ files, or use the sidecar.`,
         );
+      }
+      for (const bytes of byteInputs) {
+        validateWasmBinaryInput(bytes!, kind, name);
+      }
+      if (kind === "raster_in" && firstRasterBytes === null && byteInputs[0]) {
+        firstRasterBytes = byteInputs[0];
       }
       const files = byteInputs.map((bytes, index) => {
         // A LiDAR input is named for its own encoding: Whitebox reads by
@@ -1042,6 +1201,32 @@ export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Prom
     }
   }
 
+  const targetRasterCrs =
+    pendingVectorGeojsons.length > 0 && firstRasterBytes
+      ? await readRasterCrsFromTiffBytes(firstRasterBytes, request.tool_id)
+      : null;
+  let alignedToNonEpsgRaster = false;
+  const skippedRasterCrsResolution =
+    pendingVectorGeojsons.some((entry) => !entry.isBufferInput) &&
+    firstRasterBytes !== null &&
+    targetRasterCrs === null;
+
+  for (const entry of pendingVectorGeojsons) {
+    const staged =
+      !entry.isBufferInput && targetRasterCrs
+        ? await alignVectorInputToRasterCrs(entry.geojson, targetRasterCrs)
+        : entry.geojson;
+    if (
+      staged !== entry.geojson &&
+      targetRasterCrs !== null &&
+      targetRasterCrs.epsg === null &&
+      targetRasterCrs.definition !== "EPSG:4326"
+    ) {
+      alignedToNonEpsgRaster = true;
+    }
+    input[entry.file] = encoder.encode(JSON.stringify(staged));
+  }
+
   // Off the main thread: the WASI runner is one synchronous call with no yield
   // points, so running it here would freeze the UI for the tool's whole
   // duration (~60s for the 290-polygon dissolve in GeoLibre#1977).
@@ -1051,12 +1236,18 @@ export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Prom
     input,
   });
   if (exitCode !== 0) {
+    const messages = skippedRasterCrsResolution
+      ? [
+          ...stdout,
+          "Note: could not resolve the input raster CRS in the browser, so vector inputs were not reprojected to match it.",
+        ]
+      : stdout;
     return job(
       request.tool_id,
       "failed",
-      stdout,
+      messages,
       {},
-      stdout.join("\n") || `Tool exited with code ${exitCode}`,
+      messages.join("\n") || `Tool exited with code ${exitCode}`,
     );
   }
 
@@ -1094,7 +1285,32 @@ export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Prom
     // every other output. Matches the sidecar path's tolerant handling.
     try {
       const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-      if (isFeatureCollection(parsed)) out[entry.name] = parsed;
+      if (isFeatureCollection(parsed)) {
+        // When an input vector was aligned to a custom (non-EPSG) raster CRS,
+        // geolibre-wasm has no EPSG tag to reproject the GeoJSON output back to
+        // WGS84, so restore WGS84 whenever the output carries no explicit CRS
+        // (regardless of coordinate magnitude, since projections centered near
+        // the data can produce values inside ±180/±90).
+        if (
+          alignedToNonEpsgRaster &&
+          targetRasterCrs &&
+          (parsed as { crs?: unknown }).crs == null
+        ) {
+          try {
+            const toWgs84 = await crsTransform(targetRasterCrs.definition, "EPSG:4326");
+            const restored = transformFeatureCollectionCoordinates(
+              parsed,
+              toWgs84,
+            ) as FeatureCollection & { crs?: unknown };
+            delete restored.crs;
+            out[entry.name] = restored;
+            continue;
+          } catch {
+            // Fall through and return the tool's output as-is.
+          }
+        }
+        out[entry.name] = parsed;
+      }
     } catch {
       // leave this output out
     }

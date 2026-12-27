@@ -1,7 +1,7 @@
 import {
   normalizeGeocodingProviderId,
   overlayStoredEnvironmentVariables,
-  overlayStoredGeocodingApiKeys,
+  resolveGeocoderConfig,
   selectedGeocodingLocator,
   useAppStore,
 } from "@geolibre/core";
@@ -13,9 +13,11 @@ import {
   readDeploymentAssistantEnv,
   type RuntimeEnv,
 } from "../lib/assistant/provider";
+import { BASEMAP_CONTROL_PLUGIN_ID } from "@geolibre/plugins/plugin-ids";
 import { loadOsEnvVars, readOsEnv } from "../lib/assistant/os-env";
 import { readDeploymentEnv } from "../lib/deployment-env";
 import { useDesktopSettingsStore } from "./useDesktopSettings";
+import { pluginCredentialHost, usePluginCredentialRevision } from "../lib/plugin-credentials";
 import { useProjectCredentialStore } from "../lib/project-credentials";
 
 /** The deployment env's VITE_* entries with a value, as a runtime-env layer. */
@@ -30,9 +32,13 @@ function deploymentViteEnv(): RuntimeEnv {
 export function useRuntimeEnvironmentVariables() {
   const environmentVariables = useAppStore((s) => s.preferences.environmentVariables);
   const geocoding = useAppStore((s) => s.preferences.geocoding);
-  // Desktop: keychain values for project credentials the project file keeps
-  // empty. Subscribed so a Settings edit re-projects the runtime env.
+  // Stored values for project credentials (OS keychain on Tauri, localStorage
+  // on the web). Subscribed so a Settings edit re-projects the runtime env.
   const storedCredentials = useProjectCredentialStore((s) => s.values);
+  // Plugin-owned credentials (e.g. Protomaps / Mapbox keys saved in the
+  // Basemaps panel). Subscribed so typing a key in the panel immediately
+  // unlocks New Project / Change Basemap presets and the Mapbox renderer.
+  const pluginCredentialRevision = usePluginCredentialRevision((s) => s.revision);
   // Device-local Cesium Ion token (Settings → Environment). Projected below so
   // getCesiumIonToken() picks it up as a runtime override without a rebuild.
   const mapboxAccessToken = useDesktopSettingsStore((s) => s.desktopSettings.mapboxAccessToken);
@@ -55,7 +61,7 @@ export function useRuntimeEnvironmentVariables() {
   const [osEnv, setOsEnv] = useState<RuntimeEnv>(() => readOsEnv());
   useEffect(() => {
     let cancelled = false;
-    loadOsEnvVars().then((env) => {
+    void loadOsEnvVars().then((env) => {
       if (!cancelled) setOsEnv(env);
     });
     return () => {
@@ -74,7 +80,7 @@ export function useRuntimeEnvironmentVariables() {
     const geocoderEnv: Record<string, string> = {
       VITE_GEOCODER_PROVIDER: providerId,
     };
-    const apiKey = overlayStoredGeocodingApiKeys(geocoding).apiKeys[providerId]?.trim();
+    const apiKey = resolveGeocoderConfig(geocoding).apiKey;
     if (apiKey) geocoderEnv.VITE_GEOCODER_API_KEY = apiKey;
     if (providerId === "arcgis-locator") {
       // The locator (nonsecret: URL, portal, capabilities) travels as JSON; its
@@ -88,6 +94,7 @@ export function useRuntimeEnvironmentVariables() {
         geocoderEnv.VITE_GEOCODER_REVERSE_ENDPOINT = geocoding.reverseEndpoint.trim();
     }
     if (geocoding.email?.trim()) geocoderEnv.VITE_GEOCODER_EMAIL = geocoding.email.trim();
+    if (geocoding.localOnly) geocoderEnv.VITE_GEOCODER_LOCAL_ONLY = "1";
 
     const projectEnv = Object.fromEntries(
       overlayStoredEnvironmentVariables(environmentVariables)
@@ -114,9 +121,21 @@ export function useRuntimeEnvironmentVariables() {
       ? { VITE_CESIUM_TOKEN: cesiumIonToken.trim() }
       : {};
 
+    // Keys saved in the Basemaps panel (OS keychain on Tauri, localStorage on
+    // the web): Protomaps unlocks the New Project / Change Basemap pickers.
+    // Mapbox stays sourced from Settings → Environment (committed on Save) so
+    // typing in the Basemaps panel never destroys and recreates an active
+    // Mapbox renderer mid-keystroke.
+    const savedProtomapsKey = pluginCredentialHost
+      .get("protomaps", BASEMAP_CONTROL_PLUGIN_ID)
+      .trim();
+    const basemapEnv: Record<string, string> = savedProtomapsKey
+      ? { VITE_PROTOMAPS_API_KEY: savedProtomapsKey }
+      : {};
+
     // Precedence (low -> high): build < deployment < OS env < device AI keys <
-    // geocoder < cesium < explicit project Environment variables. See
-    // mergeRuntimeEnv for details.
+    // geocoder < cesium < basemap panel keys < mapbox/arcgis settings < explicit
+    // project Environment variables. See mergeRuntimeEnv for details.
     const runtimeEnv = mergeRuntimeEnv({
       // Build-time keys are the lowest-precedence defaults. The Docker
       // entrypoint's deployment env sits just above them: every VITE_* value an
@@ -133,6 +152,7 @@ export function useRuntimeEnvironmentVariables() {
       aiEnv,
       geocoderEnv,
       cesiumEnv,
+      basemapEnv,
       mapboxEnv: mapboxAccessToken.trim()
         ? { VITE_MAPBOX_ACCESS_TOKEN: mapboxAccessToken.trim() }
         : {},
@@ -171,5 +191,6 @@ export function useRuntimeEnvironmentVariables() {
     aiProfiles,
     osEnv,
     storedCredentials,
+    pluginCredentialRevision,
   ]);
 }

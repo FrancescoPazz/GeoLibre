@@ -1,17 +1,29 @@
 import { Button, Input, Label } from "@geolibre/ui";
-import { addRasterToMap } from "@geolibre/plugins";
+import { addRasterToMap } from "@geolibre/plugins/maplibre-raster";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { createAppAPI } from "../../../../hooks/usePlugins";
+import { isRecoverableNonTiledRasterError } from "@geolibre/plugins/non-tiled-raster-error";
+import { startProjectImportSession } from "../../../../lib/project-import-session";
+import {
+  attachCrsTransformMetadata,
+  confirmRasterCrsBeforePlace,
+  consumePendingRasterCrsTransform,
+  rememberPendingRasterCrsTransform,
+} from "../../../../lib/raster-crs-guard";
 import { isTauri, openLocalDataFileWithFallback } from "../../../../lib/tauri-io";
 import { fileNameFromPath, layerNameFromPath } from "../helpers";
 import { AddDataSourceForm, useAddDataSource } from "../shared";
 
-export function RasterSource() {
+interface RasterSourceProps {
+  initialUrl?: string;
+}
+
+export function RasterSource({ initialUrl }: RasterSourceProps) {
   const { t } = useTranslation();
   const [defaultName] = useState(() => t("toolbar.item.rasterLayer"));
   const source = useAddDataSource(defaultName);
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(initialUrl ?? "");
   const [file, setFile] = useState<{ file: File; localPath?: string } | null>(null);
   const choose = async () => {
     source.setError(null);
@@ -52,12 +64,39 @@ export function RasterSource() {
         throw new Error(t("addData.raster.errorSource"));
       }
     }
-    await addRasterToMap(createAppAPI(source.shell.mapControllerRef), input, {
-      name: source.layerName.trim() || defaultName,
-      localPath: file?.localPath,
-      beforeId: source.beforeLayer ?? undefined,
-    });
-    source.shell.closeDialog();
+    const layerName = source.layerName.trim() || defaultName;
+    const session = startProjectImportSession();
+    try {
+      const crsCheck = await confirmRasterCrsBeforePlace(input, layerName, {
+        signal: session.signal,
+      });
+      if (!crsCheck.proceed || session.signal.aborted) return;
+      const rasterId = `raster-${crypto.randomUUID().slice(0, 8)}`;
+      rememberPendingRasterCrsTransform(rasterId, crsCheck.record);
+      try {
+        const layerId = await addRasterToMap(createAppAPI(source.shell.mapControllerRef), input, {
+          id: rasterId,
+          name: layerName,
+          localPath: file?.localPath,
+          beforeId: source.beforeLayer ?? undefined,
+          signal: session.signal,
+        });
+        if (session.signal.aborted) {
+          consumePendingRasterCrsTransform(rasterId);
+          return;
+        }
+        attachCrsTransformMetadata(layerId, crsCheck.record);
+        source.shell.closeDialog();
+      } catch (error) {
+        if (session.signal.aborted || !isRecoverableNonTiledRasterError(error)) {
+          consumePendingRasterCrsTransform(rasterId);
+        }
+        if (session.signal.aborted) return;
+        throw error;
+      }
+    } finally {
+      session.dispose();
+    }
   });
   return (
     <AddDataSourceForm

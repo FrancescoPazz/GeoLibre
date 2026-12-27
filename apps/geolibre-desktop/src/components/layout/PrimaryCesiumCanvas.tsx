@@ -1,51 +1,16 @@
-import {
-  CesiumCanvas,
-  type CesiumWidgetControlLabels,
-  type MapDiagnosticEvent,
-  type IdentifyPopupExtras,
-  type MapEngine,
+import type {
+  CesiumWidgetControlLabels,
+  IdentifyPopupExtras,
+  MapDiagnosticEvent,
+  MapEngine,
 } from "@geolibre/map";
+import { useEffect, useMemo, type RefObject } from "react";
+import { useTranslation } from "react-i18next";
+import { popupRankLabels } from "../../hooks/desktop-shell/useIdentifyAllLabels";
 import { useCesiumIonToken, useCesiumTerrainAssetId } from "../../hooks/useCesiumIonToken";
-import { useMemo, type ComponentType, type ReactElement, type RefObject } from "react";
-import { Trans, useTranslation } from "react-i18next";
-import { openSettingsSection } from "./SettingsDialog";
-
-// `Trans` is typed against the catalog's key union; the cast keeps the rich
-// hint text (a button that deep-links into Settings) type-checkable here the
-// same way PrimaryMapboxCanvas and SettingsDialog do.
-const HintTrans = Trans as ComponentType<{
-  i18nKey: string;
-  components: Record<string, ReactElement>;
-}>;
-
-/**
- * The corner hint shown on a globe with no Cesium Ion token.
- *
- * The globe works without one — it draws keyless imagery — so this says what a
- * token would add rather than hiding the view, and its Settings part opens the
- * Environment section with the token field focused so setup is one click.
- * Bottom-end keeps it clear of Cesium's own credit display (bottom-left) and of
- * the pane's controls and label along the top. Only the link takes pointer
- * events; the rest must not swallow drags meant for the globe behind it.
- */
-export function CesiumTokenHint(): ReactElement {
-  return (
-    <div className="pointer-events-none absolute bottom-2 end-2 z-10 max-w-[70%] rounded-md border border-input map-glass px-2 py-1 text-xs text-muted-foreground shadow-sm">
-      <HintTrans
-        i18nKey="mapGrid.cesiumTokenHint"
-        components={{
-          settingsLink: (
-            <button
-              type="button"
-              className="pointer-events-auto underline underline-offset-2 hover:text-foreground"
-              onClick={() => openSettingsSection("environment", { focus: "cesiumToken" })}
-            />
-          ),
-        }}
-      />
-    </div>
-  );
-}
+import { ensureCesiumToolbarStylesLoaded } from "../../lib/lazy-plugin-styles";
+import { CesiumTokenHint } from "./CesiumTokenHint";
+import { DeferredCesiumCanvas as CesiumCanvas } from "./deferredCesiumCanvas";
 
 export interface PrimaryCesiumCanvasProps {
   /**
@@ -88,6 +53,9 @@ export function PrimaryCesiumCanvas({
   const { t } = useTranslation();
   const ionToken = useCesiumIonToken();
   const terrainAssetId = useCesiumTerrainAssetId();
+  useEffect(() => {
+    void ensureCesiumToolbarStylesLoaded();
+  }, []);
   // Cesium's toolbar widgets render outside React and hardcode English, so the
   // translated tooltips are handed to the canvas the way `MapController`'s
   // compass and terrain labels are pushed in. Memoized on the language rather
@@ -110,6 +78,9 @@ export function PrimaryCesiumCanvas({
     }),
     [t],
   );
+  // The globe's Identify popup is plain DOM too, so the text under a ranked
+  // field is handed in the same way. Memoized for the same reason.
+  const rankLabels = useMemo(() => popupRankLabels(t), [t]);
 
   return (
     <div className="absolute inset-0" data-testid="primary-cesium">
@@ -127,6 +98,7 @@ export function PrimaryCesiumCanvas({
         controlLabels={controlLabels}
         popupCloseLabel={t("common.close")}
         identifyPopupExtras={identifyPopupExtras}
+        popupRankLabels={rankLabels}
         onMapDiagnosticEvent={onMapDiagnosticEvent}
       />
       {ionToken ? null : <CesiumTokenHint />}

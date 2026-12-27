@@ -1,8 +1,18 @@
-import { shouldZoomToNewLayers, useAppStore, useLayersWhen } from "@geolibre/core";
+import { isProcessingParameterVisible } from "../../lib/processing-parameter-visibility";
+import {
+  geoArrowGeometryFamily,
+  resolveLayerGeoArrow,
+  shouldZoomToNewLayers,
+  useAppStore,
+  useLayersWhen,
+} from "@geolibre/core";
 import { detectGeometryProfile, type MapEngine } from "@geolibre/map";
 import {
   STATISTICS_TOOLS,
+  canRunVectorToolOnWorker,
   getStatisticsTool,
+  runAlgorithmInBackground,
+  scanGeoArrowFields,
   type AlgorithmParameter,
   type FieldWeight,
   type GeometryFamily,
@@ -25,6 +35,7 @@ import { Loader2, Play } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 import { buildSymbologyStyle } from "../../lib/assistant/symbology";
+import { markLayerAsProcessingOutput } from "../../lib/processing-output";
 import { uniqueLayerName } from "../../lib/unique-layer-name";
 import { beginProcessingRun, type ProcessingRunTracker } from "../../lib/processing-history";
 import {
@@ -106,6 +117,11 @@ export function StatisticsToolsDialog({
   const [params, setParams] = useState<Record<string, unknown>>({});
   const [log, setLog] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => {
+    if (!open) abortRef.current?.abort();
+  }, [open]);
   const [autoRunPending, setAutoRunPending] = useState(false);
   const logEndRef = useRef<HTMLDivElement>(null);
   const runTrackerRef = useRef<ProcessingRunTracker | null>(null);
@@ -169,9 +185,14 @@ export function StatisticsToolsDialog({
   const layerOptions = useCallback(
     (filter?: GeometryFamily[]) =>
       layers.filter((layer) => {
-        if (layer.type !== "geojson" || !layer.geojson) return false;
+        if (layer.type !== "geojson") return false;
+        const batch = resolveLayerGeoArrow(layer);
+        if (!layer.geojson && !batch) return false;
         if (!filter?.length) return true;
-        const profile = detectGeometryProfile(layer.geojson);
+        if (batch && !layer.geojson) {
+          return filter.includes(geoArrowGeometryFamily(batch.geometryType));
+        }
+        const profile = detectGeometryProfile(layer.geojson!);
         return filter.some(
           (family) =>
             (family === "point" && profile.hasPoint) ||
@@ -182,26 +203,23 @@ export function StatisticsToolsDialog({
     [layers],
   );
 
-  // Attribute-field names per layer, sampled from the first features (GeoJSON is
-  // schemaless). Numeric fields are tracked separately: a field-weights
-  // parameter can only score numbers, so offering the text columns there just
-  // invites a run that fails. Memoized on the layer set and the dialog being open.
   const fieldsByLayer = useMemo(() => {
     const FIELD_SCAN_SAMPLE = 1000;
     const map = new Map<string, { all: string[]; numeric: string[] }>();
     if (!open) return map;
     for (const layer of layers) {
-      if (layer.type !== "geojson" || !layer.geojson) continue;
+      if (layer.type !== "geojson") continue;
+      const batch = resolveLayerGeoArrow(layer);
+      if (batch && !layer.geojson) {
+        map.set(layer.id, scanGeoArrowFields(batch, isNumericValue, FIELD_SCAN_SAMPLE));
+        continue;
+      }
+      if (!layer.geojson) continue;
       const keys = new Set<string>();
       const numeric = new Set<string>();
       for (const feature of layer.geojson.features.slice(0, FIELD_SCAN_SAMPLE)) {
         for (const [key, value] of Object.entries(feature.properties ?? {})) {
           keys.add(key);
-          // A field counts as numeric as soon as one sampled feature carries a
-          // finite number for it, so a scattering of nulls does not hide it.
-          // Booleans, blank strings, and single-element arrays all survive
-          // `Number()`, so the check is on the value's own type, not on what it
-          // coerces to.
           if (isNumericValue(value)) numeric.add(key);
         }
       }
@@ -228,6 +246,7 @@ export function StatisticsToolsDialog({
       }
       const layerName = uniqueLayerName(name, useAppStore.getState().layers);
       const layerId = addGeoJsonLayer(layerName, fc);
+      markLayerAsProcessingOutput(layerId);
       runTrackerRef.current?.addOutputLayer(layerName);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
       // A score column says nothing under the default single color, so a tool
@@ -275,16 +294,9 @@ export function StatisticsToolsDialog({
   );
 
   const isParamVisible = useCallback(
-    (param: AlgorithmParameter): boolean => {
-      const vw = param.visibleWhen;
-      if (!vw) return true;
-      const current = params[vw.param] as string | undefined;
-      if ("in" in vw) return current != null && vw.in.includes(current);
-      return current == null || !vw.notIn.includes(current);
-    },
+    (param: AlgorithmParameter) => isProcessingParameterVisible(param, params),
     [params],
   );
-
   // All required parameters; used for the asterisk legend condition.
   const requiredParams = useMemo(() => tool.parameters.filter((param) => param.required), [tool]);
   // Visible required params that are still unset — disables the Run button.
@@ -315,28 +327,40 @@ export function StatisticsToolsDialog({
       parameters: params,
     });
     runTrackerRef.current = tracker;
+    const controller = new AbortController();
+    abortRef.current = controller;
     setRunning(true);
     try {
       const ctx: ProcessingContext = {
         layers,
         parameters: params,
+        signal: controller.signal,
         log: appendLog,
         fitBounds: (bounds) => mapControllerRef.current?.fitBounds(bounds),
-        addResultLayer,
+        addResultLayer: (...args) => {
+          controller.signal.throwIfAborted();
+          addResultLayer(...args);
+        },
         viewportBounds: () => mapControllerRef.current?.getViewBounds() ?? null,
       };
-      await tool.run(ctx);
+      await runAlgorithmInBackground(tool, ctx);
+      controller.signal.throwIfAborted();
       // A logged "Error: ..." line marks a soft failure (the client tools
       // bail out without throwing); don't record those as successes.
       if (softErrorRef.current) tracker.finish("error", softErrorRef.current);
       else tracker.finish("success");
     } catch (error) {
+      if (controller.signal.aborted) {
+        tracker.finish("error", t("statistics.cancelled"));
+        return;
+      }
       appendLog(`Error: ${(error as Error).message}`);
       tracker.finish("error", (error as Error).message);
     } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setRunning(false);
     }
-  }, [tool, params, layers, appendLog, addResultLayer, mapControllerRef, isParamVisible]);
+  }, [tool, params, layers, appendLog, addResultLayer, mapControllerRef, isParamVisible, t]);
 
   // Auto-run for a History "Re-run": kick off handleRun on the render after the
   // pre-fill effect committed the recorded parameters. The ref always points at
@@ -375,6 +399,7 @@ export function StatisticsToolsDialog({
                 <button
                   key={entry.id}
                   type="button"
+                  disabled={running}
                   onClick={() => setSelectedId(entry.id)}
                   className={cn(
                     "w-full rounded-md px-2 py-1.5 text-start text-sm transition-colors hover:bg-accent",
@@ -428,6 +453,11 @@ export function StatisticsToolsDialog({
                 )}
                 {t("statistics.run")}
               </Button>
+              {running && canRunVectorToolOnWorker(tool) && (
+                <Button variant="outline" onClick={() => abortRef.current?.abort()}>
+                  {t("common.cancel")}
+                </Button>
+              )}
             </div>
 
             <ScrollArea className="h-32 rounded-md border bg-muted/30 p-2 font-mono text-xs">

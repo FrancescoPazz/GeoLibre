@@ -12,7 +12,7 @@ import {
   stopPath,
   subscribePlayPath,
   type PlayPathState,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/rer-3d-tools";
 import { Button, Slider } from "@geolibre/ui";
 import { Pause, Play, Route, Square, TriangleAlert, X } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useState, useSyncExternalStore } from "react";

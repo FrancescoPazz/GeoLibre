@@ -28,7 +28,7 @@ import {
 } from "../lib/browser-folders";
 import { FAVORITES_CHANGED_EVENT, readBrowserFavorites } from "../lib/browser-favorites";
 import { IS_MAS_BUILD } from "../lib/build-flags";
-import { isTauri } from "../lib/tauri-io";
+import { isDesktopRuntime } from "../lib/is-mobile";
 import { buildBrowserTree, type BrowserNode } from "../lib/browser-tree";
 
 export interface BrowserTreeState {
@@ -61,6 +61,8 @@ export function useBrowserTree(): BrowserTreeState {
   // services/folders/favorites below), so My Data refreshes the moment a layer
   // is saved, renamed, or deleted.
   const layerLibrary = useAppStore((s) => s.layerLibrary);
+  const deploymentLayerLibrary = useAppStore((s) => s.deploymentLayerLibrary);
+  const deploymentLayerLibraryStatus = useAppStore((s) => s.deploymentLayerLibraryStatus);
   const servicesLabel = t("browser.services");
   const recentLabel = t("browser.recent");
   const databasesLabel = t("browser.databases");
@@ -68,6 +70,9 @@ export function useBrowserTree(): BrowserTreeState {
   const filesLabel = t("browser.files");
   const favoritesLabel = t("browser.favorites");
   const myDataLabel = t("browser.myData");
+  const sharedLayersLabel = t("browser.sharedLayers");
+  const loadingSharedLayersLabel = t("browser.loadingSharedLayers");
+  const sharedLayersLoadFailedLabel = t("browser.sharedLayersLoadFailed");
   const sqlServerLabel = t("browser.sqlServer");
 
   // Saved connections are not a reactive store (localStorage on the web, an
@@ -122,8 +127,9 @@ export function useBrowserTree(): BrowserTreeState {
     // The Files section is desktop-only: directory reading uses the fs plugin's
     // readDir, which only works within the scope the OS folder dialog grants, so
     // the section lists the user's pinned folders (localStorage, MRU-first) that
-    // were added via the picker.
-    const files = isTauri()
+    // were added via the picker. iOS and Android have no folder picker, so the
+    // section (and its Add folder action) is hidden there.
+    const files = isDesktopRuntime()
       ? {
           folders: readPinnedFolders().map((path) => ({
             path,
@@ -137,7 +143,17 @@ export function useBrowserTree(): BrowserTreeState {
     const visibleFavorites = favorites.filter(
       (fav) => !(fav.kind === "service" && fav.builtin && !byId.has(fav.serviceId ?? "")),
     );
-    const layerLibraryById = new Map(layerLibrary.map((entry) => [entry.id, entry]));
+    // The two lists cannot share an id: `deployment:` is reserved for the
+    // deployment's entries (see `withoutReservedLibraryIds`).
+    const layerLibraryById = new Map(
+      [...layerLibrary, ...deploymentLayerLibrary].map((entry) => [entry.id, entry]),
+    );
+    const entryDescription = (entry: LayerLibraryEntry): string | undefined => {
+      const title = entry.descriptiveMetadata?.title?.trim();
+      if (title && title !== entry.name) return title;
+      const abstract = entry.descriptiveMetadata?.abstract?.trim();
+      return abstract || undefined;
+    };
     return {
       tree: buildBrowserTree({
         services,
@@ -146,9 +162,17 @@ export function useBrowserTree(): BrowserTreeState {
         mssqlConnections,
         files,
         favorites: visibleFavorites,
+        deploymentLibraryLayers: deploymentLayerLibrary.map((entry) => ({
+          id: entry.id,
+          name: entry.name,
+          description: entryDescription(entry),
+          needsLocalFile: layerLibraryEntryNeedsLocalFile(entry),
+        })),
+        deploymentLibraryStatus: deploymentLayerLibraryStatus,
         libraryLayers: layerLibrary.map((entry) => ({
           id: entry.id,
           name: entry.name,
+          description: entryDescription(entry),
           needsLocalFile: layerLibraryEntryNeedsLocalFile(entry),
         })),
         sectionLabels: {
@@ -160,15 +184,21 @@ export function useBrowserTree(): BrowserTreeState {
           files: filesLabel,
           favorites: favoritesLabel,
           myData: myDataLabel,
+          sharedLayers: sharedLayersLabel,
+          loadingSharedLayers: loadingSharedLayersLabel,
+          sharedLayersLoadFailed: sharedLayersLoadFailedLabel,
         },
       }),
       serviceById: (id: string) => byId.get(id),
       favoriteIds: new Set(favorites.map((fav) => fav.id)),
       libraryLayerById: (id: string) => layerLibraryById.get(id),
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- revision counters invalidate this memo when localStorage-backed browser registries change
   }, [
     recentProjects,
     layerLibrary,
+    deploymentLayerLibrary,
+    deploymentLayerLibraryStatus,
     servicesLabel,
     recentLabel,
     databasesLabel,
@@ -176,6 +206,9 @@ export function useBrowserTree(): BrowserTreeState {
     filesLabel,
     favoritesLabel,
     myDataLabel,
+    sharedLayersLabel,
+    loadingSharedLayersLabel,
+    sharedLayersLoadFailedLabel,
     sqlServerLabel,
     connectionsRevision,
     mssqlRevision,

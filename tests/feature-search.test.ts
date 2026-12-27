@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { Feature, FeatureCollection } from "geojson";
-import type { GeoLibreLayer } from "@geolibre/core";
+import type { Feature, FeatureCollection, Geometry } from "geojson";
+import { featureCollectionToGeoArrow, type GeoLibreLayer } from "@geolibre/core";
 import {
   holdsOwnedSelection,
   isSearchableLayer,
@@ -23,10 +23,13 @@ function point(properties: Record<string, unknown>, id?: string | number): Featu
 function layer(
   id: string,
   name: string,
-  features: Feature[],
+  features: Feature<Geometry | null>[],
   overrides: Partial<GeoLibreLayer> = {},
 ): GeoLibreLayer {
-  const geojson: FeatureCollection = { type: "FeatureCollection", features };
+  const geojson: FeatureCollection = {
+    type: "FeatureCollection",
+    features: features as Feature[],
+  };
   return {
     id,
     name,
@@ -376,5 +379,465 @@ describe("searchLayerFeatures — caps", () => {
       ["big", "small"],
     );
     assert.equal(groups[1].truncated, false);
+  });
+});
+
+describe("searchLayerFeatures: spatial extent filter", () => {
+  const placed = layer("places", "Placed Sites", [
+    {
+      type: "Feature",
+      id: "knox",
+      properties: { name: "Station Knoxville" },
+      geometry: { type: "Point", coordinates: [-83.92, 35.96] },
+    },
+    {
+      type: "Feature",
+      id: "nyc",
+      properties: { name: "Station New York" },
+      geometry: { type: "Point", coordinates: [-74.01, 40.71] },
+    },
+    {
+      type: "Feature",
+      id: "region",
+      properties: { name: "Station Regional Polygon" },
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [-86, 35],
+            [-83.8, 35],
+            [-83.8, 36.1],
+            [-86, 36.1],
+            [-86, 35],
+          ],
+        ],
+      },
+    },
+    {
+      type: "Feature",
+      id: "null-geom",
+      properties: { name: "Station Unlocated" },
+      geometry: null,
+    },
+  ]);
+
+  it("limits matches to features intersecting bounds and excludes null-geometry rows", () => {
+    const knoxville = [-84.5, 35.8, -83.5, 36.2];
+    const [group] = searchLayerFeatures([placed], "station", { bounds: knoxville });
+    assert.ok(group);
+    assert.deepEqual(group.matches.map((m) => m.featureId).sort(), ["knox", "region"]);
+
+    // Without bounds, every matching feature (including null-geometry) is returned.
+    const [unfiltered] = searchLayerFeatures([placed], "station");
+    assert.equal(unfiltered.matches.length, 4);
+  });
+
+  it("supports antimeridian-crossing extents in unwrapped and RFC 7946 forms", () => {
+    const pacific = layer("pacific", "Pacific", [
+      {
+        type: "Feature",
+        id: "suva",
+        properties: { name: "Harbor Suva" },
+        geometry: { type: "Point", coordinates: [178.44, -18.14] },
+      },
+      {
+        type: "Feature",
+        id: "apia",
+        properties: { name: "Harbor Apia" },
+        geometry: { type: "Point", coordinates: [-171.76, -13.83] },
+      },
+      {
+        type: "Feature",
+        id: "london",
+        properties: { name: "Harbor London" },
+        geometry: { type: "Point", coordinates: [-0.12, 51.5] },
+      },
+    ]);
+
+    const [unwrapped] = searchLayerFeatures([pacific], "harbor", { bounds: [170, -25, 195, -10] });
+    assert.deepEqual(unwrapped.matches.map((m) => m.featureId).sort(), ["apia", "suva"]);
+
+    const [rfc] = searchLayerFeatures([pacific], "harbor", { bounds: [170, -25, -165, -10] });
+    assert.deepEqual(rfc.matches.map((m) => m.featureId).sort(), ["apia", "suva"]);
+  });
+
+  it("spatially filters GeoArrow-backed layers", () => {
+    const fc: FeatureCollection = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          id: "in",
+          properties: { name: "Gauge Alpha" },
+          geometry: { type: "Point", coordinates: [-83.92, 35.96] },
+        },
+        {
+          type: "Feature",
+          id: "out",
+          properties: { name: "Gauge Beta" },
+          geometry: { type: "Point", coordinates: [-74.01, 40.71] },
+        },
+      ],
+    };
+    const batch = featureCollectionToGeoArrow(fc)!;
+    const arrowLayer: GeoLibreLayer = {
+      id: "arrow",
+      name: "Arrow Gauges",
+      type: "geojson",
+      source: {},
+      visible: true,
+      opacity: 1,
+      style: {},
+      metadata: {},
+      geoarrow: batch,
+    } as GeoLibreLayer;
+
+    const [group] = searchLayerFeatures([arrowLayer], "gauge", {
+      bounds: [-84.5, 35.8, -83.5, 36.2],
+    });
+    assert.ok(group);
+    assert.deepEqual(
+      group.matches.map((m) => m.value),
+      ["Gauge Alpha"],
+    );
+  });
+
+  it("tests actual geometry intersection rather than bounding box alone", () => {
+    const sparse = layer("sparse", "Sparse Geometries", [
+      {
+        type: "Feature",
+        id: "mp-straddle",
+        properties: { name: "Marker Straddle" },
+        geometry: {
+          type: "MultiPoint",
+          coordinates: [
+            [-2, -2],
+            [2, 2],
+          ],
+        },
+      },
+      {
+        type: "Feature",
+        id: "mp-inside",
+        properties: { name: "Marker Inside" },
+        geometry: {
+          type: "MultiPoint",
+          coordinates: [
+            [-2, -2],
+            [0, 0],
+          ],
+        },
+      },
+      {
+        type: "Feature",
+        id: "line-cross",
+        properties: { name: "Marker Crossing Line" },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [-2, -2],
+            [2, 2],
+          ],
+        },
+      },
+      {
+        type: "Feature",
+        id: "line-miss",
+        properties: { name: "Marker Missing Line" },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [-2, 1],
+            [2, 2],
+          ],
+        },
+      },
+      {
+        type: "Feature",
+        id: "donut-hole",
+        properties: { name: "Marker Donut Hole" },
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [-5, -5],
+              [5, -5],
+              [5, 5],
+              [-5, 5],
+              [-5, -5],
+            ],
+            [
+              [-1, -1],
+              [1, -1],
+              [1, 1],
+              [-1, 1],
+              [-1, -1],
+            ],
+          ],
+        },
+      },
+    ]);
+
+    const [group] = searchLayerFeatures([sparse], "marker", {
+      bounds: [-0.1, -0.1, 0.1, 0.1],
+    });
+    assert.ok(group);
+    assert.deepEqual(group.matches.map((m) => m.featureId).sort(), ["line-cross", "mp-inside"]);
+  });
+
+  it("skips malformed inline geometries with non-array coordinates without throwing", () => {
+    const malformed = layer("bad", "Malformed", [
+      {
+        type: "Feature",
+        id: "bad-mp",
+        properties: { name: "Beacon Bad MultiPoint" },
+        geometry: { type: "MultiPoint", coordinates: 5 } as unknown as Geometry,
+      },
+      {
+        type: "Feature",
+        id: "bad-poly",
+        properties: { name: "Beacon Bad Polygon" },
+        geometry: { type: "Polygon", coordinates: [5] } as unknown as Geometry,
+      },
+      {
+        type: "Feature",
+        id: "bad-gc",
+        properties: { name: "Beacon Bad Collection" },
+        geometry: { type: "GeometryCollection", geometries: "bad" } as unknown as Geometry,
+      },
+      {
+        type: "Feature",
+        id: "good-pt",
+        properties: { name: "Beacon Good" },
+        geometry: { type: "Point", coordinates: [-83.92, 35.96] },
+      },
+    ]);
+
+    const [group] = searchLayerFeatures([malformed], "beacon", {
+      bounds: [-84.5, 35.8, -83.5, 36.2],
+    });
+    assert.ok(group);
+    assert.deepEqual(
+      group.matches.map((m) => m.featureId),
+      ["good-pt"],
+    );
+  });
+});
+
+describe("searchLayerFeatures — multi-layer literal priority and columnar GeoArrow", () => {
+  it("scans all layers literally before fuzzy fallback so earlier layers cannot starve later parcels", () => {
+    const layers = Array.from({ length: 40 }, (_, l) =>
+      layer(
+        `region-${l}`,
+        `Region ${l}`,
+        Array.from({ length: 200 }, (_, f) =>
+          point(
+            {
+              apn:
+                l === 39 && f === 199
+                  ? "139-31-000"
+                  : `${100 + l}-${String(Math.floor(f / 10)).padStart(2, "0")}-${String(
+                      f % 10,
+                    ).padStart(3, "0")}`,
+              owner: `OWNER ${l}-${f} SMITH`,
+              city: l % 2 === 0 ? "SIERRA VISTA" : "BISBEE",
+              acres: 1.25 + f * 0.1,
+            },
+            `${l}_${f}`,
+          ),
+        ),
+      ),
+    );
+
+    const groups = searchLayerFeatures(layers, "139-31-000", {
+      layerBudgetMs: 40,
+      totalBudgetMs: 120,
+    });
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].layerId, "region-39");
+    assert.equal(groups[0].matches[0].featureId, "39_199");
+    assert.equal(groups[0].matches[0].kind, "exact");
+  });
+
+  it("does not let fuzzy matches in earlier layers consume maxLayers ahead of a later exact match", () => {
+    const fuzzyEarly = Array.from({ length: 6 }, (_, i) =>
+      layer(`early-${i}`, `Early ${i}`, [point({ name: "Missisippi Basin" }, `e-${i}`)]),
+    );
+    const exactLate = layer("late-exact", "Late Exact", [
+      point({ name: "Mississippi" }, "exact-1"),
+    ]);
+
+    const groups = searchLayerFeatures([...fuzzyEarly, exactLate], "Mississippi", {
+      maxLayers: 4,
+    });
+    assert.equal(groups.length, 4);
+    assert.equal(groups[0].layerId, "late-exact");
+    assert.equal(groups[0].matches[0].kind, "exact");
+    assert.equal(groups[0].matches[0].featureId, "exact-1");
+  });
+
+  it("searches columnar GeoArrow batches across string, dict-string, numeric, bool, and json columns", () => {
+    const fc: FeatureCollection = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          id: "p1",
+          properties: {
+            apn: "104-23-005",
+            city: "Bisbee",
+            assessed: 250000,
+            acres: -0.5,
+            active: true,
+            sci: 1e-7,
+            mixed: { nested: true },
+            hidden_col: "104-23-005",
+            photo: "data:image/png;base64,MTA0LTIzLTAwNQ==",
+            __geolibre_id: "104-23-005",
+          },
+          geometry: { type: "Point", coordinates: [-109.92, 31.44] },
+        },
+        {
+          type: "Feature",
+          id: "p2",
+          properties: {
+            apn: "104-23-006",
+            city: "São Paulo",
+            assessed: null,
+            acres: 2.5,
+            active: false,
+            sci: 1e21,
+            mixed: "json-string-hit",
+            hidden_col: "secret-only",
+            photo: "data:image/png;base64,AAAA",
+            __geolibre_id: "internal-only",
+          },
+          geometry: { type: "Point", coordinates: [-46.63, -23.55] },
+        },
+        {
+          type: "Feature",
+          id: "p3",
+          properties: {
+            apn: "104-23-007",
+            city: "Bisbee",
+            assessed: 310000,
+            acres: 1.75,
+            active: true,
+            sci: 0,
+            mixed: 42,
+            hidden_col: "other",
+            photo: "data:image/png;base64,BBBB",
+            __geolibre_id: "other-internal",
+          },
+          geometry: { type: "Point", coordinates: [-109.93, 31.45] },
+        },
+      ],
+    };
+    const batch = featureCollectionToGeoArrow(fc, { columnar: true })!;
+    assert.ok(batch.columns, "expected columnar GeoArrow attributes");
+    const colLayer = layer("col-parcels", "Columnar Parcels", [], {
+      geojson: undefined,
+      fieldVisibility: { hidden_col: "hidden" },
+      geoarrow: batch,
+    });
+
+    // String exact match + hidden/internal fields excluded
+    const byApn = searchLayerFeatures([colLayer], "104-23-005");
+    assert.equal(byApn[0]?.matches[0]?.featureId, "p1");
+    assert.equal(byApn[0]?.matches[0]?.field, "apn");
+    assert.deepEqual(searchLayerFeatures([colLayer], "secret-only"), []);
+    assert.deepEqual(searchLayerFeatures([colLayer], "internal-only"), []);
+
+    // Dictionary-encoded string (literal + diacritic-folded fuzzy pass)
+    const byCity = searchLayerFeatures([colLayer], "bisbee");
+    assert.equal(byCity[0]?.matches.length, 2);
+    const byDiacriticCity = searchLayerFeatures([colLayer], "sao");
+    assert.equal(byDiacriticCity[0]?.matches[0]?.featureId, "p2");
+    assert.equal(byDiacriticCity[0]?.matches[0]?.kind, "prefix");
+
+    // Numeric (int32, negative float64, scientific notation) and bool and json columns
+    assert.equal(searchLayerFeatures([colLayer], "250000")[0]?.matches[0]?.field, "assessed");
+    assert.equal(searchLayerFeatures([colLayer], "-0.5")[0]?.matches[0]?.field, "acres");
+    assert.equal(searchLayerFeatures([colLayer], "e-7")[0]?.matches[0]?.field, "sci");
+    assert.equal(searchLayerFeatures([colLayer], "+21")[0]?.matches[0]?.field, "sci");
+    assert.equal(searchLayerFeatures([colLayer], "false")[0]?.matches[0]?.featureId, "p2");
+    assert.equal(searchLayerFeatures([colLayer], "json-string-hit")[0]?.matches[0]?.field, "mixed");
+  });
+
+  it("does not let early fuzzy-only layers block a later diacritic-folded exact match", () => {
+    const fuzzyEarly = Array.from({ length: 4 }, (_, i) =>
+      layer(`fuzzy-${i}`, `Fuzzy ${i}`, [point({ name: "Malaca" }, `f-${i}`)]),
+    );
+    const foldedLate = layer("folded-exact", "Folded Exact", [
+      point({ name: "Málaga" }, "malaga-1"),
+    ]);
+
+    const groups = searchLayerFeatures([...fuzzyEarly, foldedLate], "Malaga", {
+      maxLayers: 4,
+    });
+    assert.equal(groups.length, 4);
+    assert.equal(groups[0].layerId, "folded-exact");
+    assert.equal(groups[0].matches[0].kind, "exact");
+    assert.equal(groups[0].matches[0].featureId, "malaga-1");
+  });
+
+  it("classifies dict-string columnar entries lazily within maxFeaturesPerLayer", () => {
+    // 2,500 features with 1,101 unique dictionary entries (< 50% -> dict-string,
+    // and > DICT_ARRAY_CACHE_LIMIT so the sparse map cache path is exercised).
+    const features: Feature[] = Array.from({ length: 2500 }, (_, i) => ({
+      type: "Feature",
+      id: `d-${i}`,
+      properties: {
+        tag: i === 0 ? "TargetTag" : `Category-${i % 1100}`,
+      },
+      geometry: { type: "Point", coordinates: [0, 0] },
+    }));
+    const batch = featureCollectionToGeoArrow(
+      { type: "FeatureCollection", features },
+      { columnar: true },
+    )!;
+    const col = batch.columns?.columns[0];
+    assert.ok(col && col.kind === "dict-string", "expected dict-string column");
+
+    // Track which dictionary indices are actually touched during the scan.
+    const touched = new Set<number>();
+    const trackedBatch = {
+      ...batch,
+      columns: {
+        names: batch.columns!.names,
+        columns: [
+          {
+            ...col,
+            dictionary: new Proxy(col.dictionary, {
+              get(target, prop, receiver) {
+                if (typeof prop === "string" && /^\d+$/.test(prop)) {
+                  touched.add(Number(prop));
+                }
+                return Reflect.get(target, prop, receiver);
+              },
+            }),
+          },
+        ],
+      },
+    };
+    const dictLayer = layer("dict-large", "Dict Large", [], {
+      geojson: undefined,
+      geoarrow: trackedBatch,
+    });
+
+    // maxFeaturesPerLayer: 1 must only inspect row 0's dictionary code, not all 1,101 entries.
+    const hitFirst = searchLayerFeatures([dictLayer], "TargetTag", {
+      maxFeaturesPerLayer: 1,
+    });
+    assert.equal(hitFirst[0]?.matches[0]?.featureId, "d-0");
+    assert.equal(hitFirst[0]?.truncated, true);
+    assert.equal(touched.size, 1);
+
+    touched.clear();
+    const missLater = searchLayerFeatures([dictLayer], "Category-500", {
+      maxFeaturesPerLayer: 1,
+    });
+    assert.deepEqual(missLater, []);
+    assert.equal(touched.size, 1);
   });
 });

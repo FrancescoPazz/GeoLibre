@@ -21,7 +21,7 @@
  *  - **STAC 1.0** — `/api/stac` catalog + `/api/stac/collections`, the natural
  *    path for raster/COG datasets.
  *  - **Feature editing** — `POST /api/datasets/{id}/features/` and
- *    `PUT`/`PATCH`/`DELETE /api/datasets/{id}/features/{gid}` write single
+ *    `PATCH`/`DELETE /api/datasets/{id}/features/{gid}` write single
  *    features back to PostGIS. There is no bulk/transaction endpoint, so an
  *    edited layer is saved as one request per changed feature (see
  *    {@link applyFeatureEdits}). Writes always need credentials, and the
@@ -123,11 +123,14 @@ export interface GeoLensHttpResponse {
 export type GeoLensFetch = (
   url: string,
   init?: {
-    /** Defaults to GET; the feature-editing calls set POST/PUT/PATCH/DELETE. */
+    /** Defaults to GET; the feature-editing calls set POST/PATCH/DELETE. */
     method?: string;
     headers?: Record<string, string>;
-    /** JSON request body, already serialized. */
-    body?: string;
+    /**
+     * Request body: serialized JSON for the feature-editing and manifest calls,
+     * or multipart form data for a file upload (the transport sets its boundary).
+     */
+    body?: string | FormData;
     signal?: AbortSignal;
   },
 ) => Promise<GeoLensHttpResponse>;
@@ -752,6 +755,45 @@ export async function fetchDatasetFeatures(
   throw new Error("GeoLens items request failed");
 }
 
+/** A GeoLens request that got an HTTP error answer (as opposed to no answer). */
+export class GeoLensHttpError extends Error {
+  override readonly name = "GeoLensHttpError";
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Read one feature's current server version from the OGC API Features item
+ * endpoint (`/api/collections/{id}/items/{gid}`), which serializes it exactly
+ * as the items pages do.
+ *
+ * @returns The feature, or null when the server has no row with that gid.
+ * @throws GeoLensHttpError on any other HTTP error; a fetch failure (no
+ *   answer at all) propagates as thrown by `fetchImpl`.
+ */
+export async function fetchDatasetFeature(
+  options: GeoLensClientOptions,
+  datasetId: string,
+  gid: GeoLensGid,
+  fetchImpl: GeoLensFetch = defaultGeoLensFetch,
+  signal?: AbortSignal,
+): Promise<import("geojson").Feature | null> {
+  if (!HTTP_URL_RE.test(options.baseUrl)) throw new Error("GeoLens URL must be http(s)");
+  const url = `${options.baseUrl}/api/collections/${encodeURIComponent(datasetId)}/items/${gid}`;
+  const res = await fetchImpl(url, { headers: authHeaders(options), signal });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new GeoLensHttpError(`GeoLens item request failed (HTTP ${res.status})`, res.status);
+  }
+  const body = (await res.json()) as import("geojson").Feature & { links?: unknown };
+  const { links: _links, ...feature } = body;
+  return feature as import("geojson").Feature;
+}
+
 /**
  * The dataset's attribute (field) names, read from a single OGC API Features
  * item. GeoLens exposes no queryables endpoint, but a `limit=1` items request
@@ -851,18 +893,16 @@ export interface GeoLensBaselineEntry {
 /** Snapshot of a dataset's features as loaded, for diffing on save. */
 export type GeoLensFeatureBaseline = Map<string, GeoLensBaselineEntry>;
 
-/** One feature to write back, and how. */
+/**
+ * What changed on one existing feature. GeoLens merges a PATCH into the row, so
+ * anything left out here keeps the value the server has.
+ */
 export interface GeoLensFeatureUpdate {
   gid: GeoLensGid;
-  /**
-   * `replace` sends PUT with the whole feature, `patch` sends PATCH with only
-   * the geometry. Attribute changes always go through PUT because GeoLens does
-   * not document whether PATCH merges or replaces the `properties` map — and a
-   * merge would silently keep an attribute the user cleared.
-   */
-  mode: "replace" | "patch";
-  geometry: import("geojson").Geometry | null;
-  properties: Record<string, unknown>;
+  /** The new geometry, when it changed. */
+  geometry?: import("geojson").Geometry;
+  /** Only the attributes that changed, with `null` for a cleared one. */
+  properties?: Record<string, unknown>;
 }
 
 /** A feature that exists only locally, plus where it sits in the collection. */
@@ -895,7 +935,7 @@ export function isEditPlanEmpty(plan: GeoLensEditPlan): boolean {
  * Geoman's own `__gm_*` shape hints and the GeoEditor's transient feature-key
  * tag. Both can survive into a layer's `geojson` after an edit session.
  */
-function isInternalProperty(key: string): boolean {
+export function isInternalProperty(key: string): boolean {
   return key.startsWith("__gm_") || key === GEOMETRY_EDIT_FID_PROPERTY;
 }
 
@@ -957,31 +997,24 @@ function canonicalGeometry(geometry: import("geojson").Geometry | null | undefin
 }
 
 /**
- * Canonical form of a feature's attributes for change detection, with keys
- * holding `null` treated as absent.
+ * The attributes of `next` that differ from `original`, as the values to send.
+ * Undefined when none do.
  *
- * A GeoLens row exposes every column, so a feature with nothing filled in comes
- * back as `{"id": null, "height": null}` — but a GeoEditor session returns it as
- * `{}`, because the editor drops null-valued keys on the round trip. Comparing
- * those literally makes **every** feature in such a dataset look edited the
- * moment the user opens the editor, and a 540-feature layer then issues 540
- * writes that set null columns to null (verified against the Las Vegas
- * Buildings demo dataset: geometry byte-identical, `{"id":null,…}` vs `{}`).
+ * A key missing from `next` is never a change. Clearing a value leaves the key
+ * with `null`, so a missing one is a column the layer's copy does not have:
+ * added on the server after the copy was loaded, or a field deleted from the
+ * layer. Neither may empty the column on the server.
  *
- * Absent and null mean the same thing to the server here — both leave the
- * column NULL — so folding them together drops writes that could not change
- * anything. A key whose real value disappears still registers as a change,
- * which is the case that must not be masked.
+ * `null` equals a key missing from `original`: both mean the column is NULL.
  */
-function canonicalProperties(properties: Record<string, unknown>): string {
-  const keys = Object.keys(properties)
-    .filter((key) => properties[key] !== null && properties[key] !== undefined)
-    .sort();
-  try {
-    return JSON.stringify(keys.map((key) => [key, properties[key]]));
-  } catch {
-    return "";
-  }
+export function changedProperties(
+  original: Record<string, unknown>,
+  next: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const changed = Object.entries(next)
+    .map(([key, value]) => [key, value ?? null] as const)
+    .filter(([key, value]) => JSON.stringify(original[key] ?? null) !== JSON.stringify(value));
+  return changed.length > 0 ? Object.fromEntries(changed) : undefined;
 }
 
 /**
@@ -1018,18 +1051,12 @@ export function diffFeatures(
       seen.add(key);
       const geometryChanged =
         canonicalGeometry(feature.geometry) !== canonicalGeometry(original.geometry);
-      const propertiesChanged =
-        canonicalProperties(properties) !== canonicalProperties(original.properties);
-      if (!geometryChanged && !propertiesChanged) return;
-      plan.updates.push({
-        gid: gid as GeoLensGid,
-        // Attributes replace wholesale; a geometry-only move can PATCH. A
-        // feature with no geometry cannot be PUT (GeoLens requires one), so it
-        // falls back to a properties PATCH.
-        mode: propertiesChanged && feature.geometry ? "replace" : "patch",
-        geometry: feature.geometry ?? null,
-        properties,
-      });
+      const update: GeoLensFeatureUpdate = { gid: gid as GeoLensGid };
+      // GeoLens cannot take a row's geometry away, so losing it is not sent.
+      if (geometryChanged && feature.geometry) update.geometry = feature.geometry;
+      const changed = changedProperties(original.properties, properties);
+      if (changed) update.properties = changed;
+      if (update.geometry || update.properties) plan.updates.push(update);
       return;
     }
 
@@ -1063,10 +1090,34 @@ async function writeError(res: GeoLensHttpResponse, fallback: string): Promise<E
     const body = (await res.json()) as Record<string, unknown>;
     const candidate = body?.detail ?? body?.title;
     if (typeof candidate === "string") detail = candidate;
+    // FastAPI validation errors carry a list of `{ loc, msg }` objects.
+    else if (Array.isArray(candidate)) {
+      detail = candidate
+        .map((item) =>
+          item && typeof item === "object" && typeof (item as { msg?: unknown }).msg === "string"
+            ? (item as { msg: string }).msg
+            : "",
+        )
+        .filter(Boolean)
+        .slice(0, 3)
+        .join("; ");
+    }
+    // GeoLens answers some refusals with `{ code, message }` (an API key whose
+    // scope cannot write, edits refused on a view whose feature ids repeat).
+    else if (
+      candidate &&
+      typeof candidate === "object" &&
+      typeof (candidate as { message?: unknown }).message === "string"
+    ) {
+      detail = (candidate as { message: string }).message;
+    }
   } catch {
     // A non-JSON error body (a proxy's HTML 502) leaves just the status.
   }
-  return new Error(detail ? `${fallback}: ${detail}` : `${fallback} (HTTP ${res.status})`);
+  return new GeoLensHttpError(
+    detail ? `${fallback}: ${detail}` : `${fallback} (HTTP ${res.status})`,
+    res.status,
+  );
 }
 
 async function writeRequest(
@@ -1122,7 +1173,13 @@ export async function createFeature(
   }
 }
 
-/** Write one changed feature back, replacing it or patching its geometry. */
+/**
+ * Write one feature's changes back, leaving the rest of its row alone.
+ *
+ * GeoLens has documented PATCH on this route as a partial update, and PUT as a
+ * full replacement, in its OpenAPI schema since 1.2.0, so a column missing from
+ * the body keeps its value.
+ */
 export async function updateFeature(
   options: GeoLensClientOptions,
   datasetId: string,
@@ -1130,18 +1187,11 @@ export async function updateFeature(
   fetchImpl: GeoLensFetch = defaultGeoLensFetch,
   signal?: AbortSignal,
 ): Promise<void> {
-  const url = `${featuresUrl(options, datasetId)}${update.gid}`;
-  const body =
-    update.mode === "replace"
-      ? { geometry: update.geometry, properties: update.properties }
-      : update.geometry
-        ? { geometry: update.geometry }
-        : { properties: update.properties };
   await writeRequest(
-    url,
-    update.mode === "replace" ? "PUT" : "PATCH",
+    `${featuresUrl(options, datasetId)}${update.gid}`,
+    "PATCH",
     options,
-    body,
+    { geometry: update.geometry, properties: update.properties },
     fetchImpl,
     signal,
     `Could not update feature ${update.gid}`,
@@ -1253,4 +1303,413 @@ export function stacCatalogUrl(options: GeoLensClientOptions): string {
 /** STAC collections URL. */
 export function stacCollectionsUrl(options: GeoLensClientOptions): string {
   return `${options.baseUrl}/api/stac/collections`;
+}
+
+// ---------------------------------------------------------------------------
+// Publishing (manifest version 2).
+//
+// GeoLens publishes datasets and maps by key through one endpoint,
+// `POST /api/ingest/manifest/apply`. A vector layer travels as a staged upload
+// (`POST /api/ingest/upload`, named in the manifest as `upload:<job_id>`), a
+// remote COG by its URL. Datasets and the map go in one request; a map layer
+// is written only once its dataset's ingest job completes (code A052 until
+// then), so the caller polls the jobs and sends the map again. Republishing
+// with the same keys updates the same datasets and map, and an unchanged
+// upload answers `skip`. See `geolens-publish.ts` for the conversion.
+// ---------------------------------------------------------------------------
+
+/** The manifest format this client writes. */
+export const GEOLENS_MANIFEST_VERSION = "2";
+
+/** What `GET /api/capabilities` says about publishing to a deployment. */
+export interface GeoLensPublishCapabilities {
+  /** Highest manifest version the server accepts (0 when it does not say). */
+  publishContract: number;
+  /** Basemap ids a published map may name. */
+  basemaps: { id: string; name: string }[];
+  /** Upload size cap in bytes, or null when unknown. */
+  maxFileSizeBytes: number | null;
+  /** Publication intents in workflow order, e.g. `draft` ... `published`. */
+  statusOrder: string[];
+  /** Whether publishing needs metadata beyond a title. */
+  requireMetadataForPublish: boolean;
+  /** Whether public visibility is limited to admins. */
+  restrictPublicVisibility: boolean;
+  /** Whether the connection may upload (the key's account has `upload`). */
+  canUpload: boolean;
+  /** Groups the account may share with; empty on servers that don't list them. */
+  groups: { id: string; name: string }[];
+}
+
+/** A number, or a numeric string, as a finite number; anything else is null. */
+function finiteNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && /^\s*\d+(\.\d+)?\s*$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
+/**
+ * Read a deployment's publishing capabilities. Throws on an HTTP error, so a
+ * server too old to answer reads as "cannot publish" rather than as defaults.
+ */
+export async function fetchPublishCapabilities(
+  options: GeoLensClientOptions,
+  fetchImpl: GeoLensFetch = defaultGeoLensFetch,
+  signal?: AbortSignal,
+): Promise<GeoLensPublishCapabilities> {
+  const body = (await getJson(
+    `${options.baseUrl}/api/capabilities`,
+    options,
+    fetchImpl,
+    signal,
+  )) as Record<string, unknown> | null;
+  const record = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  const root = record(body);
+  const upload = record(root.upload);
+  const flags = record(root.flags);
+  const me = record(root.me);
+  const named = (value: unknown): { id: string; name: string }[] =>
+    Array.isArray(value)
+      ? value.flatMap((entry) => {
+          const item = record(entry);
+          return typeof item.id === "string" && item.id
+            ? [{ id: item.id, name: typeof item.name === "string" ? item.name : item.id }]
+            : [];
+        })
+      : [];
+  const contract = finiteNumber(root.publish_contract);
+  const maxBytes = finiteNumber(upload.max_file_size_bytes);
+  return {
+    publishContract: contract ?? 0,
+    basemaps: named(root.basemaps),
+    maxFileSizeBytes: maxBytes !== null && maxBytes > 0 ? maxBytes : null,
+    statusOrder: stringList(root.status_order),
+    requireMetadataForPublish: flags.require_metadata_for_publish === true,
+    restrictPublicVisibility: flags.restrict_public_visibility === true,
+    canUpload: stringList(me.permissions).includes("upload"),
+    groups: named(me.groups),
+  };
+}
+
+/** One coded message GeoLens attaches to a manifest entry or map. */
+export interface GeoLensManifestMessage {
+  code: string;
+  severity: "error" | "warning" | "info";
+  message: string;
+  fix?: string | null;
+  /** The map layer key the message is about. */
+  layer?: string | null;
+}
+
+/** A dataset source: a staged upload, or a URL the server fetches. */
+export interface GeoLensManifestSource {
+  type: "vector" | "raster_cog";
+  uri: string;
+  format?: string;
+  /** `sha256:<hex>`; required on an `upload:` source. */
+  checksum?: string;
+}
+
+export interface GeoLensManifestDataset {
+  key: string;
+  title: string;
+  description?: string;
+  sources: [GeoLensManifestSource];
+  publication: { intent: string };
+  visibility?: "private" | "internal" | "public";
+  /** Share with exactly these group ids; left out, the current groups stay. */
+  groups?: string[];
+  /** Added to the dataset's keywords; GeoLens removes none. */
+  metadata?: { tags: string[] };
+}
+
+export interface GeoLensManifestMapLayer {
+  key: string;
+  dataset_key?: string;
+  dataset_id?: string;
+  display_name?: string;
+  visible: boolean;
+  opacity: number;
+  min_zoom?: number;
+  max_zoom?: number;
+  paint?: Record<string, unknown>;
+  layout?: Record<string, unknown>;
+  filter?: unknown[];
+  style_config?: Record<string, unknown>;
+  label_config?: Record<string, unknown>;
+  popup_config?: Record<string, unknown>;
+  show_in_legend: boolean;
+}
+
+export interface GeoLensLossItem {
+  path: string;
+  kind: string;
+  detail?: string;
+}
+
+export interface GeoLensManifestMap {
+  key: string;
+  name: string;
+  /** Omitted, GeoLens keeps the description the map has. */
+  description?: string;
+  view?: { center: [number, number]; zoom: number; bearing: number; pitch: number };
+  basemap_style?: string;
+  visibility?: "private" | "internal" | "public";
+  /** Share with exactly these group ids; left out, the current groups stay. */
+  groups?: string[];
+  loss_report?: { items: GeoLensLossItem[]; summary: Record<string, number> };
+  layers: GeoLensManifestMapLayer[];
+}
+
+export interface GeoLensManifestRequest {
+  manifest_version: typeof GEOLENS_MANIFEST_VERSION;
+  dry_run: boolean;
+  client: { id: string; version: string; app?: string; project?: string };
+  catalog: { title: string };
+  datasets: GeoLensManifestDataset[];
+  maps?: GeoLensManifestMap[];
+  /** When public is refused for an item, write it as internal (warning A020) instead of failing it. */
+  public_fallback?: "internal";
+}
+
+export interface GeoLensManifestDatasetResult {
+  datasetKey: string;
+  action: "create" | "update" | "skip" | "blocked" | "error";
+  jobId: string | null;
+  datasetId: string | null;
+  message: string;
+  errors: string[];
+  messages: GeoLensManifestMessage[];
+  pageUrl: string | null;
+}
+
+export interface GeoLensManifestMapResult {
+  mapKey: string;
+  action: "create" | "update" | "skip" | "error";
+  mapId: string | null;
+  messages: GeoLensManifestMessage[];
+  viewerUrl: string | null;
+}
+
+export interface GeoLensManifestResponse {
+  accepted: boolean;
+  dryRun: boolean;
+  datasets: GeoLensManifestDatasetResult[];
+  maps: GeoLensManifestMapResult[];
+}
+
+function parseMessages(value: unknown): GeoLensManifestMessage[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const item = entry as Record<string, unknown>;
+    if (typeof item.code !== "string" || typeof item.message !== "string") return [];
+    const severity =
+      item.severity === "error" || item.severity === "warning" ? item.severity : "info";
+    return [
+      {
+        code: item.code,
+        severity,
+        message: item.message,
+        fix: typeof item.fix === "string" ? item.fix : null,
+        layer: typeof item.layer === "string" ? item.layer : null,
+      },
+    ];
+  });
+}
+
+function str(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+/** An absolute http(s) URL from a server answer, or null: only these become links. */
+function httpUrl(value: unknown): string | null {
+  const text = str(value);
+  if (!text) return null;
+  try {
+    const parsed = new URL(text);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Normalize a manifest apply answer, trusting none of its shape. */
+export function parseManifestResponse(body: unknown): GeoLensManifestResponse {
+  const root = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const datasets = Array.isArray(root.results)
+    ? root.results.flatMap((entry): GeoLensManifestDatasetResult[] => {
+        if (!entry || typeof entry !== "object") return [];
+        const item = entry as Record<string, unknown>;
+        const key = str(item.dataset_key);
+        if (!key) return [];
+        const action = ["create", "update", "skip", "blocked"].includes(item.action as string)
+          ? (item.action as GeoLensManifestDatasetResult["action"])
+          : "error";
+        const links = (item.links && typeof item.links === "object" ? item.links : {}) as Record<
+          string,
+          unknown
+        >;
+        return [
+          {
+            datasetKey: key,
+            action,
+            jobId: str(item.job_id),
+            datasetId: str(item.dataset_id),
+            message: typeof item.message === "string" ? item.message : "",
+            errors: stringList(item.errors),
+            messages: parseMessages(item.messages),
+            pageUrl: httpUrl(links.page),
+          },
+        ];
+      })
+    : [];
+  const maps = Array.isArray(root.maps)
+    ? root.maps.flatMap((entry): GeoLensManifestMapResult[] => {
+        if (!entry || typeof entry !== "object") return [];
+        const item = entry as Record<string, unknown>;
+        const key = str(item.map_key);
+        if (!key) return [];
+        const action = ["create", "update", "skip"].includes(item.action as string)
+          ? (item.action as GeoLensManifestMapResult["action"])
+          : "error";
+        const links = (item.links && typeof item.links === "object" ? item.links : {}) as Record<
+          string,
+          unknown
+        >;
+        return [
+          {
+            mapKey: key,
+            action,
+            mapId: str(item.map_id),
+            messages: parseMessages(item.messages),
+            viewerUrl: httpUrl(links.viewer),
+          },
+        ];
+      })
+    : [];
+  return { accepted: root.accepted === true, dryRun: root.dry_run === true, datasets, maps };
+}
+
+/** Send a manifest to `POST /api/ingest/manifest/apply`. */
+export async function applyManifest(
+  options: GeoLensClientOptions,
+  manifest: GeoLensManifestRequest,
+  fetchImpl: GeoLensFetch = defaultGeoLensFetch,
+  signal?: AbortSignal,
+): Promise<GeoLensManifestResponse> {
+  const res = await writeRequest(
+    `${options.baseUrl}/api/ingest/manifest/apply`,
+    "POST",
+    options,
+    manifest,
+    fetchImpl,
+    signal,
+    "GeoLens publish failed",
+  );
+  return parseManifestResponse(await res.json());
+}
+
+/**
+ * Stage one file for ingest (`POST /api/ingest/upload`) and return its job id,
+ * which a manifest names as `upload:<job_id>`. Nothing is ingested until a
+ * manifest (or the preview/commit flow) claims the upload.
+ */
+export async function uploadFile(
+  options: GeoLensClientOptions,
+  file: Blob,
+  filename: string,
+  fetchImpl: GeoLensFetch = defaultGeoLensFetch,
+  signal?: AbortSignal,
+): Promise<string> {
+  const url = `${options.baseUrl}/api/ingest/upload`;
+  if (!HTTP_URL_RE.test(url)) throw new Error("GeoLens URL must be http(s)");
+  const form = new FormData();
+  form.append("file", file, filename);
+  // No Content-Type header: the transport writes the multipart boundary.
+  const res = await fetchImpl(url, {
+    method: "POST",
+    headers: authHeaders(options),
+    body: form,
+    signal,
+  });
+  if (!res.ok) throw await writeError(res, "GeoLens upload failed");
+  const body = (await res.json()) as Record<string, unknown> | null;
+  const jobId = str(body?.job_id);
+  if (!jobId) throw new Error("GeoLens upload answered without a job id");
+  return jobId;
+}
+
+/** An ingest job's state, from `GET /api/jobs/{job_id}`. */
+export interface GeoLensJobStatus {
+  status: "pending" | "running" | "complete" | "failed" | "cancelled" | "fanned_out";
+  datasetId: string | null;
+  errorMessage: string | null;
+}
+
+export async function fetchJobStatus(
+  options: GeoLensClientOptions,
+  jobId: string,
+  fetchImpl: GeoLensFetch = defaultGeoLensFetch,
+  signal?: AbortSignal,
+): Promise<GeoLensJobStatus> {
+  const body = (await getJson(
+    `${options.baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
+    options,
+    fetchImpl,
+    signal,
+  )) as Record<string, unknown> | null;
+  const status = str(body?.status);
+  const known = ["pending", "running", "complete", "failed", "cancelled", "fanned_out"];
+  // No status yet reads as still running; a status this client doesn't know
+  // (a new server state) fails fast with its name rather than being polled
+  // until the deadline.
+  const unknown = status !== null && !known.includes(status);
+  return {
+    status: (status === null
+      ? "running"
+      : unknown
+        ? "failed"
+        : status) as GeoLensJobStatus["status"],
+    datasetId: str(body?.dataset_id),
+    errorMessage: unknown
+      ? `the server reported an unknown job status "${status}"`
+      : str(body?.error_message),
+  };
+}
+
+/**
+ * Cancel a staged upload the server no longer needs, which it asks for when a
+ * manifest entry is unchanged (`skip`). Best effort: a failure leaves a pending
+ * job the server expires on its own.
+ */
+export async function cancelJob(
+  options: GeoLensClientOptions,
+  jobId: string,
+  fetchImpl: GeoLensFetch = defaultGeoLensFetch,
+  signal?: AbortSignal,
+): Promise<void> {
+  try {
+    await writeRequest(
+      `${options.baseUrl}/api/jobs/${encodeURIComponent(jobId)}/cancel`,
+      "POST",
+      options,
+      undefined,
+      fetchImpl,
+      signal,
+      "GeoLens cancel failed",
+    );
+  } catch {
+    // Best effort, see above.
+  }
 }

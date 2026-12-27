@@ -9,6 +9,7 @@ import {
   type MapPreferences,
   type StoryChapterLocation,
 } from "@geolibre/core";
+import { loadGeometryBuffer } from "../packages/map/src/derived-geometry";
 import {
   ARCGIS_WORLD_ELEVATION_URL,
   ArcgisEngine,
@@ -81,6 +82,7 @@ function makeSdk() {
       }
       minScale: number;
       maxScale: number;
+      renderer: unknown;
       loaded = true;
       loadStatus = "loaded" as const;
       loadError = null;
@@ -94,6 +96,7 @@ function makeSdk() {
         this.visible = (props.visible as boolean) ?? true;
         this.minScale = (props.minScale as number) ?? 0;
         this.maxScale = (props.maxScale as number) ?? 0;
+        this.renderer = props.renderer;
         if (Array.isArray(props.graphics)) this.graphics.addMany(props.graphics);
         created.push(this as unknown as FakeLayer);
       }
@@ -505,6 +508,24 @@ describe("ArcgisEngine camera moves", () => {
     await Promise.resolve();
     assert.equal(goTo.length, 1);
     assert.ok("xmin" in (goTo[0] as { target: object }).target);
+  });
+  it("applies maxZoom and pitch options in fitBounds", () => {
+    const { engine, goTo } = makeSceneEngine();
+    engine.fitBounds([-0.00001, -0.00001, 0.00001, 0.00001], {
+      padding: 40,
+      maxZoom: 18,
+      pitch: 30,
+    });
+    const capped = (goTo.at(-1) as { target: { center?: number[]; zoom?: number; tilt?: number } })
+      .target;
+    assert.deepEqual(capped.center, [0, 0]);
+    assert.equal(capped.zoom, 18);
+    assert.equal(capped.tilt, 30);
+
+    engine.fitBounds([-10, -10, 10, 10], { padding: 40, maxZoom: 20, pitch: 25 });
+    const pitched = (goTo.at(-1) as { target: { target?: object; tilt?: number } }).target;
+    assert.ok(pitched.target && "xmin" in pitched.target);
+    assert.equal(pitched.tilt, 25);
   });
   it("flies to a point-sized extent at zoom 14 or closer", () => {
     const { engine, goTo, rawView } = makeEngine();
@@ -1084,6 +1105,30 @@ describe("ArcgisEngine layer sync", () => {
   beforeEach(() => {
     useAppStore.getState().newProject();
   });
+  it("draws buffers once their code is loaded, with no change to the layers", async () => {
+    const { engine, layers, view } = makeEngine();
+    const style = { ...DEFAULT_LAYER_STYLE, geometryGenerator: "buffer" } as const;
+    engine.syncLayers([{ ...SQUARE, style }]);
+    const before = layers.items.length;
+    assert.ok(engine.getRenderStatus().pending.includes("Buffer geometry"));
+    let captured = 0;
+    view.takeScreenshot = async () => {
+      captured = layers.items.length;
+      return { dataUrl: "data:image/png;base64,", data: {} as ImageData };
+    };
+    const capture = engine.captureImage();
+    const doomed = makeEngine();
+    doomed.engine.syncLayers([{ ...SQUARE, style }]);
+    const abortedCapture = doomed.engine.captureImage();
+    doomed.engine.destroy();
+    await assert.rejects(abortedCapture, /destroyed during capture/);
+    await loadGeometryBuffer();
+    await new Promise(setImmediate);
+    assert.ok(!engine.getRenderStatus().pending.includes("Buffer geometry"));
+    assert.equal(layers.items.length, before + 1);
+    await capture;
+    assert.equal(captured, before + 1, "the screenshot has the buffers");
+  });
   it("builds one SDK layer per geometry kind and stacks them in store order", () => {
     const { engine, layers, created } = makeEngine();
     const other = geojsonLayer({
@@ -1115,18 +1160,34 @@ describe("ArcgisEngine layer sync", () => {
     );
     assert.equal(created.length, 3);
   });
-  it("applies visibility and opacity in place, rebuilds on a style change, removes on drop", () => {
+  it("applies visibility, opacity and simple style changes in place, rebuilds on structural changes, removes on drop", () => {
     const { engine, layers, created } = makeEngine();
     engine.syncLayers([SQUARE]);
     const before = [...layers.items];
     engine.syncLayers([{ ...SQUARE, visible: false, opacity: 0.4 }]);
     assert.equal(created.length, 2);
     assert.ok(before.every((l) => l.visible === false && l.opacity === 0.4));
+    // Simple single-symbol style edits update the native renderer in place without rebuilding.
     engine.syncLayers([{ ...SQUARE, style: { ...DEFAULT_LAYER_STYLE, fillColor: "#ff0000" } }]);
+    assert.equal(created.length, 2);
+    assert.ok(before.every((l) => !l.destroyed));
+    const updatedSymbol = (before[0].renderer as { symbol: { color: number[] } }).symbol;
+    assert.deepEqual(updatedSymbol.color.slice(0, 3), [255, 0, 0]);
+    // Adding labels requires rebuilding the native GeoJSONLayer.
+    engine.syncLayers([
+      {
+        ...SQUARE,
+        style: {
+          ...DEFAULT_LAYER_STYLE,
+          fillColor: "#ff0000",
+          labels: { ...DEFAULT_LAYER_STYLE.labels, enabled: true, field: "name" },
+        },
+      },
+    ]);
     assert.equal(created.length, 4);
     assert.ok(before.every((l) => l.destroyed));
     const rebuilt = layers.items[0];
-    const symbol = (rebuilt.props.renderer as { symbol: { color: number[] } }).symbol;
+    const symbol = (rebuilt.renderer as { symbol: { color: number[] } }).symbol;
     assert.deepEqual(symbol.color.slice(0, 3), [255, 0, 0]);
     engine.syncLayers([]);
     assert.equal(layers.length, 0);
@@ -1330,7 +1391,7 @@ describe("ArcgisEngine layer sync", () => {
       Object.assign(globalThis, previous);
     }
   });
-  it("reuses a GeoJSON plan across opacity, visibility and name changes", () => {
+  it("reuses a GeoJSON plan across opacity, visibility, name and simple style changes", () => {
     const { engine, created } = makeEngine();
     engine.syncLayers([SQUARE]);
     const count = created.length;
@@ -1340,8 +1401,22 @@ describe("ArcgisEngine layer sync", () => {
     assert.equal(native.opacity, 0.4);
     assert.equal(native.visible, false);
     assert.equal(native.title, "Renamed");
-    // A re-style still rebuilds.
+    // Simple fill color updates the renderer in place without rebuilding.
     engine.syncLayers([{ ...SQUARE, style: { ...DEFAULT_LAYER_STYLE, fillColor: "#00ff00" } }]);
+    assert.equal(created.length, count);
+    const updatedSymbol = (native.renderer as { symbol: { color: number[] } }).symbol;
+    assert.deepEqual(updatedSymbol.color.slice(0, 3), [0, 255, 0]);
+    // Structural changes (such as enabling labels) still rebuild.
+    engine.syncLayers([
+      {
+        ...SQUARE,
+        style: {
+          ...DEFAULT_LAYER_STYLE,
+          fillColor: "#00ff00",
+          labels: { ...DEFAULT_LAYER_STYLE.labels, enabled: true, field: "name" },
+        },
+      },
+    ]);
     assert.ok(created.length > count);
   });
   it("recompiles zoom-dependent layers when the integer zoom changes", () => {
@@ -1350,11 +1425,121 @@ describe("ArcgisEngine layer sync", () => {
       { ...SQUARE, style: { ...DEFAULT_LAYER_STYLE, strokeWidthUnit: "meters", strokeWidth: 100 } },
     ]);
     const count = created.length;
+    const polygonLayer = created[0];
+    const widthAtZoom5 = (polygonLayer.renderer as { symbol: { outline?: { width?: unknown } } })
+      .symbol.outline?.width;
     fireWatchers();
     assert.equal(created.length, count);
+    assert.equal(
+      (polygonLayer.renderer as { symbol: { outline?: { width?: unknown } } }).symbol.outline
+        ?.width,
+      widthAtZoom5,
+    );
     rawView.zoom = 9;
     fireWatchers();
-    assert.ok(created.length > count);
+    // Zoom-dependent stroke width updates the renderer in place without recreating the layer.
+    assert.equal(created.length, count);
+    const widthAtZoom9 = (polygonLayer.renderer as { symbol: { outline?: { width?: unknown } } })
+      .symbol.outline?.width;
+    assert.notEqual(widthAtZoom9, widthAtZoom5);
+  });
+  it("rebuilds when a rule-based filter switches to a different equal-count feature subset", () => {
+    const { engine, created } = makeEngine();
+    const twoPolygons = geojsonLayer({
+      id: "rule-polys",
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            id: "a",
+            properties: { kind: "A" },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [0, 0],
+                  [1, 0],
+                  [1, 1],
+                  [0, 1],
+                  [0, 0],
+                ],
+              ],
+            },
+          },
+          {
+            type: "Feature",
+            id: "b",
+            properties: { kind: "B" },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [2, 2],
+                  [3, 2],
+                  [3, 3],
+                  [2, 3],
+                  [2, 2],
+                ],
+              ],
+            },
+          },
+        ],
+      },
+      style: {
+        ...DEFAULT_LAYER_STYLE,
+        vectorStyleMode: "rule-based",
+        vectorRules: [
+          {
+            id: "r1",
+            label: "Only A",
+            enabled: true,
+            isElse: false,
+            filter: JSON.stringify(["==", ["get", "kind"], "A"]),
+            color: "#ff0000",
+          },
+          {
+            id: "else",
+            label: "Else",
+            enabled: false,
+            isElse: true,
+            filter: "",
+            color: "#cccccc",
+          },
+        ],
+      },
+    });
+    engine.syncLayers([twoPolygons]);
+    const count = created.length;
+    const firstNative = created[count - 1];
+    engine.syncLayers([
+      {
+        ...twoPolygons,
+        style: {
+          ...twoPolygons.style,
+          vectorRules: [
+            {
+              id: "r1",
+              label: "Only B",
+              enabled: true,
+              isElse: false,
+              filter: JSON.stringify(["==", ["get", "kind"], "B"]),
+              color: "#0000ff",
+            },
+            {
+              id: "else",
+              label: "Else",
+              enabled: false,
+              isElse: true,
+              filter: "",
+              color: "#cccccc",
+            },
+          ],
+        },
+      },
+    ]);
+    assert.ok(created.length > count, "expected equal-count rule change to rebuild native layer");
+    assert.equal(firstNative.destroyed, true);
   });
 });
 
@@ -1387,6 +1572,48 @@ describe("ArcgisEngine basemap", () => {
     engine.setBasemap(undefined, "arcgis/streets");
     assert.notEqual(map.basemap as unknown, "arcgis/streets");
     assert.ok(map.basemap);
+  });
+});
+
+describe("ArcgisEngine partial layer construction (#3697)", () => {
+  it("destroys the parts already built when a later part fails to construct", () => {
+    const fake = makeEngine();
+    const layerClasses = fake.sdk.layers as unknown as Record<string, unknown>;
+    const Real = layerClasses.GeoJSONLayer as new (props: Record<string, unknown>) => FakeLayer;
+    let built = 0;
+    layerClasses.GeoJSONLayer = function (props: Record<string, unknown>) {
+      if (++built === 2) throw new Error("second part failed");
+      return new Real(props);
+    };
+    // SQUARE is mixed geometry: a polygon part and a point part.
+    fake.engine.syncLayers([SQUARE]);
+    const parts = fake.created.filter((l) => l.kind === "geojson");
+    assert.equal(parts.length, 1);
+    assert.equal(parts[0].destroyed, true, "the first part is not stranded");
+    assert.equal(fake.layers.items.length, 0);
+    // The failure is reported on the layer rather than thrown out of the sync.
+    assert.match(String(fake.engine["errors"].get("layer:layer-a")), /second part failed/);
+  });
+
+  it("destroys every part when map.add fails part way", () => {
+    const fake = makeEngine();
+    const map = fake.map as unknown as { add: (layer: FakeLayer) => void };
+    const realAdd = map.add;
+    let adds = 0;
+    map.add = (layer) => {
+      if (++adds === 1) return realAdd(layer);
+      throw new Error("add failed");
+    };
+    // An inverted-fill mask plus the polygon and point parts: three layers, so
+    // one is still unadded when the second add throws.
+    fake.engine.syncLayers([{ ...SQUARE, style: { ...SQUARE.style, invertedFillEnabled: true } }]);
+    const parts = fake.created.filter((l) => l.kind === "geojson");
+    assert.equal(parts.length, 3);
+    assert.ok(
+      parts.every((part) => part.destroyed),
+      "no part is left undestroyed",
+    );
+    assert.equal(fake.layers.items.length, 0);
   });
 });
 
@@ -1603,6 +1830,101 @@ describe("ArcgisEngine picking and highlight", () => {
     assert.equal((await engine.getLayerGeoJson("fs"))?.features.length, 1);
     assert.equal(calls, 2);
   });
+  describe("synchronous identify cache (#3697)", () => {
+    const SERVICE = {
+      ...geojsonLayer({ id: "fs", name: "Service", geojson: undefined }),
+      type: "arcgis" as const,
+      source: { type: "geojson", url: "https://h/rest/services/X/FeatureServer/0" },
+    };
+    /** A service hit at (0.5, 0.5); its features are only reachable by hit test. */
+    function serviceHit(fake: ReturnType<typeof makeEngine>) {
+      const service = fake.layers.items.find((l) => l.kind === "feature")!;
+      fake.setHitResults([
+        {
+          type: "graphic",
+          graphic: {
+            attributes: { OBJECTID: 7 },
+            layer: service,
+            geometry: { type: "point", x: 0.5, y: 0.5, spatialReference: { wkid: 4326 } },
+          },
+        },
+      ]);
+    }
+
+    it("does not answer an unscoped lookup from a layer-scoped hit", async () => {
+      const fake = makeEngine();
+      fake.engine.syncLayers([SQUARE, SERVICE]);
+      serviceHit(fake);
+      await fake.engine.identifyFeaturesAt({ x: 0.5, y: 0.5 }, "fs");
+      // The square under the same point is found from the store's geometry.
+      const ids = fake.engine.identifyFeatures([0.5, 0.5]).map((f) => f.layerId);
+      assert.ok(ids.includes("layer-a"), `expected the square, got ${JSON.stringify(ids)}`);
+      // The scoped lookup it was taken for is still served from the cache.
+      assert.equal(fake.engine.identifyFeatures([0.5, 0.5], "fs")[0]?.featureId, "7");
+    });
+
+    it("drops the cached hit when a sync hides a layer, but not on an opacity change", async () => {
+      const fake = makeEngine();
+      fake.engine.syncLayers([SERVICE]);
+      serviceHit(fake);
+      await fake.engine.identifyFeaturesAt({ x: 0.5, y: 0.5 });
+      fake.engine.syncLayers([{ ...SERVICE, opacity: 0.4 }]);
+      assert.equal(fake.engine.identifyFeatures([0.5, 0.5]).length, 1);
+      fake.engine.syncLayers([{ ...SERVICE, opacity: 0.4, visible: false }]);
+      assert.deepEqual(fake.engine.identifyFeatures([0.5, 0.5]), []);
+    });
+
+    it("does not let a hit test that spans a layer change repopulate the cache", async () => {
+      const fake = makeEngine();
+      fake.engine.syncLayers([SERVICE]);
+      serviceHit(fake);
+      const pending = fake.engine.identifyFeaturesAt({ x: 0.5, y: 0.5 });
+      fake.engine.syncLayers([{ ...SERVICE, visible: false }]);
+      // The caller still gets the answer it asked for...
+      assert.equal((await pending).length, 1);
+      // ...but later synchronous lookups do not reuse it.
+      assert.deepEqual(fake.engine.identifyFeatures([0.5, 0.5]), []);
+    });
+  });
+  it("drops rows repeated across overlapping service pages by object id (#3697)", async () => {
+    const { engine, layers } = makeEngine();
+    engine.syncLayers([
+      {
+        ...geojsonLayer({ id: "fs", name: "Service", geojson: undefined }),
+        type: "arcgis",
+        source: { type: "geojson", url: "https://h/rest/services/X/FeatureServer/0" },
+      },
+    ]);
+    const service = layers.items[0] as (typeof layers.items)[0] & {
+      queryFeatures?: unknown;
+      objectIdField?: string;
+    };
+    service.objectIdField = "OBJECTID";
+    const point = { type: "point" as const, x: 3, y: 4, spatialReference: { wkid: 4326 } };
+    const starts: unknown[] = [];
+    // No ORDER BY support: each later page overlaps the one before it, and
+    // the second even repeats the first page's first row.
+    const pages: Record<string, number[]> = { first: [1, 2], 2: [1, 3], 4: [3, 4] };
+    service.queryFeatures = async (query: { start?: number; num?: number }) => {
+      starts.push(query.start === undefined ? undefined : [query.start, query.num]);
+      const oids = pages[query.start === undefined ? "first" : String(query.start)];
+      return {
+        exceededTransferLimit: query.start !== 4,
+        features: oids.map((oid) => ({
+          attributes: { OBJECTID: oid },
+          geometry: point,
+          layer: null,
+        })),
+      };
+    };
+    const collection = await engine.getLayerGeoJson("fs");
+    assert.deepEqual(
+      collection?.features.map((f) => f.id),
+      [1, 2, 3, 4],
+    );
+    // The next offset counts the rows the service sent, not the kept ones.
+    assert.deepEqual(starts, [undefined, [2, 2], [4, 2]]);
+  });
   it("keeps synchronous control results when a native hit test outlives the engine", async () => {
     const { setArcgisControlPicker } = await import("../packages/map/src/arcgis-control-adapters");
     const { engine, setHitResults } = makeEngine();
@@ -1723,7 +2045,339 @@ describe("ArcgisEngine 3D scenes", () => {
     assert.equal(makeEngine().engine.readProjection(), "mercator");
   });
 
-  it("writes heading and tilt through goTo, clamped to the project's pitch limit", () => {
+  it("points arrows with a bearing by the scene's heading, again after each turn", () => {
+    const arrowLayer = (direction: "sides" | "bearing") =>
+      geojsonLayer({
+        id: direction,
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: { speed: 5, to: 90 },
+              geometry: { type: "Point", coordinates: [5, 5] },
+            },
+          ],
+        },
+        style: {
+          ...DEFAULT_LAYER_STYLE,
+          geometryGenerator: "arrow",
+          geometryGeneratorArrowProperty: "speed",
+          geometryGeneratorArrowDirection: direction,
+          geometryGeneratorArrowBearingProperty: "to",
+        },
+      });
+    const variablesOf = (layer: { renderer?: unknown }) =>
+      (layer.renderer as { visualVariables?: Record<string, unknown>[] }).visualVariables;
+    const turnedBy = (heading: number) => [
+      {
+        type: "rotation",
+        rotationType: "geographic",
+        valueExpression: `$feature.gl__bearing - (${heading})`,
+      },
+    ];
+
+    const { engine, created, rawView, fireWatchers } = makeSceneEngine();
+    engine.syncLayers([arrowLayer("bearing"), arrowLayer("sides")]);
+    // Each layer's own points, then its arrows.
+    const [, bearing, , sides] = created.filter((layer) => layer.kind === "geojson");
+    fireWatchers();
+    assert.deepEqual(variablesOf(bearing), turnedBy(30));
+    rawView.camera!.heading = 200.4;
+    fireWatchers();
+    assert.deepEqual(variablesOf(bearing), turnedBy(200));
+    assert.equal(variablesOf(sides), undefined);
+    // Nothing to redraw while the heading holds.
+    const { renderer } = bearing;
+    fireWatchers();
+    assert.equal(bearing.renderer, renderer);
+    // A layer added later starts out by the current heading.
+    engine.syncLayers([{ ...arrowLayer("bearing"), id: "later" }]);
+    assert.deepEqual(variablesOf(created.at(-1)!), turnedBy(200));
+
+    // A flat map turns them with itself.
+    const flat = makeEngine();
+    flat.rawView.rotation = 90;
+    flat.engine.syncLayers([arrowLayer("bearing")]);
+    flat.fireWatchers();
+    assert.deepEqual(variablesOf(flat.created.at(-1)!), [
+      { type: "rotation", rotationType: "geographic", field: "gl__bearing" },
+    ]);
+  });
+
+  /** Points that draw nothing, like those that wind arrows are clicked through. */
+  const winds = (style: Partial<typeof DEFAULT_LAYER_STYLE> = {}, id = "winds") =>
+    geojsonLayer({
+      id,
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          [0, 0],
+          [1, 0],
+          [179.8, 0],
+        ].map((coordinates, index) => ({
+          type: "Feature",
+          id: `wind-${index}`,
+          properties: { speed: index },
+          geometry: { type: "Point", coordinates },
+        })),
+      },
+      style: {
+        ...DEFAULT_LAYER_STYLE,
+        fillOpacity: 0,
+        strokeWidth: 0,
+        circleRadius: 18,
+        ...style,
+      },
+    });
+
+  it("keeps the nearest of the points that draw nothing, and every one that shows", async () => {
+    const { engine, layers, setHitResults } = makeEngine();
+    engine.syncLayers([winds(), winds({ fillOpacity: 1 }, "stations")]);
+    const natives = layers.items.filter(({ props }) => props.geometryType === "point");
+    assert.equal(natives.length, 2);
+    const hits = (order: string[]) =>
+      natives.flatMap((layer) =>
+        order.map((id) => ({
+          type: "graphic",
+          graphic: { attributes: { [ARCGIS_ID_FIELD]: id, gl__sym: "s0" }, layer },
+        })),
+      );
+    for (const order of [
+      ["wind-0", "wind-1"],
+      ["wind-1", "wind-0"],
+    ]) {
+      setHitResults(hits(order));
+      const found = await engine.identifyFeaturesAt({ x: 0.6, y: 0 });
+      const ids = (layerId: string) =>
+        found.filter((hit) => hit.layerId === layerId).map(({ featureId }) => featureId);
+      assert.deepEqual(ids("winds"), ["wind-1"]);
+      assert.deepEqual(ids("stations"), order);
+      assert.deepEqual(engine.identifyFeatures([0.6, 0], "winds").length, 1);
+    }
+  });
+
+  it("preserves overlapping hidden-circle points when labels make them visible", async () => {
+    const { engine, layers, setHitResults } = makeEngine();
+    engine.syncLayers([
+      winds(
+        { labels: { ...DEFAULT_LAYER_STYLE.labels, enabled: true, field: "speed" } },
+        "labeled",
+      ),
+    ]);
+    const [native] = layers.items.filter(({ props }) => props.geometryType === "point");
+    assert.ok(native);
+    setHitResults(
+      ["wind-0", "wind-1"].map((id) => ({
+        type: "graphic",
+        graphic: { attributes: { [ARCGIS_ID_FIELD]: id, gl__sym: "s0" }, layer: native },
+      })),
+    );
+    const found = await engine.identifyFeaturesAt({ x: 0.6, y: 0 });
+    assert.deepEqual(
+      found.map(({ featureId }) => featureId),
+      ["wind-0", "wind-1"],
+    );
+  });
+
+  it("keeps the nearest hidden point on uncached synchronous identifyFeatures too", () => {
+    const { engine, rawView } = makeEngine();
+    rawView.scale = zoomToScale(1);
+    const closeWinds = geojsonLayer({
+      id: "winds",
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          [0, 0],
+          [0.01, 0],
+        ].map((coordinates, index) => ({
+          type: "Feature",
+          id: `wind-${index}`,
+          properties: { speed: index },
+          geometry: { type: "Point", coordinates },
+        })),
+      },
+      style: {
+        ...DEFAULT_LAYER_STYLE,
+        fillOpacity: 0,
+        strokeWidth: 0,
+        circleRadius: 18,
+      },
+    });
+    engine.syncLayers([closeWinds]);
+    const found = engine.identifyFeatures([0.009, 0], "winds");
+    assert.deepEqual(
+      found.map(({ featureId }) => featureId),
+      ["wind-1"],
+    );
+  });
+
+  for (const [what, shown, labels] of [
+    ["labels without duplicates", [{ name: "A" }, { name: "B" }], { dedupe: "unique" }],
+    [
+      "text markers",
+      ["A", "B"].map((text) => ({ __gm_shape: "text_marker", __gm_text: text })),
+      { enabled: false },
+    ],
+  ] as const)
+    it(`keeps every point that ${what} show, and the nearest of the rest`, async () => {
+      const { engine, layers, rawView, setHitResults } = makeEngine();
+      rawView.scale = zoomToScale(1);
+      const all = [...shown, {}, {}].map((properties, index) => ({
+        type: "Feature" as const,
+        id: `point-${index}`,
+        properties,
+        geometry: { type: "Point" as const, coordinates: [index / 100, 0] },
+      }));
+      engine.syncLayers([
+        {
+          ...winds({
+            labels: {
+              ...DEFAULT_LAYER_STYLE.labels,
+              enabled: true,
+              field: "name",
+              ...labels,
+            },
+          }),
+          geojson: { type: "FeatureCollection", features: all },
+        },
+      ]);
+      const click = 0.028;
+      const ids = (found: { featureId: string | null }[]) => found.map((hit) => hit.featureId);
+      const expected = ["point-0", "point-1", "point-3"];
+      assert.deepEqual(ids(engine.identifyFeatures([click, 0])), expected);
+
+      const [native] = layers.items.filter(({ props }) => props.geometryType === "point");
+      setHitResults(
+        all.map(({ id }) => ({
+          type: "graphic",
+          graphic: { attributes: { [ARCGIS_ID_FIELD]: id, gl__sym: "s0" }, layer: native },
+        })),
+      );
+      assert.deepEqual(ids(await engine.identifyFeaturesAt({ x: click, y: 0 })), expected);
+    });
+
+  it("goes through the points of a layer once, not on every pointer move", () => {
+    const { engine, rawView } = makeEngine();
+    rawView.scale = zoomToScale(1);
+    const layer = winds({
+      vectorStyleMode: "categorized",
+      vectorStyleProperty: "speed",
+      vectorStyleStops: [
+        { value: 0, color: "#ff0000" },
+        { value: 1, color: "#00ff00" },
+      ],
+    });
+    engine.syncLayers([layer]);
+    const { plan } = (
+      engine as unknown as { natives: Map<string, { plan: { parts: { features?: unknown }[] } }> }
+    ).natives.get(layer.id)!;
+    let reads = 0;
+    for (const part of plan.parts) {
+      const { features } = part;
+      Object.defineProperty(part, "features", { get: () => ((reads += 1), features) });
+    }
+    assert.equal(engine.identifyFeatures([0.01, 0]).length, 1);
+    const once = reads;
+    assert.ok(once > 0);
+    assert.equal(engine.identifyFeatures([0.02, 0]).length, 1);
+    engine.syncLayers([{ ...layer, opacity: 0.5 }]);
+    assert.equal(engine.identifyFeatures([0.03, 0]).length, 1);
+    assert.equal(reads, once);
+  });
+
+  it("finds the nearest point that draws nothing, which the scene's hit test passes over", async () => {
+    const { engine, rawView, setHitResults } = makeSceneEngine();
+    setHitResults([]);
+    rawView.scale = zoomToScale(5);
+    // 20 px to a degree, and a click past the date line is on the same globe.
+    const wrap = (lng: number) => ((((lng + 180) % 360) + 360) % 360) - 180;
+    rawView.toMap = ({ x, y }) => ({ longitude: wrap(x / 20), latitude: y / 20, x, y });
+    rawView.toScreen = ({ longitude = 0, latitude = 0 }) => ({
+      x: 20 * (longitude < 0 ? longitude + 360 : longitude),
+      y: 20 * latitude,
+    });
+    const click = async (x: number, y = 0, layerId?: string) =>
+      (await engine.identifyFeaturesAt({ x, y }, layerId)).map((hit) => [
+        hit.featureId,
+        hit.properties.speed,
+      ]);
+
+    engine.syncLayers([winds(), SQUARE]);
+    assert.deepEqual(await click(8), [["wind-0", 0]]);
+    assert.deepEqual(await click(12), [["wind-1", 1]]);
+    assert.deepEqual(await click(20, 17), [["wind-1", 1]]);
+    assert.deepEqual(await click(20, 19), []);
+    assert.deepEqual(await click(20 * 180.2), [["wind-2", 2]]);
+    assert.deepEqual(await click(12, 0, "winds"), [["wind-1", 1]]);
+    assert.deepEqual(await click(12, 0, SQUARE.id), []);
+
+    // What shows is left to the hit test, and so is a layer that is not drawn here.
+    for (const style of [
+      { fillOpacity: 0.5 },
+      { strokeWidth: 1 },
+      { minZoom: 6 },
+      { maxZoom: 4 },
+    ]) {
+      engine.syncLayers([winds(style)]);
+      assert.deepEqual(await click(12), [], JSON.stringify(style));
+    }
+    engine.syncLayers([{ ...winds(), visible: false }]);
+    assert.deepEqual(await click(12), []);
+  });
+
+  it("reports non-Mercator 2D spatial references via readDisplayWkid", () => {
+    const webMercator = makeEngine();
+    (webMercator.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 3857,
+      isWebMercator: true,
+    };
+    assert.equal(webMercator.engine.readDisplayWkid(), null);
+
+    (webMercator.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 102100,
+    };
+    assert.equal(webMercator.engine.readDisplayWkid(), null);
+
+    const plateCarree = makeEngine();
+    (plateCarree.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 4326,
+      isWebMercator: false,
+      isWGS84: true,
+    };
+    assert.equal(plateCarree.engine.readDisplayWkid(), 4326);
+
+    const robinson = makeEngine();
+    (robinson.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 54030,
+      isWebMercator: false,
+    };
+    assert.equal(robinson.engine.readDisplayWkid(), 54030);
+
+    const globe = makeSceneEngine("global");
+    (globe.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 4326,
+      isWebMercator: false,
+    };
+    assert.equal(globe.engine.readDisplayWkid(), null);
+  });
+
+  it("finishes a running orientation reset when the other one starts (#4137)", async () => {
+    const { engine, goTo } = makeSceneEngine();
+    const last = () => goTo.at(-1) as { target: unknown; options: unknown };
+    engine.resetNorth();
+    assert.deepEqual(last(), { target: { heading: 0 }, options: { duration: 300 } });
+    engine.resetPitch();
+    assert.deepEqual(last().target, { heading: 0, tilt: 0 });
+    // The goTo settling ends the reset, and with it what is carried over.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    engine.resetPitch();
+    assert.deepEqual(last().target, { tilt: 0 });
+    engine.resetNorth();
+    assert.deepEqual(last().target, { heading: 0, tilt: 0 });
+  });
+
+  it("writes heading and tilt through goTo, clamped to the project's pitch limit", async () => {
     const { engine, goTo, rawView } = makeSceneEngine();
     engine.applyMapPreferences(PREFERENCES);
     assert.equal((rawView.constraints as { tilt: { max: number } }).tilt.max, 60);
@@ -1736,6 +2390,7 @@ describe("ArcgisEngine 3D scenes", () => {
     assert.equal(goTo.length, count + 1);
     engine.resetNorthPitch();
     assert.deepEqual((goTo.at(-1) as { target: unknown }).target, { heading: 0, tilt: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
     engine.resetPitch();
     assert.deepEqual((goTo.at(-1) as { target: unknown }).target, { tilt: 0 });
     engine.flyTo({ bearing: 10, pitch: 30 });

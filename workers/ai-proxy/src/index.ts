@@ -65,9 +65,32 @@ function jsonError(message: string, status: number, headers?: HeadersInit): Resp
   return Response.json({ error: { message, type: "geolibre_proxy_error" } }, { status, headers });
 }
 
-function parseList(value: string): Set<string> {
+function combineAbortSignals(
+  requestSignal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal,
+): AbortSignal {
+  if (!requestSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([requestSignal, timeoutSignal]);
+  }
+  const combined = new AbortController();
+  const forward = (source: AbortSignal) => {
+    if (!combined.signal.aborted) combined.abort(source.reason);
+  };
+  if (requestSignal.aborted) {
+    forward(requestSignal);
+  } else if (timeoutSignal.aborted) {
+    forward(timeoutSignal);
+  } else {
+    requestSignal.addEventListener("abort", () => forward(requestSignal), { once: true });
+    timeoutSignal.addEventListener("abort", () => forward(timeoutSignal), { once: true });
+  }
+  return combined.signal;
+}
+
+function parseList(value: string | undefined): Set<string> {
   return new Set(
-    value
+    (value ?? "")
       .split(",")
       .map((item) => item.trim())
       .filter(Boolean),
@@ -99,6 +122,12 @@ function responseHeaders(origin: string | null): Headers {
   return origin ? corsHeaders(origin) : new Headers();
 }
 
+function hasJsonContentType(request: Request): boolean {
+  const raw = request.headers.get("Content-Type");
+  if (!raw) return false;
+  return raw.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
 async function hasValidInstanceToken(request: Request, env: Env): Promise<boolean> {
   const supplied = request.headers.get("X-GeoLibre-Instance-Token") ?? "";
   const expected = env.GEOLIBRE_AI_PROXY_TOKEN ?? "";
@@ -115,7 +144,7 @@ async function hasValidInstanceToken(request: Request, env: Env): Promise<boolea
 }
 
 async function readBoundedJson(
-  request: Request,
+  request: Request | Response,
   maximumBytes: number,
 ): Promise<Record<string, unknown>> {
   const declaredLength = Number.parseInt(request.headers.get("Content-Length") ?? "", 10);
@@ -283,11 +312,14 @@ export function parseMessagesSearchResponse(data: unknown, limit = 20): Messages
 
   const searched = new Map<string, { title: string; published_date?: string }>();
   const textParts: string[] = [];
+  let rawSearchHits = 0;
   for (const block of content) {
     if (block?.type === "web_search_tool_result" && Array.isArray(block.content)) {
       for (const hit of block.content as Record<string, unknown>[]) {
-        const url = typeof hit?.url === "string" ? hit.url : "";
+        const url = typeof hit?.url === "string" ? hit.url.trim() : "";
         if (!url) continue;
+        rawSearchHits += 1;
+        if (!/^https?:\/\//i.test(url)) continue;
         // page_age is absent for many pages and arrives as the string "None".
         const age =
           typeof hit.page_age === "string" && hit.page_age !== "None" ? hit.page_age : undefined;
@@ -311,19 +343,21 @@ export function parseMessagesSearchResponse(data: unknown, limit = 20): Messages
   // empty content array -- the search ran, the citations just never reach us.
   // Checking claimed URLs against that empty set would drop every result and
   // leave the client an answer with no sources at all, so grounding is enforced
-  // only when there is something to ground against. The residual trust boundary
-  // is real and worth naming: against a backend that *always* strips the hits,
-  // no URL is ever verified and an invented one would reach the client looking
-  // citable. That case is indistinguishable from a genuinely empty search, so
-  // the flag rides along on the payload and the route logs it -- an operator
-  // pointing SEARCH_MESSAGES_URL at such a backend can see it in the logs
-  // rather than infer it.
-  const grounded = searched.size > 0;
+  // whenever the search tool returned any raw result entries (even if every
+  // returned URL was subsequently discarded for using an unsafe scheme, in
+  // which case claimed citations are dropped rather than treated as ungrounded).
+  // The residual trust boundary is real and worth naming: against a backend
+  // that *always* strips the hits, no URL is ever verified and an invented one
+  // would reach the client looking citable. That case is indistinguishable from
+  // a genuinely empty search, so the flag rides along on the payload and the
+  // route logs it -- an operator pointing SEARCH_MESSAGES_URL at such a backend
+  // can see it in the logs rather than infer it.
+  const grounded = rawSearchHits > 0;
 
   const results = claimed
     .map((entry) => {
       const url = typeof entry?.url === "string" ? entry.url.trim() : "";
-      if (!url) return undefined;
+      if (!/^https?:\/\//i.test(url)) return undefined;
       // Only URLs the search actually returned may be cited: the model writes
       // the snippets, so without this an invented link reaches the client
       // looking exactly as citable as a real one.
@@ -424,6 +458,11 @@ async function proxyChat(request: Request, env: Env, origin: string | null): Pro
   }
   body.model = model;
   clampOutputTokens(body, positiveInteger(env.MAX_OUTPUT_TOKENS, 16_384));
+  // Clamp multi-choice generation count to 1 so callers cannot multiply output
+  // token usage beyond MAX_OUTPUT_TOKENS.
+  if (body.n !== undefined) {
+    body.n = 1;
+  }
 
   const endpoint =
     `https://api.cloudflare.com/client/v4/accounts/` +
@@ -434,6 +473,7 @@ async function proxyChat(request: Request, env: Env, origin: string | null): Pro
   // completion however long the generation takes.
   const controller = new AbortController();
   const deadline = setTimeout(() => controller.abort(), UPSTREAM_HEADER_TIMEOUT_MS);
+  const signal = combineAbortSignals(request.signal, controller.signal);
   let upstream: Response;
   try {
     upstream = await fetch(endpoint, {
@@ -444,9 +484,13 @@ async function proxyChat(request: Request, env: Env, origin: string | null): Pro
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
-      signal: controller.signal,
+      redirect: "manual",
+      signal,
     });
   } catch (error) {
+    if (request.signal.aborted) {
+      return jsonError("Client closed request", 499, responseHeaders(origin));
+    }
     if (controller.signal.aborted) {
       return jsonError("Upstream request timed out", 504, responseHeaders(origin));
     }
@@ -455,9 +499,14 @@ async function proxyChat(request: Request, env: Env, origin: string | null): Pro
     clearTimeout(deadline);
   }
 
-  const headers = new Headers(upstream.headers);
-  for (const [name, value] of responseHeaders(origin)) headers.set(name, value);
-  headers.delete("set-cookie");
+  if (upstream.status >= 300 && upstream.status < 400) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return jsonError("Upstream returned an unexpected redirect", 502, responseHeaders(origin));
+  }
+
+  const headers = responseHeaders(origin);
+  const contentType = upstream.headers.get("content-type");
+  if (contentType) headers.set("Content-Type", contentType);
   headers.set("Cache-Control", "no-store");
 
   console.log(
@@ -508,6 +557,7 @@ async function proxyTavily(request: Request, env: Env, origin: string | null): P
 
   const controller = new AbortController();
   const deadline = setTimeout(() => controller.abort(), SEARCH_HEADER_TIMEOUT_MS);
+  const signal = combineAbortSignals(request.signal, controller.signal);
   let upstream: Response;
   try {
     upstream = await fetch(TAVILY_ENDPOINT, {
@@ -517,15 +567,28 @@ async function proxyTavily(request: Request, env: Env, origin: string | null): P
         "Content-Type": "application/json",
       },
       body: JSON.stringify(tavilyBody),
-      signal: controller.signal,
+      redirect: "manual",
+      signal,
     });
   } catch (error) {
+    if (request.signal.aborted) {
+      return jsonError("Client closed request", 499, responseHeaders(origin));
+    }
     if (controller.signal.aborted) {
       return jsonError("Search request timed out", 504, responseHeaders(origin));
     }
     throw error;
   } finally {
     clearTimeout(deadline);
+  }
+
+  if (upstream.status >= 300 && upstream.status < 400) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return jsonError(
+      "Search upstream returned an unexpected redirect",
+      502,
+      responseHeaders(origin),
+    );
   }
 
   const headers = responseHeaders(origin);
@@ -617,6 +680,7 @@ async function proxySystemOne(
 
   const controller = new AbortController();
   const deadline = setTimeout(() => controller.abort(), SYSTEM_ONE_TIMEOUT_MS);
+  const signal = combineAbortSignals(request.signal, controller.signal);
   let upstream: Response;
   try {
     upstream = await fetch(TYPESAFE_SYSTEM_ONE_ENDPOINT, {
@@ -626,15 +690,24 @@ async function proxySystemOne(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ model, state: body.state, questions }),
-      signal: controller.signal,
+      redirect: "manual",
+      signal,
     });
   } catch (error) {
+    if (request.signal.aborted) {
+      return jsonError("Client closed request", 499, responseHeaders(origin));
+    }
     if (controller.signal.aborted) {
       return jsonError("Fast path timed out", 504, responseHeaders(origin));
     }
     throw error;
   } finally {
     clearTimeout(deadline);
+  }
+
+  if (upstream.status >= 300 && upstream.status < 400) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return jsonError("Fast path returned an unexpected redirect", 502, responseHeaders(origin));
   }
 
   const headers = responseHeaders(origin);
@@ -699,9 +772,10 @@ async function proxyMessagesSearch(
   const controller = new AbortController();
   // A search plus a synthesis pass runs longer than Tavily's own bound. The
   // timer is cleared only in the outer finally, after the body has been read:
-  // clearing it when fetch resolves would disarm the abort while the body --
-  // where the whole answer actually arrives -- was still streaming.
+  // clearing it when fetch resolves would disarm the abort while the body (where
+  // the whole answer actually arrives) was still streaming.
   const deadline = setTimeout(() => controller.abort(), MESSAGES_SEARCH_TIMEOUT_MS);
+  const signal = combineAbortSignals(request.signal, controller.signal);
   try {
     let upstream: Response;
     try {
@@ -713,9 +787,13 @@ async function proxyMessagesSearch(
           "anthropic-version": "2023-06-01",
         },
         body: JSON.stringify(payload),
-        signal: controller.signal,
+        redirect: "manual",
+        signal,
       });
     } catch (error) {
+      if (request.signal.aborted) {
+        return jsonError("Client closed request", 499, responseHeaders(origin));
+      }
       if (controller.signal.aborted) {
         return jsonError("Search request timed out", 504, responseHeaders(origin));
       }
@@ -726,7 +804,13 @@ async function proxyMessagesSearch(
     headers.set("Content-Type", "application/json; charset=utf-8");
     headers.set("Cache-Control", "no-store");
 
+    if (upstream.status >= 300 && upstream.status < 400) {
+      await upstream.body?.cancel().catch(() => undefined);
+      return jsonError("Search upstream returned an unexpected redirect", 502, headers);
+    }
+
     if (!upstream.ok) {
+      await upstream.body?.cancel().catch(() => undefined);
       // Do not forward the upstream body: it can carry provider detail the client
       // has no use for, and its shape is not the client's error contract.
       console.log(
@@ -735,12 +819,17 @@ async function proxyMessagesSearch(
       return jsonError("Search upstream error", 502, headers);
     }
 
+    const MAX_MESSAGES_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024;
     let parsed: ReturnType<typeof parseMessagesSearchResponse>;
     try {
-      parsed = parseMessagesSearchResponse(await upstream.json(), searchResultLimit(body));
+      const upstreamBody = await readBoundedJson(upstream, MAX_MESSAGES_SEARCH_RESPONSE_BYTES);
+      parsed = parseMessagesSearchResponse(upstreamBody, searchResultLimit(body));
     } catch {
-      // A stalled body aborts rather than parses, so separate the two: the
-      // client should see a timeout, not a malformed-response error.
+      // A stalled or cancelled body aborts rather than parses, so separate those
+      // cases from a malformed-response error.
+      if (request.signal.aborted) {
+        return jsonError("Client closed request", 499, headers);
+      }
       if (controller.signal.aborted) {
         return jsonError("Search request timed out", 504, headers);
       }
@@ -789,7 +878,7 @@ async function proxyParallel(request: Request, env: Env, origin: string | null):
       responseHeaders(origin),
     );
   }
-  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]);
+  const signal = combineAbortSignals(request.signal, AbortSignal.timeout(20_000));
   try {
     const results = await parallelSearch(query, signal);
     signal.throwIfAborted();
@@ -838,6 +927,9 @@ export const handler = {
     }
     if (request.method !== "POST") {
       return jsonError("Method not allowed", 405, responseHeaders(origin));
+    }
+    if (!hasJsonContentType(request)) {
+      return jsonError("Content-Type must be application/json", 415, responseHeaders(origin));
     }
 
     try {

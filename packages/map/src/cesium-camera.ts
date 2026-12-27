@@ -53,6 +53,50 @@ export function rangeToZoom(range: number, latDeg: number, heightPx: number, fov
   return Math.log2((Math.cos(latRad) * EARTH_CIRCUMFERENCE) / (TILE_SIZE * gr));
 }
 
+/**
+ * Derive a Web-Mercator zoom that fits `[west, south, east, north]` inside a
+ * `widthPx x heightPx` Cesium viewport at `bearingDeg`, falling back to
+ * `maxZoom` when the canvas has not been laid out yet.
+ */
+export function fitBoundsZoom(
+  bounds: readonly [number, number, number, number],
+  widthPx: number,
+  heightPx: number,
+  paddingPx?: number,
+  maxZoom = 20,
+  bearingDeg = 0,
+): number {
+  const cap = Number.isFinite(maxZoom) ? Math.max(0, maxZoom) : 20;
+  if (!Number.isFinite(widthPx) || !Number.isFinite(heightPx) || widthPx <= 1 || heightPx <= 1) {
+    return cap;
+  }
+  const [west, south, east, north] = bounds;
+  const centerLat = (south + north) / 2;
+  const metersPerDegree = EARTH_CIRCUMFERENCE / 360;
+  const latMeters = Math.abs(north - south) * metersPerDegree;
+  const lonMeters =
+    Math.abs(east - west) * metersPerDegree * Math.cos((Math.abs(centerLat) * Math.PI) / 180);
+  const availW =
+    paddingPx !== undefined && Number.isFinite(paddingPx) && paddingPx > 0
+      ? Math.max(1, widthPx - 2 * paddingPx)
+      : Math.max(1, widthPx * 0.75);
+  const availH =
+    paddingPx !== undefined && Number.isFinite(paddingPx) && paddingPx > 0
+      ? Math.max(1, heightPx - 2 * paddingPx)
+      : Math.max(1, heightPx * 0.75);
+  const theta = (bearingDeg * Math.PI) / 180;
+  const cosT = Math.abs(Math.cos(theta));
+  const sinT = Math.abs(Math.sin(theta));
+  const screenW = lonMeters * cosT + latMeters * sinT;
+  const screenH = lonMeters * sinT + latMeters * cosT;
+  const requiredResolution = Math.max(screenH / availH, screenW / availW);
+  if (!Number.isFinite(requiredResolution) || requiredResolution <= 0) {
+    return cap;
+  }
+  const zoom = Math.log2(groundResolution(0, centerLat) / requiredResolution);
+  return clamp(zoom, 0, cap);
+}
+
 /** MapLibre pitch (0 = nadir) → Cesium pitch (−90° = nadir), in degrees. */
 export function mapLibrePitchToCesiumDeg(pitchDeg: number): number {
   return clamp(pitchDeg, 0, MAX_PITCH) - 90;
@@ -272,6 +316,25 @@ export function applyMapViewToCamera(
 }
 
 /**
+ * Remember where a camera is and looks. The returned function tells whether
+ * something has moved it since, by over half a meter or a turn.
+ *
+ * A change of height alone does not count, because Cesium itself lifts a camera
+ * that loading terrain has buried. The lift keeps `direction` and `up`, but not
+ * quite `heading` and `pitch`, whose local frame leans a little with the height.
+ */
+export function trackCameraPose(camera: CesiumWidget["camera"]): () => boolean {
+  const read = () => {
+    const { positionCartographic: at, direction, up } = camera;
+    // A longitude wraps at the antimeridian.
+    const place = [Math.cos(at.longitude), Math.sin(at.longitude), at.latitude];
+    return [...place, direction.x, direction.y, direction.z, up.x, up.y, up.z];
+  };
+  const before = read();
+  return () => read().some((value, i) => Math.abs(value - before[i]) > 1e-7);
+}
+
+/**
  * Read a viewer's camera back into a `MapViewState`. The center is the ground
  * point under the screen center (so a tilted camera reports the map center, not
  * the camera's sub-point); when the horizon is in view (the globe's edge shows)
@@ -410,5 +473,21 @@ export function isSameView(a: MapViewState, b: MapViewState): boolean {
     Math.abs(a.zoom - b.zoom) < 0.02 &&
     Math.abs(normalizeBearing(a.bearing - b.bearing)) < 0.1 &&
     Math.abs(a.pitch - b.pitch) < 0.1
+  );
+}
+
+/**
+ * Fine-grained view comparison used for explicit programmatic edits and store
+ * echo checks across synced panes, so small adjustments (e.g. 0.0499 to 0.05
+ * deg bearing) publish to the store and reach sibling panes while coarse
+ * {@link isSameView} still filters native `moveEnd` round-trip drift.
+ */
+export function isSameReadoutView(a: MapViewState, b: MapViewState): boolean {
+  return (
+    Math.abs(normalizeBearing(a.center[0] - b.center[0])) < 1e-6 &&
+    Math.abs(a.center[1] - b.center[1]) < 1e-6 &&
+    Math.abs(a.zoom - b.zoom) < 1e-4 &&
+    Math.abs(normalizeBearing(a.bearing - b.bearing)) < 1e-6 &&
+    Math.abs(a.pitch - b.pitch) < 1e-6
   );
 }

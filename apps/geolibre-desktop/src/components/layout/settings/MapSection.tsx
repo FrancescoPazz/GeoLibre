@@ -1,13 +1,18 @@
 import {
   ARCGIS_PROJECTION_PRESETS,
+  CRS_TRANSFORM_THRESHOLD_PRESETS,
+  DEFAULT_CRS_TRANSFORM_ACCURACY_THRESHOLD_METERS,
   DEFAULT_PROJECT_PREFERENCES,
+  effectiveCrsTransformAccuracyThreshold,
   ELLIPSOIDS,
   getMapCrsPreset,
   mapCrsPreferencePatch,
   MAP_CRS_PRESETS,
   normalizeArcgisWkid,
+  parseArcgisWkidText,
   normalizeMapCrs,
   parseMapCrsEpsgCode,
+  useAppStore,
   type MapCrsPreset,
   type MapPreferences,
   type MapProjection,
@@ -16,7 +21,7 @@ import {
 import { resolveMapCrs, type MapEngine } from "@geolibre/map";
 import { Button, Input, Label, Select } from "@geolibre/ui";
 import { Crosshair, RotateCcw, TriangleAlert } from "lucide-react";
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   COORDINATE_FORMATS,
@@ -25,7 +30,12 @@ import {
   normalizeCoordinateFormat,
   parseEpsgCodeInput,
 } from "../../../lib/coordinate-format";
-import { CrsPickerInput } from "../../processing/CrsPickerInput";
+import {
+  collectLayerRelationFields,
+  selectActiveOffscreenLayer,
+} from "../../../lib/offscreen-indicators";
+import { CrsField } from "../../crs/CrsField";
+import { useTouchUi } from "../../../hooks/useTouchUi";
 import { roundCoordinate } from "./settings-draft";
 import { useSettingsDraft } from "./SettingsDraftContext";
 
@@ -47,6 +57,9 @@ interface MapSectionProps {
   liveProjection: MapProjection | null;
 }
 
+/** Whether the text is a positive whole number, the only shape a WKID takes. */
+const isWkidText = (text: string): boolean => parseArcgisWkidText(text) !== undefined;
+
 /**
  * The Map section: bounds, zoom and pitch constraints and display preferences.
  *
@@ -58,7 +71,13 @@ interface MapSectionProps {
  */
 export function MapSection({ mapControllerRef, liveProjection }: MapSectionProps) {
   const { t } = useTranslation();
+  const { mobileShell } = useTouchUi();
   const { draftPreferences, setDraftPreferences, setError } = useSettingsDraft();
+  const activeLayerFeatures = useAppStore((s) => selectActiveOffscreenLayer(s)?.geojson?.features);
+  const suggestedRelationFields = useMemo(
+    () => (activeLayerFeatures ? collectLayerRelationFields(activeLayerFeatures) : []),
+    [activeLayerFeatures],
+  );
   const coordinateFormat = normalizeCoordinateFormat(draftPreferences.map.coordinateFormat);
   const coordinateEpsgCode = normalizeCoordinateEpsgCode(draftPreferences.map.coordinateEpsgCode);
   // The EPSG field's own text, so a half-typed or cleared code stays editable;
@@ -198,17 +217,39 @@ export function MapSection({ mapControllerRef, liveProjection }: MapSectionProps
     });
   };
 
+  // CRS transform warning accuracy threshold (issue #4169).
+  const crsThreshold = effectiveCrsTransformAccuracyThreshold(draftPreferences.map);
+  const isPresetThreshold =
+    crsThreshold !== null &&
+    (CRS_TRANSFORM_THRESHOLD_PRESETS as readonly number[]).includes(crsThreshold);
+  const [customThreshold, setCustomThreshold] = useState(
+    () => crsThreshold !== null && !isPresetThreshold,
+  );
+  const [thresholdText, setThresholdText] = useState(() =>
+    crsThreshold === null ? "" : String(crsThreshold),
+  );
+  const thresholdChoice =
+    customThreshold || (crsThreshold !== null && !isPresetThreshold)
+      ? "custom"
+      : crsThreshold === null
+        ? "off"
+        : String(crsThreshold);
+
   const resetMapPreferences = () => {
-    // The defaults carry no `arcgisWkid` or `mapCrs`, so clear them explicitly.
+    // The defaults carry no `arcgisWkid`, `mapCrs`, threshold, or relation field, so clear them explicitly.
     updateMapPreferences({
       ...DEFAULT_PROJECT_PREFERENCES.map,
       arcgisWkid: undefined,
       mapCrs: undefined,
+      crsTransformAccuracyThresholdMeters: undefined,
+      offscreenFeatureRelationField: undefined,
     });
     setCustomWkid(false);
     setWkidText("");
     setCustomCrs(false);
     setCrsEpsgText("");
+    setCustomThreshold(false);
+    setThresholdText(String(DEFAULT_CRS_TRANSFORM_ACCURACY_THRESHOLD_METERS));
   };
 
   return (
@@ -365,6 +406,56 @@ export function MapSection({ mapControllerRef, liveProjection }: MapSectionProps
           {t("settings.map.zoomToNewLayersHint")}
         </p>
       </div>
+      <div className="space-y-2">
+        <div className="space-y-1">
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              className="h-4 w-4"
+              type="checkbox"
+              checked={draftPreferences.map.offscreenFeatureArrows}
+              onChange={(event) =>
+                updateMapPreferences({
+                  offscreenFeatureArrows: event.target.checked,
+                })
+              }
+            />
+            {t("settings.map.offscreenFeatureArrows")}
+          </label>
+          <p className="ps-6 text-xs text-muted-foreground">
+            {t("settings.map.offscreenFeatureArrowsHint")}
+          </p>
+        </div>
+        {draftPreferences.map.offscreenFeatureArrows ? (
+          <div className="space-y-1.5 ps-6">
+            <Label htmlFor="settings-offscreen-relation-field">
+              {t("settings.map.offscreenFeatureRelationField")}
+            </Label>
+            <Input
+              id="settings-offscreen-relation-field"
+              list="settings-offscreen-relation-fields"
+              placeholder={t("settings.map.offscreenFeatureRelationFieldPlaceholder")}
+              value={draftPreferences.map.offscreenFeatureRelationField ?? ""}
+              onChange={(event) =>
+                updateMapPreferences({
+                  offscreenFeatureRelationField: event.target.value || undefined,
+                })
+              }
+            />
+            {suggestedRelationFields.length > 0 ? (
+              <datalist id="settings-offscreen-relation-fields">
+                {suggestedRelationFields.map((field) => (
+                  <option key={field} value={field}>
+                    {field}
+                  </option>
+                ))}
+              </datalist>
+            ) : null}
+            <p className="text-xs text-muted-foreground">
+              {t("settings.map.offscreenFeatureRelationFieldHint")}
+            </p>
+          </div>
+        ) : null}
+      </div>
       <div className="space-y-1.5">
         <Label htmlFor="settings-ellipsoid">{t("settings.map.ellipsoid")}</Label>
         <Select
@@ -436,10 +527,25 @@ export function MapSection({ mapControllerRef, liveProjection }: MapSectionProps
       {crsChoice === "custom" ? (
         <div className="space-y-1.5">
           <Label htmlFor="settings-map-crs-epsg">{t("settings.map.mapCrsEpsg")}</Label>
-          <CrsPickerInput
+          <CrsField
             id="settings-map-crs-epsg"
             value={crsEpsgText}
-            onChange={(value) => setCrsEpsgText(String(value ?? ""))}
+            onChange={(text) => {
+              const code = parseEpsgCodeInput(text);
+              // Web Mercator is the default map, not a custom code. A complete code typed or
+              // chosen returns to the default and hides this box: keeping it would send the
+              // code to the resolver below, which reports it as unknown.
+              if (code !== null && normalizeMapCrs(`EPSG:${code}`) === undefined) {
+                setCustomCrs(false);
+                setCrsEpsgText("");
+                updateMapPreferences(mapCrsPreferencePatch(null));
+                return;
+              }
+              setCrsEpsgText(text);
+            }}
+            title={t("crsExplorer.title.mapCrs")}
+            valueFormat="code"
+            inputMode="numeric"
           />
           {crsEpsgKnown === false || (crsEpsgText.trim() !== "" && typedCrsCode === null) ? (
             <p className="flex items-center gap-1 text-xs text-destructive">
@@ -449,6 +555,90 @@ export function MapSection({ mapControllerRef, liveProjection }: MapSectionProps
           ) : (
             <p className="text-xs text-muted-foreground">{t("settings.map.mapCrsEpsgHint")}</p>
           )}
+        </div>
+      ) : null}
+      <div className="space-y-1.5">
+        <Label htmlFor="settings-crs-transform-threshold">
+          {t("settings.map.crsTransformThreshold")}
+        </Label>
+        <Select
+          id="settings-crs-transform-threshold"
+          value={thresholdChoice}
+          onChange={(event) => {
+            const value = event.target.value;
+            if (value === "custom") {
+              setCustomThreshold(true);
+              const parsed = thresholdText.trim() === "" ? Number.NaN : Number(thresholdText);
+              if (Number.isFinite(parsed) && parsed >= 0) {
+                updateMapPreferences({ crsTransformAccuracyThresholdMeters: parsed });
+              } else {
+                // Seed with the default threshold (never 0) so the displayed Custom
+                // choice and the stored threshold value immediately agree.
+                setThresholdText(String(DEFAULT_CRS_TRANSFORM_ACCURACY_THRESHOLD_METERS));
+                updateMapPreferences({ crsTransformAccuracyThresholdMeters: undefined });
+              }
+              return;
+            }
+            setCustomThreshold(false);
+            if (value === "off") {
+              setThresholdText("");
+              updateMapPreferences({ crsTransformAccuracyThresholdMeters: null });
+              return;
+            }
+            const numeric = Number(value);
+            if (Number.isFinite(numeric) && numeric >= 0) {
+              setThresholdText(String(numeric));
+              updateMapPreferences({
+                crsTransformAccuracyThresholdMeters:
+                  numeric === DEFAULT_CRS_TRANSFORM_ACCURACY_THRESHOLD_METERS ? undefined : numeric,
+              });
+            }
+          }}
+        >
+          <option value="0">{t("settings.map.crsTransformThresholdExact")}</option>
+          <option value="0.5">
+            {t("settings.map.crsTransformThresholdMeters", { meters: 0.5 })}
+          </option>
+          <option value="1">{t("settings.map.crsTransformThresholdDefault", { meters: 1 })}</option>
+          <option value="2">{t("settings.map.crsTransformThresholdMeters", { meters: 2 })}</option>
+          <option value="5">{t("settings.map.crsTransformThresholdMeters", { meters: 5 })}</option>
+          <option value="10">
+            {t("settings.map.crsTransformThresholdMeters", { meters: 10 })}
+          </option>
+          <option value="custom">{t("settings.map.crsTransformThresholdCustom")}</option>
+          <option value="off">{t("settings.map.crsTransformThresholdOff")}</option>
+        </Select>
+        <p className="text-xs text-muted-foreground">
+          {t("settings.map.crsTransformThresholdHint")}
+        </p>
+      </div>
+      {thresholdChoice === "custom" ? (
+        <div className="space-y-1.5">
+          <Label htmlFor="settings-crs-transform-threshold-custom">
+            {t("settings.map.crsTransformThresholdCustomLabel")}
+          </Label>
+          <Input
+            id="settings-crs-transform-threshold-custom"
+            type="number"
+            min={0}
+            step="0.1"
+            value={thresholdText}
+            onChange={(event) => {
+              const text = event.target.value;
+              setThresholdText(text);
+              if (text.trim() === "") {
+                updateMapPreferences({ crsTransformAccuracyThresholdMeters: undefined });
+                return;
+              }
+              const numeric = Number(text);
+              if (Number.isFinite(numeric) && numeric >= 0) {
+                updateMapPreferences({ crsTransformAccuracyThresholdMeters: numeric });
+              }
+            }}
+          />
+          <p className="text-xs text-muted-foreground">
+            {t("settings.map.crsTransformThresholdCustomHint")}
+          </p>
         </div>
       ) : null}
       <div className="space-y-1.5">
@@ -483,18 +673,19 @@ export function MapSection({ mapControllerRef, liveProjection }: MapSectionProps
       {projectionChoice === "custom" ? (
         <div className="space-y-1.5">
           <Label htmlFor="settings-arcgis-wkid">{t("settings.map.arcgisProjectionWkid")}</Label>
-          <Input
+          <CrsField
             id="settings-arcgis-wkid"
+            title={t("crsExplorer.title.arcgisProjection")}
+            valueFormat="wkid"
             inputMode="numeric"
             value={wkidText}
-            onChange={(event) => {
-              const text = event.target.value;
+            onChange={(text) => {
               setWkidText(text);
-              const wkid = normalizeArcgisWkid(text);
-              if (wkid !== undefined) setArcgisWkid(wkid);
+              // A Web Mercator code is valid and means the default map.
+              if (isWkidText(text)) setArcgisWkid(normalizeArcgisWkid(text));
             }}
           />
-          {normalizeArcgisWkid(wkidText) === undefined ? (
+          {!isWkidText(wkidText) ? (
             // The draft keeps the last valid projection until a usable code is
             // typed; an unknown WKID is reported by the map when it loads.
             <p className="flex items-center gap-1 text-xs text-destructive">
@@ -521,16 +712,24 @@ export function MapSection({ mapControllerRef, liveProjection }: MapSectionProps
             </option>
           ))}
         </Select>
-        <p className="text-xs text-muted-foreground">{t("settings.map.coordinateFormatHint")}</p>
+        <p className="text-xs text-muted-foreground">
+          {t(
+            mobileShell
+              ? "settings.map.coordinateFormatHint"
+              : "settings.map.coordinateFormatHintDesktop",
+          )}
+        </p>
       </div>
       {coordinateFormat === "epsg" ? (
         <div className="space-y-1.5">
           <Label htmlFor="settings-coordinate-epsg">{t("settings.map.coordinateEpsg")}</Label>
-          <CrsPickerInput
+          <CrsField
             id="settings-coordinate-epsg"
+            title={t("crsExplorer.title.coordinateReadout")}
+            valueFormat="code"
+            inputMode="numeric"
             value={epsgText}
-            onChange={(value) => {
-              const text = String(value ?? "");
+            onChange={(text) => {
               setEpsgText(text);
               const code = parseEpsgCodeInput(text);
               if (code !== null) updateMapPreferences({ coordinateEpsgCode: code });

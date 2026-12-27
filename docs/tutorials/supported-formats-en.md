@@ -160,11 +160,11 @@ This section is where GeoLibre pulls ahead of traditional desktop GIS.
 
 **Scientific data formats:**
 
-| Format           | Support Scope                                                                                                                                                                                                                  |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Zarr**         | Remote store URL, or local folder. Variable and dimension selectors display real coordinate values. _Local folders in browser require File System Access API — unavailable in Firefox / Safari_                                |
-| **NetCDF / HDF** | Two paths: remote via **kerchunk reference JSON + HTTP Range** (cloud-optimized NetCDF); local supports `.nc .nc4 .cdf .h5 .hdf5` (NetCDF-3 via netcdfjs, NetCDF-4/HDF5 via h5wasm). **HDF4 `.hdf` is explicitly unsupported** |
-| **COG**          | See raster section                                                                                                                                                                                                             |
+| Format | Support Scope |
+|---|---|
+| **Zarr** | Remote store URL, or local folder. Variable and dimension selectors display real coordinate values. _Local folders in browser require File System Access API — unavailable in Firefox / Safari_ |
+| **NetCDF / HDF** | Three paths: remote via **kerchunk reference JSON + HTTP Range** (cloud-optimized NetCDF); a remote file's own URL (NetCDF-4/HDF5 read through HTTP Range, NetCDF-3 downloaded whole, up to 256 MB); local supports `.nc .nc4 .cdf .h5 .hdf5` (NetCDF-3 via netcdfjs, NetCDF-4/HDF5 via h5wasm). **HDF4 `.hdf` is explicitly unsupported** |
+| **COG** | See raster section |
 
 **Online data catalogs (browsable directly):**
 
@@ -196,13 +196,14 @@ This section is where GeoLibre pulls ahead of traditional desktop GIS.
 
 This is easy to overlook but determines whether GeoLibre can fit into your existing workflow.
 
-| Format                         | Extension                      | Direction                                                                                                                       |
-| ------------------------------ | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| GeoLibre project               | `.geolibre` / `.geolibre.json` | Read + write                                                                                                                    |
-| **QGIS project**               | `.qgz` `.qgs`                  | **Import only**. Parses XML with DOMParser; no QGIS code is executed; only imports the 17 recognized vector formats and GeoTIFF |
-| **Mapbox GL / MapLibre style** | `.json`                        | Import + export                                                                                                                 |
-| **OGC SLD**                    | `.sld` `.xml`                  | Import + export                                                                                                                 |
-| **QGIS QML**                   | `.qml`                         | Import + export                                                                                                                 |
+| Format | Extension | Direction |
+|---|---|---|
+| GeoLibre project | `.geolibre` / `.geolibre.json` | Read + write |
+| **QGIS project** | `.qgz` `.qgs` | **Import only**. Parses XML with DOMParser; no QGIS code is executed; only imports the 17 recognized vector formats and GeoTIFF |
+| **Mapbox GL / MapLibre style** | `.json` | Import + export |
+| **OGC SLD** | `.sld` `.xml` | Import + export |
+| **QGIS QML** | `.qml` | Import + export |
+| **ArcGIS Pro layer file** | `.lyrx` | **Import only**: single symbol, unique values on one field, and graduated colours without normalisation or an exclusion clause; other renderers, and these with an Arcade expression, are refused by name |
 
 > **Key insight**: Symbology configured in QGIS can be brought over, and vice versa. Style import format is **determined by content, not by extension** — a file with the wrong extension will still be recognized.
 

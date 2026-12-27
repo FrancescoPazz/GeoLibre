@@ -5,6 +5,8 @@
  * here means the two surfaces classify and compare releases identically.
  */
 
+import { isDiagnosticsCaptureInstalled, OPTIONAL_RESOURCE_HEADER } from "./diagnostics";
+
 /** Page that lists cross-platform installers. */
 export const UPDATE_URL = "https://geolibre.app/downloads/";
 
@@ -150,23 +152,95 @@ interface GitHubRelease {
   html_url?: unknown;
 }
 
+export interface DesktopSignedUpdateInfo {
+  configured: boolean;
+  available: boolean;
+  currentVersion: string;
+  version: string | null;
+  notes: string | null;
+  date: string | null;
+}
+
+/**
+ * Query Tauri's signed auto-updater (`tauri-plugin-updater`) on non-Store
+ * desktop builds. Returns `null` off desktop or in Store builds.
+ */
+export async function checkDesktopSignedUpdate(): Promise<DesktopSignedUpdateInfo | null> {
+  if (IS_STORE_BUILD) return null;
+  const { isTauri } = await import("./is-tauri");
+  if (!isTauri()) return null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<DesktopSignedUpdateInfo>("check_desktop_update");
+  } catch {
+    return null;
+  }
+}
+
+let pendingSignedInstall: Promise<boolean> | null = null;
+
+/** Whether a signed desktop update download/install is currently in flight. */
+export function isDesktopSignedUpdateInstalling(): boolean {
+  return pendingSignedInstall !== null;
+}
+
+/**
+ * Download, verify, and install an available signed desktop update, restarting
+ * the application upon completion. Coalesces concurrent calls so reopening the
+ * About dialog cannot start a second parallel installation.
+ */
+export function installDesktopSignedUpdate(): Promise<boolean> {
+  if (IS_STORE_BUILD) return Promise.resolve(false);
+  if (pendingSignedInstall) return pendingSignedInstall;
+  const run = (async () => {
+    const { isTauri } = await import("./is-tauri");
+    if (!isTauri()) return false;
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<boolean>("install_desktop_update");
+  })();
+  pendingSignedInstall = run;
+  return run.finally(() => {
+    if (pendingSignedInstall === run) pendingSignedInstall = null;
+  });
+}
+
+export interface FetchLatestReleaseOptions {
+  /**
+   * Mark the request as optional for Diagnostics (used by the automated
+   * background startup check so an offline failure logs as info rather than
+   * a network error or warning).
+   */
+  optional?: boolean;
+}
+
 /**
  * Fetch the latest GeoLibre release from GitHub.
  *
  * @param signal - Optional abort signal to cancel the request.
+ * @param options - Optional flags (e.g. `optional` for background checks).
  * @returns The normalized latest release.
  * @throws {UpdateCheckError} On rate limiting, an HTTP error, a missing tag, or
  *   a network failure. An `AbortError` propagates unchanged so callers can
  *   ignore intentional cancellations.
  */
-export async function fetchLatestRelease(signal?: AbortSignal): Promise<LatestRelease> {
+export async function fetchLatestRelease(
+  signal?: AbortSignal,
+  options?: FetchLatestReleaseOptions,
+): Promise<LatestRelease> {
   let response: Response;
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  // Only attach the client-only Diagnostics marker when the fetch wrapper is
+  // installed to strip it, so a bare cross-origin fetch never triggers a CORS
+  // preflight rejection on GitHub's API.
+  if (options?.optional && isDiagnosticsCaptureInstalled()) {
+    headers[OPTIONAL_RESOURCE_HEADER] = "1";
+  }
   try {
     response = await fetch(LATEST_RELEASE_URL, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
+      headers,
       signal,
     });
   } catch (error) {

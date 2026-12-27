@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import {
   applyGroupEffects,
+  applySecondaryPaneOverrides,
   createPointerElevationResolver,
   DEFAULT_BASEMAP,
   effectiveLayerRenderState,
@@ -10,7 +11,8 @@ import {
   isDuckDBQueryLayer,
   isMapClickClaimed,
   isPopupClickEnabled,
-  isPopupHoverEnabled,
+  comparePinFor,
+  wantsHoverTooltip,
   NETCDF_IMAGE_SOURCE_KIND,
   redactUrlCredentials,
   resolveLayerCapabilities,
@@ -21,6 +23,7 @@ import {
 } from "@geolibre/core";
 import type { MapEventOf, StyleSpecification } from "mapbox-gl";
 import type { MapEngine } from "./map-engine";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import { applySelectionHighlight, resolveHighlightIds, selectionFitKey } from "./map-selection";
 import {
   createIdentifyPopupState,
@@ -32,6 +35,7 @@ import {
 } from "./map-identify-lifecycle";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import { MapboxEngine, redactMapboxError } from "./mapbox-engine";
+import { transformMapboxCogDemRequest } from "./mapbox-cog-terrain";
 import { loadMapboxGl } from "./mapbox-gl-loader";
 import { prepareMapboxStandard } from "./mapbox-standard-style";
 import { styleUsesUnsupportedSource } from "./gl-style-compiler";
@@ -74,6 +78,8 @@ import {
   timeSliderBridge,
 } from "./identify-sources";
 import type { MapCanvasRasterIdentify } from "./raster-identify";
+import "maplibre-gl-layer-control/style.css";
+import "./layer-control-overrides.css";
 
 export interface MapboxCanvasProps {
   accessToken: string;
@@ -171,6 +177,9 @@ export function MapboxCanvas({
           attributionControl: false,
           preserveDrawingBuffer: true,
           trackResize: false,
+          // mapbox-gl v3 awaits async transformRequest hooks in RequestManager.
+          transformRequest:
+            transformMapboxCogDemRequest as unknown as mapboxgl.TransformRequestFunction,
         });
         engine = new MapboxEngine(map, gl, accessToken, {
           // Split/grid panes share the primary pane's layer control; a second
@@ -276,14 +285,15 @@ export function MapboxCanvas({
               !previous ||
               next.layers !== previous.layers ||
               next.layerGroups !== previous.layerGroups ||
-              targetPane?.layerVisibility !== previousPane?.layerVisibility
+              next.mapLayout.syncLayers !== previous.mapLayout.syncLayers ||
+              targetPane?.layerVisibility !== previousPane?.layerVisibility ||
+              targetPane?.layerStyles !== previousPane?.layerStyles
             ) {
-              const layers = targetPane
-                ? next.layers.map((layer) => ({
-                    ...layer,
-                    visible: targetPane.layerVisibility[layer.id] ?? layer.visible,
-                  }))
-                : next.layers;
+              const layers = applySecondaryPaneOverrides(
+                next.layers,
+                targetPane,
+                Boolean(next.mapLayout.syncLayers),
+              );
               current.syncLayers(applyGroupEffects(layers, next.layerGroups));
             }
             if (
@@ -297,6 +307,9 @@ export function MapboxCanvas({
                   ? (targetPane?.view ?? next.mapView)
                   : next.mapView,
               );
+            }
+            if (!viewId && (!previous || next.ui.showEdgeLengths !== previous.ui.showEdgeLengths)) {
+              current.setEdgeLengthLabels(next.ui.showEdgeLengths);
             }
             if (
               !viewId &&
@@ -345,10 +358,9 @@ export function MapboxCanvas({
             if (!viewId && (!previous || next.identifyLayerId !== previous.identifyLayerId)) {
               asyncIdentifyAbort?.abort();
               removeIdentifyPopup();
-              // The photo popup and a hover tip never coexist with Identify.
+              // The photo popup does not coexist with Identify; hover tips do.
               if (next.identifyLayerId) {
                 removePhotoPopup();
-                removeHoverTooltip();
                 // Identify sets its own crosshair just below.
                 photoCursor = false;
               }
@@ -384,6 +396,9 @@ export function MapboxCanvas({
         cleanupTasks.push(unsubscribe);
         const stopHoverWatch = useAppStore.subscribe((state, previous) => {
           if (!state.hoverTooltipsEnabled && previous.hoverTooltipsEnabled) removeHoverTooltip();
+          // A comparison drawn against the old pin (or none) must not outlive
+          // the change under a motionless cursor; the next move redraws.
+          else if (state.comparePin !== previous.comparePin) removeHoverTooltip();
         });
         cleanupTasks.push(stopHoverWatch);
         if (!viewId) {
@@ -479,6 +494,11 @@ export function MapboxCanvas({
           photoCursor = active;
           map.getCanvas().style.cursor = active ? "pointer" : "";
         };
+        /** The pinned feature a hovered one of `layerId` is compared with, if any. */
+        const compareFor = (layerId: string) => {
+          const pin = comparePinFor(layerId, useAppStore.getState());
+          return pin ? { pin, labels: identifyAllLabelsRef.current.compare } : null;
+        };
         /** Visible layers that show a hover tip, and the geotagged-photo layers. */
         const pointerTargets = () => {
           const next = useAppStore.getState();
@@ -489,7 +509,7 @@ export function MapboxCanvas({
           return {
             hover: new Map(
               visible
-                .filter((layer) => next.hoverTooltipsEnabled && isPopupHoverEnabled(layer.popup))
+                .filter((layer) => wantsHoverTooltip(layer, next))
                 .map((layer) => [layer.id, layer]),
             ),
             photos: new Set(
@@ -504,17 +524,21 @@ export function MapboxCanvas({
           const lngLat = hoverPending;
           hoverPending = null;
           if (!lngLat) return;
-          // A selection gesture owns the pointer while it draws, and the
-          // Identify crosshair means a click is coming: neither wants a tip.
-          if (featureSelection.active.current || useAppStore.getState().identifyLayerId) {
+          // A selection gesture owns the pointer while it draws: neither a
+          // hover tip nor a photo pointer should fight its crosshair. Identify
+          // mode keeps hover tips active so users can preview before clicking,
+          // while skipping photo-cursor updates so its crosshair stays intact.
+          if (featureSelection.active.current) {
             removeHoverTooltip();
             setPhotoCursor(false);
             return;
           }
+          const identifying = Boolean(useAppStore.getState().identifyLayerId);
           const { hover, photos } = pointerTargets();
-          if (hover.size === 0 && photos.size === 0) {
+          const queryPhotos = identifying ? new Set<string>() : photos;
+          if (hover.size === 0 && queryPhotos.size === 0) {
             removeHoverTooltip();
-            setPhotoCursor(false);
+            if (!identifying) setPhotoCursor(false);
             return;
           }
           // Query only the layers that want a tip or a photo pointer, topmost
@@ -522,10 +546,10 @@ export function MapboxCanvas({
           const order = new Map(
             useAppStore.getState().layers.map((layer, index) => [layer.id, index]),
           );
-          const hits = [...new Set([...hover.keys(), ...photos])]
+          const hits = [...new Set([...hover.keys(), ...queryPhotos])]
             .sort((a, b) => (order.get(b) ?? -1) - (order.get(a) ?? -1))
             .flatMap((layerId) => current.identifyFeatures(lngLat, layerId));
-          setPhotoCursor(hits.some((hit) => photos.has(hit.layerId)));
+          if (!identifying) setPhotoCursor(hits.some((hit) => queryPhotos.has(hit.layerId)));
           const hit = hits.find((candidate) => hover.has(candidate.layerId));
           const layer = hit && hover.get(hit.layerId);
           const content =
@@ -534,9 +558,14 @@ export function MapboxCanvas({
                   popup: layer.popup,
                   fieldVisibility: layer.fieldVisibility,
                   feature: hit.geometry
-                    ? { type: "Feature", properties: hit.properties, geometry: hit.geometry }
+                    ? {
+                        type: "Feature",
+                        properties: hit.properties,
+                        geometry: hit.geometry,
+                      }
                     : null,
                   zoom: map.getZoom(),
+                  compare: compareFor(layer.id),
                 })
               : null;
           if (!content) {
@@ -779,7 +808,9 @@ export function MapboxCanvas({
           const zoom = map.getZoom();
           identifyAsync(
             lngLat,
-            createIdentifyPopupElement(labels.loadingTitle, { status: labels.loading }),
+            createIdentifyPopupElement(labels.loadingTitle, {
+              status: labels.loading,
+            }),
             identifyPopupShellMaxWidth(undefined),
             async (signal) => {
               const asyncHits = await Promise.all(
@@ -826,7 +857,9 @@ export function MapboxCanvas({
                           }
                         : null;
                     }
-                    const result = await identifyRaster?.(candidate, lngLat, { signal });
+                    const result = await identifyRaster?.(candidate, lngLat, {
+                      signal,
+                    });
                     return result
                       ? {
                           layer: candidate,
@@ -881,7 +914,9 @@ export function MapboxCanvas({
             store.selectFeature(null);
             identifyAsync(lngLat, message(labels.loading), maxWidth, async (signal) => {
               try {
-                const result = await identifyPixelAt(layer.id, lngLat, { signal });
+                const result = await identifyPixelAt(layer.id, lngLat, {
+                  signal,
+                });
                 // A null result is a click off the image grid: a miss, not a failure.
                 const content = result
                   ? createIdentifyPopupElement(layer.name, pixelIdentifyProperties(result))
@@ -961,6 +996,8 @@ export function MapboxCanvas({
         const handleClick = (e: MapEventOf<"click">) => {
           // A drawing map tool (Measure, the Geo Editor) owns the click.
           if (viewId || featureSelection.active.current || isMapClickClaimed()) return;
+          // Dismiss any hover tip so it does not linger beside an Identify or photo popup.
+          removeHoverTooltip();
           const next = useAppStore.getState();
           if (!next.identifyLayerId) {
             showPhotoAt(e.lngLat.toArray());
@@ -1037,6 +1074,7 @@ export function MapboxCanvas({
               fieldVisibility: layer.fieldVisibility,
               feature,
               zoom: map.getZoom(),
+              rank: { layer, labels: identifyAllLabelsRef.current.rank },
             },
           );
           const editRow = createIdentifyEditActionsElement(
@@ -1072,7 +1110,10 @@ export function MapboxCanvas({
         });
         const handleLoad = () => {
           if (cancelled) return;
-          if (engineRef) engineRef.current = current;
+          if (engineRef) {
+            engineRef.current = current;
+            notifyMapDisplayCrsChange();
+          }
           if (!viewId) useAppStore.getState().setCameraAltitude(current.readCameraAltitude());
           readyCallback.current?.();
         };

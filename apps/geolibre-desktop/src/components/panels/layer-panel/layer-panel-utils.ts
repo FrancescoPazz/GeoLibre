@@ -1,12 +1,19 @@
-import { isArcGISWritableLayer } from "@geolibre/plugins";
+import { isArcGISWritableLayer } from "@geolibre/plugins/arcgis-layer";
 import type { ParseKeys, TFunction } from "i18next";
-import { NETCDF_IMAGE_SOURCE_KIND, redactConfigurationCredentials } from "@geolibre/core";
+import {
+  NETCDF_IMAGE_SOURCE_KIND,
+  parseCrsTransformMetadata,
+  redactConfigurationCredentials,
+  validateLayerRefreshIntervalSeconds,
+  type CrsTransformMetadataRecord,
+} from "@geolibre/core";
 import type { GeoLibreLayer } from "@geolibre/core";
-import { MIN_REFRESH_INTERVAL_MS } from "../../../lib/layer-refresh";
 import { rasterExportUrl } from "../../../lib/raster-export";
 import type { RasterInfo } from "../../../lib/raster-info";
 import { IS_MAS_BUILD } from "../../../lib/build-flags";
 import { isTauri } from "../../../lib/is-tauri";
+import { isDesktopRuntime } from "../../../lib/is-mobile";
+import { isGeojsonSourcePath } from "../../../lib/file-io/paths";
 import { getNetcdfLayerState } from "../../../lib/netcdf-image-symbology";
 import { DATA_SOURCE_CATALOG, type DataSourceCatalogEntry } from "../../../lib/ui-profile";
 import type { AddDataKind } from "../../layout/add-data/types";
@@ -47,11 +54,12 @@ export const ADD_DATA_DIALOG_SOURCES = DATA_SOURCE_CATALOG.filter(
 );
 
 export type LayerRefreshStatus = {
-  type: "refreshing" | "success" | "error" | "warning";
+  type: "refreshing" | "success" | "info" | "error" | "warning";
   message: string;
 };
 
 export type LayerRefreshTimer = {
+  generation: number;
   intervalMs: number;
   timer: number;
 };
@@ -84,7 +92,7 @@ function sourceUrlsFromLayer(layer: GeoLibreLayer): string[] {
 
 // Source formats whose in-place write-back the sidecar supports today. Kept in
 // sync with the backend gate in `app/vector.py` (_WRITABLE_EXTENSIONS).
-const WRITEBACK_EXTENSIONS = ["gpkg", "geojson", "json"];
+const WRITEBACK_EXTENSIONS = ["gpkg", "geojson", "json", "shp", "fgb", "parquet", "geoparquet"];
 
 /**
  * Whether the layer is an editable SQL Server table with a usable primary key
@@ -116,27 +124,35 @@ export function isPostgisEditableLayer(layer: GeoLibreLayer): boolean {
 }
 
 /**
+ * Whether a layer's features were converted from a file in another format, so
+ * writing them to its `sourcePath` would destroy that file: a CityJSON model is
+ * a `.json` file that is not GeoJSON.
+ */
+export function isConvertedFromSource(layer: GeoLibreLayer): boolean {
+  return layer.metadata.sourceKind === "cityjson";
+}
+
+/**
  * Whether the layer's edits can be committed back to its source: a
- * desktop-only, geojson-backed layer loaded either from a local file in a
- * supported format or from a PostGIS or SQL Server table with a primary key.
- * The sidecar needs real filesystem/database access, so this is false on the
- * web build.
+ * native GeoJSON file, a desktop-sidecar source, or an ArcGIS feature service.
+ * GeoJSON writes use Rust and work in the native mobile apps too. Other local
+ * formats and database tables need the desktop Python sidecar.
  * This answers only "is there a writable source": the layer's capabilities are
  * applied by the caller (`canWriteBack`), so a layer that allows creates or
  * deletes but not updates still offers the save.
  */
 export function canWriteEditsToSource(layer: GeoLibreLayer): boolean {
+  if (isConvertedFromSource(layer)) return false;
   if (isArcGISWritableLayer(layer)) return true;
   if (!isTauri() || layer.type !== "geojson") return false;
-  // All write-back paths (PostGIS/SQL Server tables and local files) run through the
-  // Python sidecar, which the Mac App Store build compiles out, so edits are
-  // export-only there, as on the web build.
+  // Retain the Mac App Store build's existing export-only local-source policy.
   if (IS_MAS_BUILD) return false;
-  if (isPostgisEditableLayer(layer) || isMssqlEditableLayer(layer)) return true;
+  if (isPostgisEditableLayer(layer) || isMssqlEditableLayer(layer)) return isDesktopRuntime();
   const path = typeof layer.sourcePath === "string" ? layer.sourcePath.trim() : "";
   if (!path) return false;
   const ext = path.split(".").pop()?.toLowerCase();
-  return ext ? WRITEBACK_EXTENSIONS.includes(ext) : false;
+  if (ext === "geojson" || ext === "json") return isGeojsonSourcePath(path);
+  return isDesktopRuntime() && Boolean(ext && WRITEBACK_EXTENSIONS.includes(ext));
 }
 
 /**
@@ -151,6 +167,94 @@ export type RasterInfoState = { layerId: string } & (
   | { status: "ready"; info: RasterInfo }
   | { status: "error" }
 );
+
+export interface ViewshedTerrainMetadata {
+  elevationSourceIdentifier: string | null;
+  elevationSourceUrlTemplate: string | null;
+  terrainZoom: number | null;
+  terrainTiles: { loaded: number; requested: number } | null;
+  samplingResolutionMeters: { x: number; y: number } | null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** Format a terrain cell size without hiding useful sub-metre precision. */
+export function formatViewshedResolutionMeters(
+  value: number,
+  locales?: Intl.LocalesArgument,
+): string {
+  return new Intl.NumberFormat(locales, { maximumSignificantDigits: 4 }).format(value);
+}
+
+/**
+ * Read terrain provenance from a viewshed layer, retaining missing values so
+ * the metadata dialog can label older saved results explicitly.
+ *
+ * @param layer - The layer whose metadata is shown.
+ * @returns Terrain provenance for a viewshed, or null for another layer kind.
+ */
+export function viewshedTerrainMetadata(layer: GeoLibreLayer): ViewshedTerrainMetadata | null {
+  const hasViewshedRecord =
+    typeof layer.metadata.viewshed === "object" &&
+    layer.metadata.viewshed !== null &&
+    !Array.isArray(layer.metadata.viewshed);
+  if (layer.metadata.sourceKind !== "viewshed" && !hasViewshedRecord) return null;
+  const viewshed = asRecord(layer.metadata.viewshed);
+  const source = asRecord(viewshed.elevationSource);
+  const identifier = source.identifier;
+  const urlTemplate = source.urlTemplate;
+  const rawZoom = viewshed.terrainZoom;
+  const tiles = asRecord(viewshed.terrainTiles);
+  const loaded = tiles.loaded;
+  const requested = tiles.requested;
+  const resolution = asRecord(viewshed.samplingResolutionMeters);
+  const x = resolution.x;
+  const y = resolution.y;
+  return {
+    elevationSourceIdentifier:
+      typeof identifier === "string" && identifier.trim() ? identifier : null,
+    elevationSourceUrlTemplate:
+      typeof urlTemplate === "string" && urlTemplate.trim()
+        ? redactConfigurationCredentials(urlTemplate)
+        : null,
+    terrainZoom:
+      typeof rawZoom === "number" && Number.isInteger(rawZoom) && rawZoom >= 0 ? rawZoom : null,
+    terrainTiles:
+      typeof loaded === "number" &&
+      Number.isSafeInteger(loaded) &&
+      loaded >= 0 &&
+      typeof requested === "number" &&
+      Number.isSafeInteger(requested) &&
+      requested > 0 &&
+      loaded <= requested
+        ? { loaded, requested }
+        : null,
+    samplingResolutionMeters:
+      typeof x === "number" &&
+      Number.isFinite(x) &&
+      x > 0 &&
+      typeof y === "number" &&
+      Number.isFinite(y) &&
+      y > 0
+        ? { x, y }
+        : null,
+  };
+}
+
+/**
+ * Read CRS transformation operation details recorded when the layer was placed
+ * (issue #4169), or null when no transformation metadata is present.
+ *
+ * @param layer - The layer whose metadata is shown.
+ * @returns Parsed CRS transform details, or null.
+ */
+export function crsTransformMetadata(layer: GeoLibreLayer): CrsTransformMetadataRecord | null {
+  return parseCrsTransformMetadata(layer.metadata);
+}
 
 /**
  * Whether a layer's metadata can be enriched with GeoTIFF header facts: a
@@ -305,15 +409,33 @@ export function customRefreshIntervalSeconds(intervalMs: number): string {
 }
 
 /**
- * Parses the custom-interval input, clamped to the minimum refresh interval.
+ * Parses the custom-interval input, requiring a whole number of seconds within
+ * the supported `[MIN_REFRESH_INTERVAL_SECONDS, MAX_REFRESH_INTERVAL_SECONDS]` range.
  *
  * @param value - The typed number of seconds.
- * @returns The interval in milliseconds, or null when the input is not a positive number.
+ * @returns The interval in milliseconds, or null when invalid or out of range.
  */
 export function parseCustomRefreshIntervalMs(value: string): number | null {
-  const seconds = Number(value);
-  if (!Number.isFinite(seconds) || seconds <= 0) return null;
-  return Math.max(MIN_REFRESH_INTERVAL_MS, Math.round(seconds * 1000));
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const result = validateLayerRefreshIntervalSeconds(Number(trimmed));
+  return result.ok ? result.intervalMs : null;
+}
+
+/**
+ * Formats an ISO sync timestamp into a localized date/time string for status displays.
+ *
+ * @param iso - The ISO timestamp of the last sync.
+ * @param locale - The UI locale.
+ * @returns The localized timestamp, or `iso` when it cannot be parsed.
+ */
+export function formatSyncTimestamp(iso: string, locale: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return iso;
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: "medium",
+    timeStyle: "medium",
+  }).format(date);
 }
 
 /**

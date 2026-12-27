@@ -2,6 +2,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type MouseEvent as ReactMouseEvent,
   useMemo,
+  useState,
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -11,7 +12,9 @@ import {
   hasActiveLayerFilter,
   isCesiumOnlyLayer,
   isDuckDBQueryLayer,
+  layerSavedViewRef,
   pluginOwnsPaint,
+  processingOutputStatus,
   rendererAppliesOpacity,
   resolveLayerCapabilities,
   supportsBridgedOpacity,
@@ -26,7 +29,8 @@ import {
   isPlaceholderLayer,
   placeholderMessage,
 } from "@geolibre/map";
-import { arcGISLayerHasPendingEdits, isArcGISWritableLayer } from "@geolibre/plugins";
+import { arcGISLayerHasPendingEdits, isArcGISWritableLayer } from "@geolibre/plugins/arcgis-layer";
+import { isNativeZarrRenderer } from "@geolibre/plugins/component-helpers";
 import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@geolibre/ui";
 import {
   ChevronDown,
@@ -41,6 +45,7 @@ import {
   MousePointerClick,
   Palette,
   PencilRuler,
+  ShieldCheck,
   Trash2,
   ZoomIn,
 } from "lucide-react";
@@ -48,6 +53,7 @@ import { layerFilteredHintKey } from "../../../lib/layer-filter-hint";
 import { activateLayerPreservingSelection } from "../../../lib/selection-actions";
 import { getLayerRefreshConfig } from "../../../lib/layer-refresh";
 import { notify } from "../../../lib/notify";
+import { getWarehouseLayerLifecycleState } from "../../../lib/warehouse-client";
 import { LayerSwatchIcon } from "../LayerSwatchIcon";
 import {
   hasNativeIdentifyLayers,
@@ -55,9 +61,57 @@ import {
   relativeSyncTime,
   type LayerRefreshStatus,
 } from "./layer-panel-utils";
+import { useTouchUi } from "../../../hooks/useTouchUi";
+import { shouldSuppressNativeContextMenu } from "../../../lib/webview-context-guard";
 import { LayerActionsMenuItems, type LayerActionsMenuShared } from "./LayerActionsMenu";
+import { LayerActionsTouchSheet } from "./LayerActionsTouchSheet";
 import { LayerOpacitySlider } from "./LayerOpacitySlider";
 import { useCompactLayerList } from "./useCompactLayerList";
+
+function WarehouseStatusBadge({
+  layer,
+  onOpenDialog,
+}: {
+  layer: GeoLibreLayer;
+  onOpenDialog?: (layerId: string, section?: "inspect" | "token") => void;
+}) {
+  const { t } = useTranslation();
+  const warehouseLifecycle = getWarehouseLayerLifecycleState(layer);
+  if (!warehouseLifecycle) return null;
+  if (warehouseLifecycle.autoRefreshPendingApproval) {
+    return (
+      <button
+        type="button"
+        data-testid="warehouse-reapproval-badge"
+        title={t("layers.warehouse.approvalRequiredDescription")}
+        className="shrink-0 rounded-sm border border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium text-amber-800 hover:bg-amber-500/25 dark:text-amber-300"
+        onClick={(event) => {
+          event.stopPropagation();
+          onOpenDialog?.(layer.id, "inspect");
+        }}
+      >
+        {t("layers.warehouse.approvalBadge")}
+      </button>
+    );
+  }
+  if (warehouseLifecycle.metadata.lastError) {
+    return (
+      <button
+        type="button"
+        data-testid="warehouse-error-badge"
+        title={warehouseLifecycle.metadata.lastError}
+        className="shrink-0 rounded-sm border border-destructive/40 bg-destructive/15 px-1 text-[10px] font-medium text-destructive hover:bg-destructive/25"
+        onClick={(event) => {
+          event.stopPropagation();
+          onOpenDialog?.(layer.id, "inspect");
+        }}
+      >
+        {t("layers.warehouse.errorBadge")}
+      </button>
+    );
+  }
+  return null;
+}
 
 interface LayerRowProps {
   layer: GeoLibreLayer;
@@ -81,6 +135,8 @@ interface LayerRowProps {
   onPointerUp: (event: ReactPointerEvent<HTMLElement>) => void;
   onPointerCancel: () => void;
   onSelect: (event: ReactMouseEvent<HTMLDivElement>, layerId: string) => void;
+  /** Select only this layer (used by right-click so macOS Ctrl+click does not toggle multi-selection). */
+  onSelectOnly: (layerId: string) => void;
   /** Whether this row's name is open for inline rename. */
   editing: boolean;
   editingName: string;
@@ -89,6 +145,8 @@ interface LayerRowProps {
   cancelRename: () => void;
   /** A transient status note (refresh, export, …) for this layer, if any. */
   transientRefreshStatus: LayerRefreshStatus | undefined;
+  /** Session-local ISO timestamp of the latest tile reload request, if any. */
+  lastReloadRequestedAt?: string;
   identifyLayerId: string | null;
   geometryEditLayerId: string | null;
   onToggleGeometryEdit: (layerId: string) => void;
@@ -96,6 +154,8 @@ interface LayerRowProps {
   cesiumPrimary: boolean;
   mapboxPrimary: boolean;
   arcgisPrimary: boolean;
+  /** Whether the ArcGIS engine is currently running in a 3D SceneView. */
+  arcgisScene: boolean;
   /** Whether the ArcGIS engine can host deck.gl overlays. */
   deckOverlay: boolean;
   canEditLayer: (layerId: string) => boolean;
@@ -121,12 +181,14 @@ export function LayerRow({
   onPointerUp,
   onPointerCancel,
   onSelect,
+  onSelectOnly,
   editing,
   editingName,
   setEditingName,
   commitRename,
   cancelRename,
   transientRefreshStatus,
+  lastReloadRequestedAt,
   identifyLayerId,
   geometryEditLayerId,
   onToggleGeometryEdit,
@@ -134,6 +196,7 @@ export function LayerRow({
   cesiumPrimary,
   mapboxPrimary,
   arcgisPrimary,
+  arcgisScene,
   deckOverlay,
   canEditLayer,
   onOpenMetadata,
@@ -141,6 +204,8 @@ export function LayerRow({
   menu,
 }: LayerRowProps) {
   const { i18n, t } = useTranslation();
+  const { touchUi } = useTouchUi();
+  const [touchActionsOpen, setTouchActionsOpen] = useState(false);
   const setLayerVisibility = useAppStore((s) => s.setLayerVisibility);
   const setLayerOpacity = useAppStore((s) => s.setLayerOpacity);
   const primaryRenderer = useAppStore((s) => s.primaryRenderer);
@@ -169,9 +234,12 @@ export function LayerRow({
   // `create`/`update`/`delete` the feature writes, `export` the
   // paths that copy the layer's data out.
   const layerCaps = resolveLayerCapabilities(layer);
+  const savedViewRef = layerSavedViewRef(layer);
+  const unsavedOutputStatus = processingOutputStatus(layer);
   const canIdentify =
     layerCaps.query &&
     (layer.type === "geojson" ||
+      layer.type === "streaming" ||
       isDuckDBQueryLayer(layer) ||
       (layer.type === "wms" &&
         typeof layer.source.layers === "string" &&
@@ -186,6 +254,12 @@ export function LayerRow({
       layer.type === "cog" ||
       // An ArcGIS ImageServer reports its pixel values through `/identify`.
       isArcGISImageServiceLayer(layer) ||
+      // A Zarr cube reads its value through the renderer (useZarrIdentify);
+      // the ArcGIS and Cesium renderers draw it natively, with no query path.
+      // Its `metadata.identifiable` stays false on purpose: that flag gates the
+      // generic native-layer feature query (hasNativeIdentifyLayers), which
+      // has no features to return for a cube.
+      (layer.type === "zarr" && !isNativeZarrRenderer(primaryRenderer)) ||
       hasNativeIdentifyLayers(layer));
   const identifyActive = identifyLayerId === layer.id;
   // A gesture that takes over map clicks has to turn Identify off, or
@@ -270,11 +344,19 @@ export function LayerRow({
               time: relativeSyncTime(layer.connection.lastSyncedAt, i18n.language),
             }),
           }
-        : undefined);
+        : lastReloadRequestedAt
+          ? {
+              type: "info",
+              message: t("layers.reloadRequestedAt", {
+                time: relativeSyncTime(lastReloadRequestedAt, i18n.language),
+              }),
+            }
+          : undefined);
   const isRefreshing = refreshStatus?.type === "refreshing";
   // Compact rows keep only the header line; the selected row (and any row
   // mid-rename or mid-edit) still shows its slider and actions.
   const [compactLayerList] = useCompactLayerList();
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const showDetails = !compactLayerList || selected || editing || geometryEditActive;
   return (
     <div
@@ -308,6 +390,15 @@ export function LayerRow({
       role="listitem"
       aria-level={group ? groupDepth(group) + 2 : 1}
       onClick={(e) => onSelect(e, layer.id)}
+      onContextMenu={(e) => {
+        if (e.defaultPrevented) return;
+        if (!shouldSuppressNativeContextMenu(e.target, window.getSelection())) return;
+        e.preventDefault();
+        if (!(e.target instanceof Node) || !e.currentTarget.contains(e.target)) return;
+        if (!selected) onSelectOnly(layer.id);
+        if (touchUi) setTouchActionsOpen(true);
+        else setActionsMenuOpen(true);
+      }}
     >
       {dropTarget && draggedDisplayIndex > displayIndex && (
         <div className="pointer-events-none absolute -top-1 left-2 right-2 h-1 rounded-full bg-primary shadow-[0_0_0_2px_hsl(var(--background))]" />
@@ -316,6 +407,9 @@ export function LayerRow({
         <div className="pointer-events-none absolute -bottom-1 left-2 right-2 h-1 rounded-full bg-primary shadow-[0_0_0_2px_hsl(var(--background))]" />
       )}
       <div className="flex min-w-0 items-center gap-1">
+        {/* Dedicated non-scroll drag grip (`touch-none` prevents browser
+            vertical pan from cancelling an active reorder drag while the rest
+            of the layer row scrolls naturally). */}
         <span
           role="button"
           tabIndex={0}
@@ -323,7 +417,9 @@ export function LayerRow({
           aria-label={t("layers.dragNamedToReorder", {
             name: layer.name,
           })}
-          className="touch-none select-none cursor-grab rounded p-0.5 text-muted-foreground hover:bg-muted active:cursor-grabbing"
+          className={`select-none cursor-grab rounded p-0.5 text-muted-foreground hover:bg-muted active:cursor-grabbing touch-none ${
+            touchUi ? "inline-flex min-h-11 min-w-9 items-center justify-center" : ""
+          }`}
           onClick={(e: ReactMouseEvent) => e.stopPropagation()}
           onPointerDown={(e) => onPointerDown(e, layer.id)}
           onPointerMove={onPointerMove}
@@ -437,6 +533,53 @@ export function LayerRow({
             />
           </span>
         )}
+        {/* Server-enforced saved view indicator (issue #1675). Only shown on
+            server-backed per-request layers with an active view reference. */}
+        {savedViewRef &&
+          (() => {
+            const matchingSavedView =
+              layer.savedView?.name === savedViewRef ? layer.savedView : undefined;
+            const displayName = matchingSavedView?.label ?? savedViewRef;
+            return (
+              <span
+                title={
+                  matchingSavedView?.filterSummary
+                    ? t("layers.savedViewBadgeWithSummary", {
+                        name: displayName,
+                        summary: matchingSavedView.filterSummary,
+                      })
+                    : t("layers.savedViewBadge", { name: displayName })
+                }
+              >
+                <ShieldCheck
+                  className="h-3 w-3 shrink-0 text-primary"
+                  role="img"
+                  aria-label={t("layers.savedViewBadge", { name: displayName })}
+                />
+              </span>
+            );
+          })()}
+        {unsavedOutputStatus && (
+          <span
+            role="note"
+            data-testid="unsaved-processing-output-badge"
+            data-output-status={unsavedOutputStatus}
+            title={
+              unsavedOutputStatus === "unsaved-not-in-project"
+                ? t("layers.unsavedProcessingOutputNotInProjectHint")
+                : t("layers.unsavedProcessingOutputInMemoryHint")
+            }
+            aria-label={
+              unsavedOutputStatus === "unsaved-not-in-project"
+                ? t("layers.unsavedProcessingOutputNotInProjectHint")
+                : t("layers.unsavedProcessingOutputInMemoryHint")
+            }
+            className="shrink-0 rounded-sm border border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+          >
+            {t("layers.unsavedProcessingOutputBadge")}
+          </span>
+        )}
+        <WarehouseStatusBadge layer={layer} onOpenDialog={menu.onOpenWarehouseDialog} />
         {/* The 3D globe renders a subset of the layer kinds the
             2D map does (#2217). An unsupported layer stays in the
             project and comes back when MapLibre does, so flag the
@@ -469,7 +612,7 @@ export function LayerRow({
         )}
         {arcgisPrimary &&
           !isCesiumOnlyLayer(layer) &&
-          !isArcgisSupportedLayer(layer, deckOverlay) && (
+          !isArcgisSupportedLayer(layer, deckOverlay, arcgisScene) && (
             <span
               title={t("renderer.layerArcgisUnsupported")}
               className="shrink-0 rounded-sm bg-muted px-1 text-[10px] uppercase text-muted-foreground"
@@ -486,13 +629,18 @@ export function LayerRow({
           kinds Cesium actually draws — a kind it cannot draw (e.g.
           duckdb-query) keeps its message while the globe is primary. */}
       {(!cesiumPrimary || !isCesiumSupportedLayerType(layer)) &&
-        (!arcgisPrimary || !isArcgisSupportedLayer(layer, deckOverlay)) &&
+        (!arcgisPrimary || !isArcgisSupportedLayer(layer, deckOverlay, arcgisScene)) &&
         isPlaceholderLayer(layer) && (
           <p className="mt-1 text-[10px] text-amber-600">{placeholderMessage(layer)}</p>
         )}
       {refreshStatus && (
         <p
-          title={layer.connection?.lastError ?? layer.connection?.lastSyncedAt ?? ""}
+          title={
+            layer.connection?.lastError ??
+            layer.connection?.lastSyncedAt ??
+            lastReloadRequestedAt ??
+            ""
+          }
           className={`mt-1 text-[10px] ${
             refreshStatus.type === "error"
               ? "text-destructive"
@@ -506,6 +654,19 @@ export function LayerRow({
           {refreshStatus.message}
         </p>
       )}
+      {!transientRefreshStatus &&
+        lastReloadRequestedAt &&
+        Boolean(layer.connection?.lastError || layer.connection?.lastSyncedAt) && (
+          <p
+            data-testid="layer-row-reload-requested"
+            title={lastReloadRequestedAt}
+            className="mt-0.5 text-[10px] text-muted-foreground"
+          >
+            {t("layers.reloadRequestedAt", {
+              time: relativeSyncTime(lastReloadRequestedAt, i18n.language),
+            })}
+          </p>
+        )}
       {arcgisEditsUnsent && !refreshStatus && (
         <p className="mt-1 text-[10px] text-amber-600">{t("layers.arcgisEditsUnsent")}</p>
       )}
@@ -597,10 +758,15 @@ export function LayerRow({
               e.stopPropagation();
               const controller = mapControllerRef.current;
               // A layer with no known extent (e.g. a bare `{z}/{x}/{y}` vector
-              // tile URL viewed nowhere near its data) cannot be framed; say so
+              // tile URL viewed nowhere near its data), or one wholly outside
+              // the area a custom map CRS shows, cannot be framed; say so
               // rather than leave the button looking broken.
               if (controller && !controller.fitLayer(layer)) {
-                notify.info(t("layers.zoomToLayerUnknownExtent", { name: layer.name }));
+                notify.info(
+                  controller.isLayerOutsideMapCrs?.(layer)
+                    ? t("layers.zoomToLayerOutsideMapCrs", { name: layer.name })
+                    : t("layers.zoomToLayerUnknownExtent", { name: layer.name }),
+                );
               }
             }}
           >
@@ -642,37 +808,81 @@ export function LayerRow({
               <Palette className="h-3.5 w-3.5" />
             </Button>
           )}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
+          {touchUi ? (
+            <>
               <Button
                 variant="ghost"
                 size="icon"
-                className={`h-7 w-7 ${
+                data-testid="layer-row-touch-actions"
+                className={`h-10 w-10 ${
                   refreshConfig.enabled ? "border border-primary text-primary" : ""
                 }`}
                 title={t("layers.layerActions")}
                 aria-label={t("layers.layerActions")}
-                onClick={(e: ReactMouseEvent) => e.stopPropagation()}
+                onClick={(e: ReactMouseEvent) => {
+                  e.stopPropagation();
+                  setTouchActionsOpen(true);
+                }}
               >
-                <MoreHorizontal className="h-3.5 w-3.5" />
+                <MoreHorizontal className="h-4 w-4" />
               </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" onClick={(e: ReactMouseEvent) => e.stopPropagation()}>
-              <LayerActionsMenuItems
+              <LayerActionsTouchSheet
+                open={touchActionsOpen}
+                onOpenChange={setTouchActionsOpen}
                 shared={menu}
                 layer={layer}
                 layerCaps={layerCaps}
                 layerRendered={layerRendered}
+                canIdentify={canIdentify}
+                identifyActive={identifyActive}
                 identifyOwnsClicks={identifyOwnsClicks}
+                identifyLabel={identifyLabel}
                 geometryEditActive={geometryEditActive}
                 geometryEditElsewhere={geometryEditElsewhere}
                 isLayerLocked={isLayerLocked}
-                layerEditable={layerEditable}
-                refreshConfig={refreshConfig}
                 isRefreshing={isRefreshing}
+                layerEditable={layerEditable}
+                readOnlyHint={readOnlyHint}
+                onOpenMetadata={onOpenMetadata}
+                onRequestRemove={onRequestRemove}
               />
-            </DropdownMenuContent>
-          </DropdownMenu>
+            </>
+          ) : (
+            <DropdownMenu open={actionsMenuOpen} onOpenChange={setActionsMenuOpen}>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className={`h-7 w-7 ${
+                    refreshConfig.enabled ? "border border-primary text-primary" : ""
+                  }`}
+                  title={t("layers.layerActions")}
+                  aria-label={t("layers.layerActions")}
+                  onClick={(e: ReactMouseEvent) => e.stopPropagation()}
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                onClick={(e: ReactMouseEvent) => e.stopPropagation()}
+              >
+                <LayerActionsMenuItems
+                  shared={menu}
+                  layer={layer}
+                  layerCaps={layerCaps}
+                  layerRendered={layerRendered}
+                  identifyOwnsClicks={identifyOwnsClicks}
+                  geometryEditActive={geometryEditActive}
+                  geometryEditElsewhere={geometryEditElsewhere}
+                  isLayerLocked={isLayerLocked}
+                  layerEditable={layerEditable}
+                  refreshConfig={refreshConfig}
+                  isRefreshing={isRefreshing}
+                />
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
           <Button
             variant="ghost"
             size="icon"

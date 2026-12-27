@@ -13,6 +13,8 @@ import {
   type PopupFieldConfig,
 } from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
+import { builtInPluginProperties } from "../../builtin-plugin-metadata";
+import { TERRIA_CATALOG_PLUGIN_ID } from "../../plugin-ids";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../../types";
 import { addArcGISLayer, fetchArcGISMapServiceSublayers } from "../arcgis-layer";
 import { addRerPoiLayer, rerPoiOptionsFromCatalogItem } from "../rer-poi";
@@ -43,7 +45,7 @@ import { parseWmtsCapabilities, wmtsCapabilitiesUrl, wmtsTileTemplate } from "./
  * (`CATALOG_URLS`), from the panel, or from the project file.
  */
 
-export const TERRIA_CATALOG_PLUGIN_ID = "terria-catalog";
+export { TERRIA_CATALOG_PLUGIN_ID };
 const PANEL_ID = TERRIA_CATALOG_PLUGIN_ID;
 /** Layer metadata key holding `{ source, item }` for a layer this plugin added. */
 export const CATALOG_LAYER_METADATA_KEY = "terriaCatalog";
@@ -1220,11 +1222,7 @@ export function getTerriaCatalogProjectState(): Record<string, unknown> | undefi
 }
 
 export const terriaCatalogPlugin: GeoLibrePlugin = {
-  id: TERRIA_CATALOG_PLUGIN_ID,
-  name: "Catalog",
-  version: "0.1.0",
-  activeByDefault: false,
-  engines: ["maplibre", "cesium"],
+  ...builtInPluginProperties(TERRIA_CATALOG_PLUGIN_ID),
   activate: (app) => {
     appRef = app;
     unsubscribeStore ??= useAppStore.subscribe((state, previous) => {

@@ -1,5 +1,5 @@
 import {
-  MapboxCanvas,
+  loadMapboxCanvas,
   type MapCanvasIdentifyAllLabels,
   type MapCanvasIdentifyEditActions,
   type MapCanvasRasterIdentify,
@@ -9,7 +9,12 @@ import {
 import type { ComponentType, ReactElement, RefObject } from "react";
 import { Trans } from "react-i18next";
 import { useMapboxAccessToken } from "../../hooks/useMapboxAccessToken";
-import { openSettingsSection } from "./SettingsDialog";
+import { openSettingsSection } from "./settings/settings-sections";
+import { deferredComponent } from "../common/deferred-component";
+
+const MapboxCanvas = deferredComponent(() =>
+  loadMapboxCanvas().then((module) => module.MapboxCanvas),
+);
 
 // `Trans` is typed against the catalog's key union; the cast keeps the rich
 // hint text (a button that deep-links into Settings) type-checkable here the
@@ -68,6 +73,7 @@ export function PrimaryMapboxCanvas({
               i18nKey="renderer.mapboxTokenHint"
               components={{
                 settingsLink: (
+                  // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized button text
                   <button
                     type="button"
                     className="underline underline-offset-2 hover:text-foreground"

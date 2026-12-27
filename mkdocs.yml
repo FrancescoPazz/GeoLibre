@@ -54,6 +54,7 @@ nav:
       - Projects: user-guide/projects.md
       - Adding Data: user-guide/adding-data.md
       - Supported Data Formats: data-formats.md
+      - Native Offline Packages: native-offline-packages.md
       - Chrome Extension: user-guide/chrome-extension.md
       - Managing Layers: user-guide/layers.md
       - Styling Layers: user-guide/styling.md
@@ -61,6 +62,7 @@ nav:
       - Attribute Table: user-guide/attribute-table.md
       - Map Controls & Tools: user-guide/map-controls.md
       - GPS Tracking & Field Collection: user-guide/field-collection.md
+      - Offline Edit Sync: user-guide/offline-edit-sync.md
       - Print Layout: user-guide/print-layout.md
       - Processing Tools: user-guide/processing.md
       - Model Builder: user-guide/model-builder.md
@@ -84,6 +86,7 @@ nav:
   - Tutorials:
       - Overview: tutorials/index.md
       - Video Tutorials: tutorials/videos.md
+      - Short Tutorials: https://tutorials.geolibre.app
       - Your First Map: tutorials/first-map.md
       - Cloud-Native Data: tutorials/cloud-native-data.md
       - Vector Analysis: tutorials/vector-analysis.md

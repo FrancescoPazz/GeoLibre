@@ -6,11 +6,15 @@
 
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readFile, readTextFile, writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import i18next from "i18next";
 import { nativeFileDialogFilters, type FileDialogFilter } from "../file-dialog-filters";
+import { isMobile } from "../is-mobile";
 import { isTauri } from "../is-tauri";
+import { notify } from "../notify";
 import { localFileSizeBytes } from "./local-fs";
 import { browserSafeFileName } from "./paths";
 import { isAbortError, toArrayBuffer } from "./shared";
+import { notifyNativeDataCopies, pickNativeDataFiles } from "./native-data-copy";
 
 interface PickLocalPathOptions {
   accept?: string;
@@ -111,20 +115,28 @@ export function browserSaveFallsBackToDownload(): boolean {
   return typeof (window as BrowserFilePickerWindow).showSaveFilePicker !== "function";
 }
 
+/** Result of saving a text file, distinguishing confirmed writes from anchor downloads. */
+export interface SaveTextFileOutcome {
+  /** Saved path or filename, or null when the user cancelled the dialog. */
+  path: string | null;
+  /**
+   * True when the write completed via a confirmed path (Tauri filesystem write,
+   * File System Access save picker, or mobile OS share sheet); false when the
+   * browser fell back to an unconfirmed `<a download>` trigger or cancelled.
+   */
+  confirmed: boolean;
+}
+
 /**
- * Browser text save: the File System Access save picker when available, else
- * an anchor download under the default name (also the fallback when the picker
- * fails for any reason other than the user cancelling).
- *
- * @param content - The text to write.
- * @param options - Suggested name, picker file types, download MIME type and
- *   the warning to log if the picker fails.
- * @returns The saved file name, or null when the picker was cancelled.
+ * Browser text save returning both the saved filename and whether the File
+ * System Access save picker actually confirmed the write (as opposed to
+ * falling back to an unconfirmed anchor download, including after a non-abort
+ * picker error).
  */
-export async function saveTextFileBrowser(
+export async function saveTextFileBrowserWithOutcome(
   content: string,
   options: BrowserSaveTextFileOptions,
-): Promise<string | null> {
+): Promise<SaveTextFileOutcome> {
   const fileName = browserSafeFileName(options.defaultName);
   const pickerWindow = window as BrowserFilePickerWindow;
 
@@ -138,9 +150,9 @@ export async function saveTextFileBrowser(
       const writable = await handle.createWritable();
       await writable.write(content);
       await writable.close();
-      return handle.name || fileName;
+      return { path: handle.name || fileName, confirmed: true };
     } catch (error) {
-      if (isAbortError(error)) return null;
+      if (isAbortError(error)) return { path: null, confirmed: false };
       console.warn(options.pickerFailureWarning ?? "Browser file save picker failed", error);
     }
   }
@@ -155,7 +167,24 @@ export async function saveTextFileBrowser(
   link.click();
   link.remove();
   URL.revokeObjectURL(url);
-  return fileName;
+  return { path: fileName, confirmed: false };
+}
+
+/**
+ * Browser text save: the File System Access save picker when available, else
+ * an anchor download under the default name (also the fallback when the picker
+ * fails for any reason other than the user cancelling).
+ *
+ * @param content - The text to write.
+ * @param options - Suggested name, picker file types, download MIME type and
+ *   the warning to log if the picker fails.
+ * @returns The saved file name, or null when the picker was cancelled.
+ */
+export async function saveTextFileBrowser(
+  content: string,
+  options: BrowserSaveTextFileOptions,
+): Promise<string | null> {
+  return (await saveTextFileBrowserWithOutcome(content, options)).path;
 }
 
 async function saveBinaryFileBrowser(
@@ -215,7 +244,7 @@ export async function openLocalDataFileWithFallback(options: LocalDataFileOption
   };
 
   if (isTauri()) {
-    const selected = await open({
+    const selected = await pickNativeDataFiles({
       multiple: false,
       filters: nativeFileDialogFilters(options.filters, options.androidFilters),
     });
@@ -233,6 +262,7 @@ export async function openLocalDataFileWithFallback(options: LocalDataFileOption
       throw new FileTooLargeError(data.byteLength);
     }
     const text = options.readText && !binaryByExtension ? await readTextFile(selected) : undefined;
+    notifyNativeDataCopies([selected]);
     return { data, path: selected, text };
   }
 
@@ -270,17 +300,27 @@ export async function openLocalDataFilesWithFallback(
   options: LocalDataFileOptions,
 ): Promise<Array<{ data: ArrayBuffer; path: string }>> {
   if (isTauri()) {
-    const selected = await open({
+    const selected = await pickNativeDataFiles({
       multiple: true,
       filters: nativeFileDialogFilters(options.filters, options.androidFilters),
     });
     const paths = Array.isArray(selected) ? selected : selected ? [selected] : [];
-    return Promise.all(
+    if (options.maxBytes !== undefined) {
+      for (const path of paths) {
+        const size = await localFileSizeBytes(path);
+        if (size !== undefined && size > options.maxBytes) {
+          throw new FileTooLargeError(size);
+        }
+      }
+    }
+    const files = await Promise.all(
       paths.map(async (path) => ({
         data: toArrayBuffer(await readFile(path)),
         path,
       })),
     );
+    notifyNativeDataCopies(paths);
+    return files;
   }
 
   return new Promise((resolve, reject) => {
@@ -291,6 +331,13 @@ export async function openLocalDataFilesWithFallback(
     input.onchange = async () => {
       try {
         const files = Array.from(input.files ?? []);
+        if (options.maxBytes !== undefined) {
+          for (const file of files) {
+            if (file.size > options.maxBytes) {
+              throw new FileTooLargeError(file.size);
+            }
+          }
+        }
         resolve(
           await Promise.all(
             files.map(async (file) => ({
@@ -387,27 +434,122 @@ export async function pickSavePathWithFallback(
   return null;
 }
 
-export async function saveTextFileWithFallback(
+export type ShareSheetOutcome = "shared" | "cancelled" | "unsupported";
+
+interface ShareNavigatorLike {
+  canShare?: (data: { files?: File[]; title?: string }) => boolean;
+  share?: (data: { files?: File[]; title?: string }) => Promise<void>;
+}
+
+/**
+ * Hand an exported file to the OS Share Sheet via the Web Share API when
+ * supported (iOS, Android, and mobile WebViews). Returns `"cancelled"` when the
+ * user dismisses the sheet so callers do not trigger a duplicate download.
+ */
+export async function shareFileWithOsSheet(
+  file: File,
+  title?: string,
+  nav: ShareNavigatorLike | null = typeof navigator !== "undefined"
+    ? (navigator as unknown as ShareNavigatorLike)
+    : null,
+): Promise<ShareSheetOutcome> {
+  if (!nav?.share || !nav?.canShare) return "unsupported";
+  const payload = { files: [file], title: title ?? file.name };
+  try {
+    if (!nav.canShare(payload)) return "unsupported";
+    await nav.share(payload);
+    return "shared";
+  } catch (error) {
+    if (isAbortError(error) || (error instanceof Error && error.name === "AbortError")) {
+      return "cancelled";
+    }
+    return "unsupported";
+  }
+}
+
+function offerDownloadInsteadToast(fileName: string, onDownload: () => void): void {
+  notify.info(i18next.t("fileDialogs.shareClosed", { fileName }), {
+    description: i18next.t("fileDialogs.shareClosedDescription"),
+    dedupeKey: `share-sheet-download-fallback:${fileName}`,
+    action: {
+      label: i18next.t("fileDialogs.downloadInstead"),
+      onClick: onDownload,
+    },
+  });
+}
+
+async function tryMobileShareWithFallback(
+  fileName: string,
+  createFile: () => File,
+  onDownloadFallback: () => void,
+): Promise<{ handled: true; result: string | null } | { handled: false }> {
+  if (!isMobile()) return { handled: false };
+  const outcome = await shareFileWithOsSheet(createFile(), fileName);
+  if (outcome === "shared") return { handled: true, result: fileName };
+  if (outcome === "cancelled") {
+    offerDownloadInsteadToast(fileName, onDownloadFallback);
+    return { handled: true, result: null };
+  }
+  return { handled: false };
+}
+
+export async function saveTextFileWithOutcome(
   content: string,
   options: SaveTextFileOptions,
-): Promise<string | null> {
+): Promise<SaveTextFileOutcome> {
+  const fileName = browserSafeFileName(options.defaultName);
+  const shared = await tryMobileShareWithFallback(
+    fileName,
+    () => new File([content], fileName, { type: options.mimeType }),
+    () => {
+      void saveTextFileBrowser(content, options);
+    },
+  );
+  if (shared.handled) {
+    // OS share sheets cannot confirm whether the receiving app saved the file.
+    return { path: shared.result, confirmed: false };
+  }
+
   if (!isTauri()) {
-    return saveTextFileBrowser(content, options);
+    return saveTextFileBrowserWithOutcome(content, options);
   }
 
   const path = await save({
     filters: options.filters,
     defaultPath: options.defaultName,
   });
-  if (!path) return null;
+  if (!path) return { path: null, confirmed: false };
   await writeTextFile(path, content);
-  return path;
+  return { path, confirmed: true };
+}
+
+export async function saveTextFileWithFallback(
+  content: string,
+  options: SaveTextFileOptions,
+): Promise<string | null> {
+  return (await saveTextFileWithOutcome(content, options)).path;
 }
 
 export async function saveBinaryFileWithFallback(
   content: Uint8Array | Blob,
   options: SaveBinaryFileOptions,
 ): Promise<string | null> {
+  const fileName = browserSafeFileName(options.defaultName);
+  const shared = await tryMobileShareWithFallback(
+    fileName,
+    () => {
+      const blob =
+        content instanceof Blob
+          ? content
+          : new Blob([toArrayBuffer(content)], { type: options.mimeType });
+      return new File([blob], fileName, { type: blob.type || options.mimeType });
+    },
+    () => {
+      void saveBinaryFileBrowser(content, options);
+    },
+  );
+  if (shared.handled) return shared.result;
+
   if (!isTauri()) {
     return saveBinaryFileBrowser(content, options);
   }

@@ -34,6 +34,7 @@ import {
   MIN_EXAGGERATION,
 } from "../../lib/terrain-exaggeration";
 import { displayedTerrainFillOutside, resolveTerrainFillOutside } from "../../lib/terrain-fill";
+import { notifyTerrainSourceChanged } from "../../lib/quick-analysis-dem-settings";
 import { terrainRasterLayerOptions } from "../../lib/terrain-raster-layer";
 import { useMapCapabilities } from "../../hooks/useMapCapabilities";
 import { useCesiumIonToken } from "../../hooks/useCesiumIonToken";
@@ -316,6 +317,7 @@ export function TerrainSettingsDialog({ mapControllerRef }: TerrainSettingsDialo
         setFillOutside(controller.getTerrainFillOutside());
       }
       setTerrainPreferences({ terrainSource: savedTerrainSource(source) });
+      notifyTerrainSourceChanged();
       if (ionTerrainSupported && controller.setTerrainIonAssetId) {
         if (controller.getTerrainIonAssetId?.() !== null) {
           const clearIon = await controller.setTerrainIonAssetId(null);
@@ -382,6 +384,7 @@ export function TerrainSettingsDialog({ mapControllerRef }: TerrainSettingsDialo
     setFillOutside(fill);
     setTerrainPreferences({ terrainFillOutside: fill });
     mapControllerRef.current?.setTerrainFillOutside?.(fill);
+    notifyTerrainSourceChanged();
   };
   const fillOutsideSupported =
     typeof mapControllerRef.current?.setTerrainFillOutside === "function";
@@ -422,6 +425,7 @@ export function TerrainSettingsDialog({ mapControllerRef }: TerrainSettingsDialo
         ...preferences,
         map: { ...preferences.map, terrainIonAssetId: assetId, terrainSource: undefined },
       });
+      notifyTerrainSourceChanged();
       setTerrainUrl("");
       setRasterLayerId("");
     } catch (error) {

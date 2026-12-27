@@ -1,5 +1,4 @@
 import { type NetworkToolKind, useAppCapability, useAppStore } from "@geolibre/core";
-import { isEarthEngineAvailable } from "@geolibre/plugins";
 import {
   Button,
   DropdownMenu,
@@ -15,6 +14,7 @@ import {
 import { Wrench } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { EARTH_ENGINE_AVAILABLE } from "../../../lib/earth-engine-availability";
 import { isMobile } from "../../../lib/is-mobile";
 import type { ToolbarPanel } from "../../../hooks/useToolbarPanels";
 import type { ParseKeys } from "i18next";
@@ -26,7 +26,13 @@ import { WHITEBOX_MENU_CATALOG } from "../../../lib/whitebox-menu-catalog";
 import { DOWNLOAD_GLOBAL_DEM_TOOL_ID } from "../../../lib/global-dem";
 import { openObiaWorkbench } from "../../../lib/obia/obia-panel";
 import { CapabilityNotice, capabilityNoticeId, useCapabilityReason } from "./CapabilityNotice";
-import { VECTOR_JOIN_TOOL_COMMANDS, type ToolbarChrome } from "./constants";
+import {
+  RASTER_3D_TERRAIN_TOOLS,
+  RASTER_CHANGE_TOOLS,
+  RASTER_SAR_TOOLS,
+  VECTOR_JOIN_TOOL_COMMANDS,
+  type ToolbarChrome,
+} from "./constants";
 import { useMapCapabilities } from "../../../hooks/useMapCapabilities";
 import { PlanetaryComputerMenuItem } from "./PlanetaryComputerMenuItem";
 import { PluginMenuContributions } from "./PluginMenuContributions";
@@ -46,15 +52,7 @@ function subcatKey(label: string): string {
   return `processing.whitebox.menuSubcategory.${whiteboxMenuSubcategorySlug(label)}`;
 }
 
-// Earth Engine sign-in needs the Rust loopback OAuth listener, which the Apple
-// App Store builds (Mac App Store and iOS) compile out so the app claims no
-// `com.apple.security.network.server` entitlement — App Review rejected it
-// otherwise. Module scope, like IS_MAS_BUILD: the build flag and user agent it
-// reads are fixed for the session, so there is nothing to recompute per render.
-// The command palette's gate (useToolbarCommands) reads the same constant.
-export const EARTH_ENGINE_AVAILABLE = isEarthEngineAvailable();
-
-interface ProcessingMenuProps {
+export interface ProcessingMenuProps {
   chrome: ToolbarChrome;
   commands: Command[];
   earthEnginePanel: ToolbarPanel;
@@ -85,8 +83,11 @@ export function ProcessingMenu({
   const setStatisticsToolOpen = useAppStore((s) => s.setStatisticsToolOpen);
   const setGeocodeOpen = useAppStore((s) => s.setGeocodeOpen);
   const setBatchToolsOpen = useAppStore((s) => s.setBatchToolsOpen);
+  const setOgcProcessesOpen = useAppStore((s) => s.setOgcProcessesOpen);
   const setModelBuilderOpen = useAppStore((s) => s.setModelBuilderOpen);
   const setRasterToolOpen = useAppStore((s) => s.setRasterToolOpen);
+  const setChangeDetectionOpen = useAppStore((s) => s.setChangeDetectionOpen);
+  const setEmbeddingAnalyticsOpen = useAppStore((s) => s.setEmbeddingAnalyticsOpen);
   const setSegmentationOpen = useAppStore((s) => s.setSegmentationOpen);
   const setObjectDetectionOpen = useAppStore((s) => s.setObjectDetectionOpen);
   const setSegmentEverythingOpen = useAppStore((s) => s.setSegmentEverythingOpen);
@@ -167,6 +168,7 @@ export function ProcessingMenu({
   const showGeolibreActions =
     show("processing.geocode") ||
     show("processing.batchTools") ||
+    show("processing.ogcProcesses") ||
     (!mobile && show("processing.segmentation")) ||
     show("processing.objectDetection") ||
     show("processing.segmentEverything");
@@ -464,6 +466,21 @@ export function ProcessingMenu({
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuLabel className="text-xs text-muted-foreground">
+                      {t("toolbar.item.subGroupLinearReferencing")}
+                    </DropdownMenuLabel>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("create-routes")}>
+                      {t("toolbar.vectorTool.createRoutes")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onSelect={() => setVectorToolOpen("locate-features-along-routes")}
+                    >
+                      {t("toolbar.vectorTool.locateFeaturesAlongRoutes")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("dynamic-segmentation")}>
+                      {t("toolbar.vectorTool.dynamicSegmentation")}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel className="text-xs text-muted-foreground">
                       {t("toolbar.item.subGroupDataQuality")}
                     </DropdownMenuLabel>
                     <DropdownMenuItem onSelect={() => setVectorToolOpen("check-validity")}>
@@ -477,6 +494,12 @@ export function ProcessingMenu({
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setVectorToolOpen("fix-topology")}>
                       {t("toolbar.vectorTool.fixTopology")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("fix-polygon-overlaps")}>
+                      {t("toolbar.vectorTool.fixPolygonOverlaps")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("fill-polygon-gaps")}>
+                      {t("toolbar.vectorTool.fillPolygonGaps")}
                     </DropdownMenuItem>
                   </DropdownMenuSubContent>
                 </DropdownMenuSub>
@@ -493,6 +516,16 @@ export function ProcessingMenu({
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => onOpenNetworkTool("sequential-route")}>
                       {t("toolbar.networkTool.sequentialRoute")}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onSelect={() => onOpenNetworkTool("local-shortest-path")}>
+                      {t("toolbar.networkTool.localShortestPath")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => onOpenNetworkTool("local-closest-facility")}>
+                      {t("toolbar.networkTool.localClosestFacility")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => onOpenNetworkTool("local-service-area")}>
+                      {t("toolbar.networkTool.localServiceArea")}
                     </DropdownMenuItem>
                   </DropdownMenuSubContent>
                 </DropdownMenuSub>
@@ -523,6 +556,22 @@ export function ProcessingMenu({
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setStatisticsToolOpen("composite-score")}>
                       {t("toolbar.statisticsTool.compositeScore")}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onSelect={() => setStatisticsToolOpen("ols-regression")}>
+                      {t("toolbar.statisticsTool.olsRegression")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setStatisticsToolOpen("gwr")}>
+                      {t("toolbar.statisticsTool.gwr")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setStatisticsToolOpen("dbscan")}>
+                      {t("toolbar.statisticsTool.dbscan")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setStatisticsToolOpen("hdbscan")}>
+                      {t("toolbar.statisticsTool.hdbscan")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setStatisticsToolOpen("kriging-diagnostics")}>
+                      {t("toolbar.statisticsTool.krigingDiagnostics")}
                     </DropdownMenuItem>
                   </DropdownMenuSubContent>
                 </DropdownMenuSub>
@@ -698,6 +747,38 @@ export function ProcessingMenu({
                         </DropdownMenuItem>
                       </>
                     )}
+                    <DropdownMenuSeparator />
+                    {/* Browser-only tools: no sidecar gate, the submenu
+                            trigger already carries the processing gate. */}
+                    <DropdownMenuLabel className="text-xs text-muted-foreground">
+                      {t("toolbar.item.subGroup3dTerrain")}
+                    </DropdownMenuLabel>
+                    {RASTER_3D_TERRAIN_TOOLS.map(({ kind, titleKey }) => (
+                      <DropdownMenuItem key={kind} onSelect={() => setRasterToolOpen(kind)}>
+                        {t(titleKey)}
+                      </DropdownMenuItem>
+                    ))}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel className="text-xs text-muted-foreground">
+                      {t("toolbar.item.subGroupChangeDetection")}
+                    </DropdownMenuLabel>
+                    <DropdownMenuItem onSelect={() => setChangeDetectionOpen(true)}>
+                      {t("changeDetection.menuItem")}
+                    </DropdownMenuItem>
+                    {RASTER_CHANGE_TOOLS.map(({ kind, titleKey }) => (
+                      <DropdownMenuItem key={kind} onSelect={() => setRasterToolOpen(kind)}>
+                        {t(titleKey)}
+                      </DropdownMenuItem>
+                    ))}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel className="text-xs text-muted-foreground">
+                      {t("toolbar.item.subGroupSar")}
+                    </DropdownMenuLabel>
+                    {RASTER_SAR_TOOLS.map(({ kind, titleKey }) => (
+                      <DropdownMenuItem key={kind} onSelect={() => setRasterToolOpen(kind)}>
+                        {t(titleKey)}
+                      </DropdownMenuItem>
+                    ))}
                   </DropdownMenuSubContent>
                 </DropdownMenuSub>
               )}
@@ -721,6 +802,15 @@ export function ProcessingMenu({
               {show("processing.geocode") && (
                 <DropdownMenuItem onSelect={() => setGeocodeOpen(true)}>
                   {t("toolbar.item.geocode")}
+                </DropdownMenuItem>
+              )}
+              {show("processing.ogcProcesses") && (
+                <DropdownMenuItem
+                  onSelect={() => setOgcProcessesOpen(true)}
+                  disabled={processingDenied}
+                  aria-describedby={processingDeniedBy}
+                >
+                  {t("toolbar.item.ogcProcesses")}
                 </DropdownMenuItem>
               )}
               {show("processing.batchTools") && (
@@ -759,6 +849,9 @@ export function ProcessingMenu({
                   {t("toolbar.command.segmentEverything")}
                 </DropdownMenuItem>
               )}
+              <DropdownMenuItem onSelect={() => setEmbeddingAnalyticsOpen(true)}>
+                {t("embeddingAnalytics.menuItem")}
+              </DropdownMenuItem>
               {!mobile && <CapabilityNotice id={SIDECAR_DENIED_ID} capability={sidecarDeniedCap} />}
             </DropdownMenuSubContent>
           </DropdownMenuSub>

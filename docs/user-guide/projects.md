@@ -39,6 +39,13 @@ You can open a project directly by passing its URL with the `url` query paramete
 
 Both capture the current map view, basemap, layers, styles, preferences, and plugin state at the moment you save. Projects that were opened from a URL have no writable local path, so both Save and Save As fall back to the save dialog. In the browser build, saving uses the browser's save dialog where it has one (Chromium-based browsers); elsewhere it asks for a file name and downloads the project to your downloads folder.
 
+When you save a project to a file in the browser and it has GeoTIFFs loaded from your computer, GeoLibre asks whether to embed them and shows how much they add to the file. A local vector layer and a local GeoTIFF share one question:
+
+- **Embed data** stores the raster bytes in the project file, up to 64 MiB of GeoTIFFs in total. Opening the file restores the rasters and their styles without picking the TIFFs again. The data goes to anyone you send the file to.
+- **Save without data** leaves the rasters out, including any that an earlier save embedded. You have to add them again after reopening the project.
+
+GeoLibre remembers the answer while the project is open and asks again if the rasters grow past the size you accepted. It also warns if a raster could not be included. The desktop app reopens local GeoTIFFs from disk, so it only asks when the project you opened already has embedded rasters. Remote COGs continue to load from their URLs.
+
 **Project → Duplicate project** copies the open project into a new, unsaved one, so you can branch off an experiment without touching the original file.
 
 ## Project history and crash recovery
@@ -49,7 +56,7 @@ GeoLibre autosaves the project as you work. Three seconds after a change settles
 
 **Compare** shows what changed between a snapshot and the current project, or between two snapshots (pick one under **Compare with**). Changes are grouped into collapsible sections: layers added, removed, renamed, reordered or restyled (each changed style, label, filter and source setting with its before and after value, plus counts of embedded features added, removed and modified), the camera, basemap and projection, plugins, and the project title, details and preferences. When comparing against the current project, **Restore this layer** brings back the snapshot's version of a single layer — or re-adds one you deleted — without touching the rest of the project; **Undo** reverts it. Re-adding a deleted layer also brings back what deleting it removed: its dashboard widgets, comments on its features, its legend order and overrides, its story-map chapter opacity steps, its visibility in other map panes, and Print Layout table, chart or atlas blocks that used it. Anything you changed since the snapshot keeps your change, for example a Print Layout block you pointed at another layer.
 
-The store is capped, so history stays bounded: at most 20 snapshots per project, 10 MB per snapshot, and 50 MB in total. The oldest snapshots are dropped once a cap is hit, and a project too large to fit in a single snapshot is not autosaved.
+History keeps up to 20 snapshots, with 10 MiB per snapshot and 50 MiB total for project state. Embedded GeoTIFFs share a separate 86 MiB allowance, and snapshots reuse the stored bytes. If a project's rasters do not fit next to the latest snapshots of your other projects, GeoLibre still autosaves its edits but leaves the rasters out. Older snapshots age out as storage fills.
 
 !!! note "Crash recovery is a standalone-browser feature"
 In the browser build, and outside an embedded (iframe) session, GeoLibre marks the session open while you work. If the tab or browser goes away without closing cleanly and a newer autosave exists than your last explicit save, the next launch offers **Recover unsaved work?** with the option to restore or discard it. The desktop app and embedded deployments keep the history list but do not show this prompt.
@@ -95,7 +102,21 @@ The importer targets file-based vector layers plus rasters the app can open, and
 
 **Project → Import → Import ArcGIS Pro Project…** reads an ArcGIS Pro `.aprx` project or standalone `.mapx` map. GeoLibre reads the CIM JSON stored in the file directly, so ArcGIS Pro and ArcPy do not need to be installed.
 
-An ArcGIS Pro project can contain several maps; GeoLibre imports its first 2D map. The importer preserves the saved extent, file-based feature layers and GeoTIFF rasters, nested groups, visibility, simple symbols, field-based labels, ArcGIS vector-tile portal items, and cached map services. Unsupported sources such as file geodatabases, scenes, and network-share paths are listed, grouped by reason, after the rest of the project is imported. A File Geodatabase layer is named as such rather than reported as a generic unsupported format, and feature layers and rasters are reported separately, because their workarounds differ: in the desktop build a geodatabase's feature classes can be added with **Add Data → File Geodatabase (GDB)**, while a raster stored in a `.gdb` has to be exported to GeoTIFF first. Local data paths cannot be reopened by the browser build.
+An ArcGIS Pro project can contain several maps, but a GeoLibre project holds one. When the project has more than one 2D map, GeoLibre asks which one to import; a project with a single 2D map, or a `.mapx` file, imports straight away. 3D scenes are not offered. The importer preserves the saved extent, file-based feature layers and GeoTIFF rasters, nested groups, visibility, symbology (single symbol, unique values and graduated colours, described below), field-based labels, ArcGIS vector-tile portal items, cached map services, and hosted feature layers that name a FeatureServer sublayer. In the desktop build (other than the Mac App Store build), feature classes in a local File Geodatabase (`.gdb`) used by the chosen map are read through the Python sidecar once the map is chosen, and keep their place, group and symbol; their features are saved in the project, so it reopens without the geodatabase. Every geodatabase the map names is read, wherever it is on disk, and the import waits until all its feature classes are read, one at a time; check the Layers panel before saving or sharing a project imported from someone else's `.aprx`. A feature class that is no longer in its geodatabase, whose geodatabase cannot be read (for example because it has moved), or whose coordinate system cannot be detected is skipped with a warning. A feature layer loads live from its service after the project opens and uses GeoLibre's default style, not its ArcGIS Pro symbols and labels; when you are signed in to ArcGIS, the sign-in is used only for your portal's own host or, on ArcGIS Online, for services published by your own organisation on its hosting servers (`services.arcgis.com`, numbered hosts such as `services3.arcgis.com`, and regional hosts such as `services-eu1.arcgis.com`). On those hosting servers, a service URL whose path holds anything other than plain letters, digits, `_` and `-` between its slashes (such as percent-encoded characters or `;`) loads without the sign-in, so a secured layer at such a URL will not load. A service that cannot be reached is listed with the other skipped layers. The sign-in is not saved with the project, so when you reopen it, a service that needs a sign-in may not load; add that layer again from **Add Data** while signed in. Layers keep ArcGIS Pro's drawing order, including geodatabase layers and the rasters and services that finish loading after the rest of the project. Two exceptions: a GeoTIFF that has to be converted to a cloud-optimised GeoTIFF first is added on top of the map, outside its group; and a group's own layers stay together in one block, so a nested group can end up above the layers that sat over it inside its parent group. If you open another project while an import is still reading geodatabases or loading rasters or services, the import stops and adds nothing to the project you opened. Unsupported sources such as scenes, network-share paths and rasters stored in a geodatabase are listed, grouped by reason, after the rest of the project is imported; a `.gdb` raster has to be exported to GeoTIFF first. The browser and Mac App Store builds have no Python sidecar and cannot read a geodatabase, so they list those feature classes instead. Local data paths cannot be reopened by the browser build.
+
+Layer symbology is carried over as follows:
+
+- **Single symbol** layers keep their fill, outline, line or marker colour, transparency, outline width and marker size.
+- **Unique values** on one field become rule-based styles: one rule per class, with the class's label, colour, outline and order, and an unchecked class switched off. The **all other values** class becomes the catch-all rule, switched off when ArcGIS Pro does not draw it, so unlisted values stay hidden as they do in ArcGIS Pro. Values are matched as ArcGIS Pro stores them, as text (a numeric field's `3` matches the stored `"3"`), and `<Null>` matches null or missing values; empty text is a separate value. Date fields are not matched reliably: ArcGIS Pro stores a date class as text that rarely equals the feature's value, so its features can fall to the **all other values** class, or be hidden when that class is off.
+- **Graduated colours** become one rule per class. The first class covers its minimum up to and including its own break; each later class covers values above the previous break up to and including its own, as in ArcGIS Pro, and values outside the classes or empty are drawn only when the out-of-range symbol is on.
+
+Symbology GeoLibre cannot reproduce exactly is listed after import, per layer: unique values on several fields (or on none) or from an Arcade expression, normalised or graduated-symbol class breaks, exclusion clauses, other renderer types (proportional symbols, dot density, heat maps and so on), symbols without a solid colour, visual variables, symbol layers such as hatching or markers along lines, fill or outline colours in a colour model GeoLibre cannot read, geometric effects such as dashes, alternate symbols ArcGIS Pro draws at other scales, and outline transparency that differs between classes. Point markers are drawn as circles in the marker's fill and outline colour, and a marker of any other shape (a square, a star, a font glyph) is listed too. A layer whose renderer cannot be reproduced still loads, drawn with its single or default symbol where that can be read, otherwise with GeoLibre's default style.
+
+### Locating moved data
+
+An ArcGIS Pro project records each layer's data folder as it was on the computer that saved it, often a Windows drive letter or a network share such as `\\server\gis`. In GeoLibre Desktop, when a shapefile, CSV or other single-file layer cannot be loaded from that location, the import report lists each saved folder with the layers that use it and a **Locate folder…** button. Choose the folder that now holds those files and GeoLibre loads them from there, in their saved group and under their saved names, where the import would have placed them had the files been found. Layers that still cannot be loaded stay listed while the report is open, so you can try another folder. Once you close the report, layers that were not located are left out of the project; import the project again to locate them later.
+
+Only the folder you choose is read: GeoLibre does not search other folders, a choice applies only to the one saved folder it was made for, and the project file is not changed. File names directly inside the folder are matched exactly, or ignoring case when exactly one file matches, because Windows projects often record names in a different case from the file on disk; names inside subfolders must match exactly. Choose a folder on a local or mapped drive; a network-share (UNC) folder is refused, because a saved GeoLibre project does not reopen layers from one. Layers whose saved workspace is itself a file geodatabase or GeoPackage are not offered, as their data is not a file in a folder; a GeoPackage file kept in a folder workspace is.
 
 ## Templates
 
@@ -124,7 +145,7 @@ The check runs in the browser, without your credentials attached, so it sees wha
 
 ### Sharing local data
 
-A project file holds references to data, not the data itself, and `share.geolibre.app` stores only that file. It never uploads files from your computer. So a layer you added from a local GeoTIFF, GeoPackage, Shapefile, or other file on disk opens fine for you and draws nothing for anyone else: recipients open the project in a browser, which cannot read your disk. The same goes for a query-backed layer (PostGIS, a DuckDB SQL layer, a sidecar result) that names no URL. A layer on a private network address (`localhost`, an intranet server) is different: it may load for colleagues on the same network, so it stays in the softer readiness list above rather than in this warning.
+GeoLibre leaves embedded GeoTIFF bytes out of projects uploaded to the share server. Recipients need a reachable URL for those rasters and for any other layers that still reference local files or query results. A layer on a private network address (`localhost`, an intranet server) may load for colleagues on the same network, so it stays in the softer readiness list above.
 
 When the Share dialog finds such layers it lists them under **N layers will be missing from the shared map**, and the Share button reads **Share anyway**. You can still share; the map will simply not include those layers. To include them:
 
@@ -135,7 +156,7 @@ The dialog warns even before a share token is configured, because uploading a sa
 
 ## Export as HTML
 
-**Project → Export → Export as HTML...** writes the whole project to a single standalone HTML file that runs offline with no server. Host it anywhere, or open it straight from disk.
+**Project → Export → Export as HTML...** writes the whole project to a single HTML file. The file embeds a GeoLibre viewer in an iframe, so it needs no server of your own but must be able to reach that viewer. By default this is the hosted viewer at `https://web.geolibre.app`, which needs an internet connection. A build can point at another viewer with `VITE_GEOLIBRE_VIEWER_URL` (an `https://` URL, or `http://localhost` / `http://127.0.0.1`); any other value falls back to the hosted viewer. Host it anywhere, or open it straight from disk.
 
 ## Layer styles
 
@@ -152,6 +173,38 @@ The dialog warns even before a share token is configured, because uploading a sa
 ## Offline basemap
 
 **Project → Offline Basemap...** pre-caches the current map view's basemap tiles so the map still draws when the device is offline. See [Troubleshooting](troubleshooting.md) if tiles are missing after a download.
+
+## Offline data packages
+
+**Project → Offline data package…** packages selected, supported project data layers and a user-defined coverage area into managed local storage (IndexedDB) so the project can be opened and viewed without a network connection. Basemap tile downloads remain handled by **Project → Offline Basemap…**.
+
+### Workflow
+
+1. Open **Project → Offline data package…** (or search for **Offline data package** in the command palette).
+2. Select which supported project layers to include. Any unsupported layers in the project are listed explicitly with the reason they cannot be packaged rather than silently skipped.
+3. Define the coverage area by drawing a box on the map (**Draw area**), using the current viewport (**Use view**), using the combined extent of selected layers (**Layers extent**), or entering West, South, East, and North coordinates.
+4. When raster or vector tile layers are selected, choose the tile zoom range (**Min zoom** and **Max zoom**).
+5. Review the **Pre-download summary**, which reports the selected layer count, coverage area in km², zoom range, and estimated package size (broken down by vector/data bytes and tile bytes).
+6. Click **Create offline package**. Progress is shown live and can be cancelled at any time. Any per-layer fetch or partial tile failures are reported when packaging finishes.
+7. Switch to the **Saved** tab to open a saved package offline or delete it to reclaim local storage.
+
+### Supported and unsupported source types
+
+| Category | Source types | Behavior |
+| --- | --- | --- |
+| Supported | Inline vector / GeoJSON layers (including loaded local vector files, CSV/delimited text, GPX, SQL query results, and GeoArrow-backed vector layers) | Features intersecting the chosen bounding box are bundled directly into the package (geometry-less attribute tables are kept intact). |
+| Supported | Remote GeoJSON URL layers | Fetched, filtered to the chosen bounding box, and bundled as self-contained offline GeoJSON. |
+| Supported | OGC API Features, WFS, and ArcGIS Feature Service layers | ArcGIS Feature Services and OGC API Features query the chosen bounding box (or snapshot loaded features when complete); WFS layers snapshot loaded features or fetch the configured WFS URL and clip features to the chosen bounding box. All are bundled as offline GeoJSON with remote endpoints stripped. |
+| Supported | XYZ, WMS, WMTS, and raster tile layers | Tiles covering the bounding box and clamped zoom range are downloaded into managed local storage and served offline through the `geolibre-offline-pkg://` protocol. |
+| Supported | Vector tile layers (`vector-tiles`) | TileJSON metadata (when used) and MVT tiles covering the bounding box and clamped zoom range are downloaded into managed local storage and served offline. |
+| Supported | Georeferenced image overlays (`image`) | Inline `data:` images are preserved; remote HTTP(S) images are fetched and embedded as data URLs. |
+| Unsupported (reported) | Live streaming layers (`streaming`), 3D Tiles / LiDAR / Gaussian Splats, Cloud Optimized GeoTIFF (`cog`) and Zarr (`zarr`), video overlays (`video`), PMTiles / MBTiles archives, dynamic DuckDB / deck.gl overlays, streamed FlatGeobuf / GeoParquet without loaded features, basemap control layers, plugin-managed external layers, and layers with `export: false` permissions | Listed explicitly under unsupported layers with the reason rather than silently dropped. |
+
+### Privacy, fidelity, and coverage
+
+- **Layer fidelity**: Packaged projects preserve layer names, styles, opacity, visibility, layer groups, popups, filters, attribute forms, joins, and virtual fields.
+- **No credentials saved**: All credentials, API keys, tokens, passwords, and authentication headers are stripped via GeoLibre's project credential redaction pass before writing the package to local storage.
+- **Coverage indication**: Opening a packaged project loads its packaged layer data locally without network requests. The basemap is not included in the data package: a saved remote basemap style still requires network access when opened, while switching to a blank basemap avoids basemap network requests. When you pan or zoom outside the package's stored coverage area (or into tiles that were not cached), GeoLibre displays a non-blocking indicator pill on the map canvas with a **Zoom to area** action to return to the packaged extent.
 
 ## Print
 

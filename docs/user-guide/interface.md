@@ -43,6 +43,7 @@ Every menu and toolbar action is also reachable from the keyboard, so you don't 
 
 - **Command palette** — press `Ctrl`/`Cmd` + `K` (or **Help → Command Palette**) to open a searchable list of actions: Add Data sources, Processing tools, Controls, Plugins, and more. Type to filter, move the highlight with the arrow keys, and press `Enter` to run the highlighted command.
 - **Individual tools** — start typing and the palette also lists every processing tool on its own: the GeoLibre Toolbox vector, network, and statistics tools under **Tools**, and each Whitebox tool under **Whitebox Toolbox**. Choosing one opens the processing dialog with that tool already selected, so `Ctrl`/`Cmd` + `K`, "slope", `Enter` reaches Whitebox's Slope without opening a menu. Tool names stay searchable in English in every language, an exact title match ranks first, and the palette hides whatever the active [interface profile](#simplify-the-interface) hides from the menus.
+- **Layers, features, and places** — the palette also searches the project. Layers whose names match are listed under **Layers**; choosing one selects it and zooms to it. Features whose attribute values match are listed per layer (the same search as the Layers panel's search box, so hidden layers and fields you hid in the attribute table are skipped); choosing one selects it and zooms to it. The last row, **Search places for "…"**, geocodes what you typed through the provider set in [Settings → Geocoding](settings.md#geocoding) and moves the map to the closest match. Nothing is sent to the geocoder until you choose that row, which includes pressing `Enter` while it is the only (and so the highlighted) row. A command that matches as well as a layer or feature stays first, so `Enter` still runs it.
 - **Keyboard shortcuts cheat sheet** — press `?` (or **Help → Keyboard Shortcuts**) to see the full list of global shortcuts.
 
 ![The command palette, listing every Add Data source, Processing tool, control, and plugin in one searchable list](https://assets.geolibre.app/images/geolibre-command-palette.webp)
@@ -105,15 +106,16 @@ On-map controls such as zoom, globe, fullscreen, and the Layer Control appear in
 
 The status bar along the bottom reports the live state of the map, from left to right:
 
-| Readout                 | Description                                                                                          |
-| ----------------------- | ---------------------------------------------------------------------------------------------------- |
-| **Coords**              | The coordinate under the pointer. Click it to switch notation — see below.                           |
-| **Elev**                | The ground elevation under the pointer. Off by default; see [Elevation readout](#elevation-readout). |
-| **GPS**                 | The current fix, while [GPS tracking](map-controls.md#gps-tracking) is running.                      |
-| **Zoom**                | The map zoom level, to two decimals.                                                                 |
-| **Eye alt**             | The camera's altitude above sea level — the same quantity Google Earth Pro calls _Eye alt_.          |
-| **Bearing** / **Pitch** | The camera rotation and tilt, in degrees.                                                            |
-| **BBox**                | The bounding box of the current view (hidden on narrow windows).                                     |
+| Readout | Description |
+| --- | --- |
+| **Coords** | The coordinate under the pointer. Click it to switch notation — see below. |
+| **Elev** | The ground elevation under the pointer. Off by default; see [Elevation readout](#elevation-readout). |
+| **GPS** | The current fix, while [GPS tracking](map-controls.md#gps-tracking) is running. |
+| **Zoom** | The map zoom level, to two decimals. |
+| **Eye alt** | The camera's altitude above sea level — the same quantity Google Earth Pro calls *Eye alt*. |
+| **Bearing** / **Pitch** | The camera rotation and tilt, in degrees. |
+| **BBox** | The bounding box of the current view (hidden on narrow windows). |
+| **Map CRS** | The coordinate reference system the map is drawn in, distinct from the coordinate readout format (hidden in compact mode). |
 
 It also holds a **Diagnostics: N** button (also under **Help → Diagnostics**) that counts the errors and warnings captured this session and opens the [Diagnostics dialog](troubleshooting.md#the-diagnostics-dialog). It turns red when there are errors and amber when there are only warnings. While autosave is paused for a very large project, an **Autosave paused** notice appears here too.
 

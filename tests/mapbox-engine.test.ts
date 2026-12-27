@@ -3,10 +3,17 @@ import { beforeEach, describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import type * as mapboxgl from "mapbox-gl";
 import type { Geometry } from "geojson";
-import { DEFAULT_LAYER_STYLE, useAppStore, type MapPreferences } from "@geolibre/core";
+import {
+  DEFAULT_LAYER_STYLE,
+  useAppStore,
+  type LayerStyle,
+  type MapPreferences,
+} from "@geolibre/core";
+import { loadGeometryBuffer } from "../packages/map/src/derived-geometry";
 import { MapboxEngine, redactMapboxError } from "../packages/map/src/mapbox-engine";
 import { isMapboxSupportedLayer } from "../packages/map/src/mapbox-layers";
 import { geojsonLayer } from "./helpers/layer-fixtures";
+import { EDGE_LENGTH_LAYER_ID, EDGE_LENGTH_SOURCE_ID } from "../packages/map/src/edge-lengths";
 
 // The Mapbox engine never loads mapbox-gl here (its import in the module under
 // test is type-only), so the map is a fake that records the style-spec calls
@@ -477,6 +484,23 @@ describe("MapboxEngine.syncLayers", () => {
     map.calls.length = 0;
   });
 
+  it("draws buffers once their code is loaded, with no change to the layers", async () => {
+    const { engine, map } = makeEngine();
+    const style = { ...DEFAULT_LAYER_STYLE, geometryGenerator: "buffer" } as const;
+    const geometry: Geometry = { type: "Point", coordinates: [0, 0] };
+    const geojson = {
+      type: "FeatureCollection" as const,
+      features: [{ type: "Feature" as const, properties: {}, geometry }],
+    };
+    engine.syncLayers([geojsonLayer({ style, geojson })]);
+    const buffers = () => map.layers.filter(({ id }) => /-generator-/.test(String(id))).length;
+    assert.equal(buffers(), 0);
+    assert.ok(engine.getRenderStatus().pending.includes("Buffer geometry"));
+    await loadGeometryBuffer();
+    await new Promise(setImmediate);
+    assert.ok(!engine.getRenderStatus().pending.includes("Buffer geometry"));
+    assert.equal(buffers(), 2);
+  });
   it("adds a GeoJSON source and its fill, line and circle layers", () => {
     engine.syncLayers([geojsonLayer()]);
     assert.ok(map.sources.has(SOURCE));
@@ -594,6 +618,96 @@ describe("MapboxEngine.syncLayers", () => {
       engine.syncLayers([layer]);
       assert.equal(labels()["parcels-fill"], "Parcels Polygons");
       assert.equal(labels()["parcels-line"], "Parcels Lines");
+    });
+  });
+
+  it("names the masks, generated shapes and decorations a style option adds", async () => {
+    await loadGeometryBuffer();
+    // The swipe panel lists every style layer on the map, these included.
+    const square: Geometry = {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [2, 0],
+          [2, 2],
+          [0, 0],
+        ],
+      ],
+    };
+    const styled = (id: string, name: string, geometry: Geometry, style: Partial<LayerStyle>) =>
+      geojsonLayer({
+        id,
+        name,
+        style: { ...DEFAULT_LAYER_STYLE, ...style },
+        geojson: {
+          type: "FeatureCollection",
+          features: [{ type: "Feature", properties: { name: "a", speed: 5 }, geometry }],
+        },
+      });
+    withPublishedLabels((labels) => {
+      engine.syncLayers([
+        styled(
+          "stations",
+          "Stations",
+          { type: "Point", coordinates: [0, 0] },
+          {
+            geometryGenerator: "buffer",
+            labels: {
+              ...DEFAULT_LAYER_STYLE.labels,
+              enabled: true,
+              field: "name",
+              dedupe: "unique",
+            },
+          },
+        ),
+        styled("zones", "Zones", square, {
+          geometryGenerator: "centroid",
+          invertedFillEnabled: true,
+          lineDecoration: "arrow",
+        }),
+        styled(
+          "wind",
+          "Wind",
+          { type: "Point", coordinates: [0, 0] },
+          { geometryGenerator: "arrow", geometryGeneratorArrowProperty: "speed" },
+        ),
+      ]);
+      assert.deepEqual(
+        Object.fromEntries(map.layers.map(({ id }) => [id, labels()[id as string]])),
+        {
+          "geolibre-mapbox-stations-geojson-circle": "Stations Points",
+          "geolibre-mapbox-stations-geojson-labels": "Stations Labels",
+          "geolibre-mapbox-stations-geojson-generator-fill": "Stations Derived polygons",
+          "geolibre-mapbox-stations-geojson-generator-line": "Stations Derived lines",
+          "geolibre-mapbox-zones-geojson-fill-inverted": "Zones Inverted fill",
+          "geolibre-mapbox-zones-geojson-line": "Zones Lines",
+          "geolibre-mapbox-zones-geojson-line-decoration": "Zones Line decorations",
+          "geolibre-mapbox-zones-geojson-generator-circle": "Zones Derived points",
+          "geolibre-mapbox-wind-geojson-circle": "Wind Points",
+          "geolibre-mapbox-wind-geojson-generator-arrow": "Wind Derived arrows",
+        },
+      );
+    });
+  });
+
+  it("does not read a source layer's name as part of the kind", () => {
+    withPublishedLabels((labels) => {
+      engine.syncLayers([
+        geojsonLayer({
+          id: "power",
+          name: "Power",
+          type: "vector-tiles",
+          source: {
+            type: "vector",
+            tiles: ["https://tiles.test/{z}/{x}/{y}.pbf"],
+            sourceLayer: "generator",
+          },
+          geojson: undefined,
+        }),
+      ]);
+      assert.equal(labels()["geolibre-mapbox-power-generator-fill"], "Power Polygons");
+      assert.equal(labels()["geolibre-mapbox-power-generator-line"], "Power Lines");
     });
   });
 
@@ -1112,6 +1226,42 @@ describe("MapboxEngine.identifyFeatures", () => {
     assert.equal(engine.featureIdAtPoint("layer-a", { x: 20, y: 30 }), "ca");
     assert.equal(engine.featureIdAtPoint("other", { x: 20, y: 30 }), null);
   });
+
+  it("takes the nearest of the points that do not show, not the one on top", () => {
+    const { engine, map } = makeEngine();
+    const points = [
+      { name: "far", geometry: { type: "Point" as const, coordinates: [3, 0] } },
+      { name: "near", geometry: { type: "Point" as const, coordinates: [1, 0] } },
+    ];
+    engine.syncLayers([
+      geojsonLayer({
+        geojson: {
+          type: "FeatureCollection",
+          features: points.map(({ name, geometry }) => ({
+            type: "Feature" as const,
+            id: name,
+            properties: {},
+            geometry,
+          })),
+        },
+      }),
+    ]);
+    const paint = { "circle-opacity": 0, "circle-stroke-width": 0 };
+    map.setQueried(
+      points.map(({ geometry }, id) => ({
+        id,
+        layer: { id: CIRCLE, paint },
+        properties: {},
+        geometry,
+      })),
+    );
+    assert.deepEqual(
+      engine.identifyFeatures([0, 0]).map((f) => f.featureId),
+      ["near"],
+    );
+    assert.equal(engine.featureIdAtPoint("layer-a", { x: 0, y: 0 }), "near");
+    assert.equal(engine.featureIdAtPoint("layer-a", { x: 4, y: 0 }), "far");
+  });
 });
 
 describe("MapboxEngine point renderers", () => {
@@ -1316,6 +1466,21 @@ describe("MapboxEngine companion symbology", () => {
     assert.deepEqual(engine.identifyFeatures([5, 5]), []);
     assert.equal(engine.featureIdAtPoint("layer-a", { x: 0, y: 0 }), null);
   });
+
+  it("drops the value arrow images of colors a layer no longer has", () => {
+    const { engine, map } = makeEngine();
+    const images = new Set<string>();
+    for (let index = 0; index < 300; index += 1) {
+      images.add(`geolibre-value-arrow-${index.toString(16).padStart(6, "0")}-48-3-32`);
+    }
+    Object.assign(map, {
+      hasImage: (id: string) => images.has(id),
+      listImages: () => [...images],
+      removeImage: (id: string) => images.delete(id),
+    });
+    engine.syncLayers([geojsonLayer()]);
+    assert.equal(images.size, 0);
+  });
 });
 
 describe("MapboxEngine camera and preferences", () => {
@@ -1419,6 +1584,18 @@ describe("MapboxEngine camera and preferences", () => {
       typeof options.maxZoom === "number" && options.maxZoom < 14,
       `expected a dynamic ceiling < 14 (not undefined, not 14); got ${options.maxZoom}`,
     );
+  });
+
+  it("forwards padding, maxZoom, and pitch options in fitBounds", () => {
+    const { engine, map } = makeEngine();
+    map.calls.length = 0;
+    engine.fitBounds([-122.45, 37.75, -122.4, 37.8], { padding: 24, maxZoom: 18, pitch: 35 });
+    const options = JSON.parse(
+      map.calls.find((c) => c.startsWith("fitBoundsOptions:"))!.slice("fitBoundsOptions:".length),
+    );
+    assert.equal(options.padding, 24);
+    assert.equal(options.maxZoom, 18);
+    assert.equal(options.pitch, 35);
   });
 
   it("resolves fitLayer bounds from metadata and then the native source plan", () => {
@@ -2372,6 +2549,7 @@ describe("MapboxEngine layer control", () => {
       // A style with a root basemap layer, loaded afresh.
       map.layers.push({ id: "background", type: "background" });
       map.fire("style.load");
+      map.layers.push({ id: EDGE_LENGTH_LAYER_ID, type: "symbol", source: EDGE_LENGTH_SOURCE_ID });
       engine.syncLayers([geojsonLayer()]);
       const nativeIds = map.layers.map((l) => l.id as string).filter((id) => id !== "background");
       assert.ok(nativeIds.length > 0);
@@ -2572,5 +2750,220 @@ describe("MapboxEngine story camera", () => {
         ["center", "duration", "pitch", "zoom"],
       ],
     );
+  });
+});
+
+describe("MapboxEngine edge length labels", () => {
+  // A ~100 m square in Lisbon.
+  const parcel = () =>
+    geojsonLayer({
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            id: "parcel",
+            properties: {},
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [-9.14, 38.72],
+                  [-9.13885, 38.72],
+                  [-9.13885, 38.7209],
+                  [-9.14, 38.7209],
+                  [-9.14, 38.72],
+                ],
+              ],
+            },
+          },
+        ],
+      },
+    });
+  const labelSource = (map: ReturnType<typeof makeMap>) =>
+    map.sources.get(EDGE_LENGTH_SOURCE_ID) as
+      | { data: { features: { properties: { label: string } }[] } }
+      | undefined;
+
+  it("labels the highlighted polygon's sides once switched on, above the highlight", () => {
+    const { engine, map } = makeEngine();
+    const layer = parcel();
+    engine.syncLayers([layer]);
+    engine.highlightFeature(layer, ["parcel"]);
+    assert.equal(map.getLayer(EDGE_LENGTH_LAYER_ID), undefined);
+
+    engine.setEdgeLengthLabels(true);
+    assert.equal(labelSource(map)?.data.features.length, 4);
+    assert.equal(map.layers.at(-1)?.id, EDGE_LENGTH_LAYER_ID);
+
+    engine.setEdgeLengthLabels(false);
+    assert.equal(map.getLayer(EDGE_LENGTH_LAYER_ID), undefined);
+    assert.equal(labelSource(map), undefined);
+  });
+
+  it("retries an update the loading map deferred, once it is idle", () => {
+    const { engine, map } = makeEngine();
+    const layer = parcel();
+    engine.syncLayers([layer]);
+    engine.setEdgeLengthLabels(true);
+    // Adding the highlight's source starts it loading, so the map reports
+    // the style as not loaded until it is idle, as Mapbox GL does.
+    const addSource = map.addSource;
+    map.addSource = (id: string, spec: Record<string, unknown>) => {
+      addSource(id, spec);
+      map.setStyleLoaded(false);
+    };
+    engine.highlightFeature(layer, ["parcel"]);
+    assert.equal(labelSource(map), undefined);
+    map.setStyleLoaded(true);
+    map.fire("idle");
+    assert.equal(labelSource(map)?.data.features.length, 4);
+
+    // Switching off while loading is applied on idle too.
+    map.setStyleLoaded(false);
+    engine.setEdgeLengthLabels(false);
+    assert.ok(map.getLayer(EDGE_LENGTH_LAYER_ID));
+    map.setStyleLoaded(true);
+    map.fire("idle");
+    assert.equal(map.getLayer(EDGE_LENGTH_LAYER_ID), undefined);
+  });
+
+  it("follows the highlight, and clears with it", () => {
+    const { engine, map } = makeEngine();
+    const layer = parcel();
+    engine.syncLayers([layer]);
+    engine.setEdgeLengthLabels(true);
+    engine.highlightFeature(layer, ["parcel"]);
+    assert.equal(labelSource(map)?.data.features.length, 4);
+    engine.clearFeatureHighlight();
+    assert.equal(map.getLayer(EDGE_LENGTH_LAYER_ID), undefined);
+  });
+
+  it("retains the latest selection received while sources load", () => {
+    const { engine, map } = makeEngine();
+    const layer = parcel();
+    const triangle = structuredClone(layer.geojson!.features[0]);
+    triangle.id = "triangle";
+    assert.equal(triangle.geometry.type, "Polygon");
+    if (triangle.geometry.type === "Polygon") {
+      triangle.geometry.coordinates[0].splice(2, 1);
+    }
+    layer.geojson!.features.push(triangle);
+    engine.syncLayers([layer]);
+    engine.setEdgeLengthLabels(true);
+    engine.highlightFeature(layer, ["parcel"]);
+    map.setStyleLoaded(false);
+    engine.highlightFeature(layer, ["parcel"]);
+    engine.highlightFeature(layer, ["triangle"]);
+    map.setStyleLoaded(true);
+    map.fire("idle");
+    assert.equal(labelSource(map)?.data.features.length, 3);
+    const highlight = map.sources.get("geolibre-mapbox-highlight") as
+      | { data: { features: { id: string }[] } }
+      | undefined;
+    assert.deepEqual(
+      highlight?.data.features.map((feature) => feature.id),
+      ["triangle"],
+    );
+  });
+
+  it("fits a ready-map selection even when its new highlight source starts loading", () => {
+    const { engine, map } = makeEngine();
+    const layer = parcel();
+    engine.syncLayers([layer]);
+    const addSource = map.addSource;
+    map.addSource = (id: string, spec: Record<string, unknown>) => {
+      addSource(id, spec);
+      map.setStyleLoaded(false);
+    };
+    const before = map.calls.filter((call) => call.startsWith("fitBounds:")).length;
+    engine.highlightFeature(layer, ["parcel"], { fit: true });
+    assert.equal(map.calls.filter((call) => call.startsWith("fitBounds:")).length, before + 1);
+  });
+
+  it("applies a clear that supersedes a selection during source loading", () => {
+    const { engine, map } = makeEngine();
+    const layer = parcel();
+    engine.syncLayers([layer]);
+    engine.setEdgeLengthLabels(true);
+    engine.highlightFeature(layer, ["parcel"]);
+    map.setStyleLoaded(false);
+    engine.highlightFeature(layer, ["parcel"]);
+    engine.clearFeatureHighlight();
+    map.setStyleLoaded(true);
+    map.fire("idle");
+    assert.equal(labelSource(map), undefined);
+    assert.equal(map.sources.get("geolibre-mapbox-highlight"), undefined);
+  });
+
+  it("does not fit the whole layer when a selection is cleared with fit enabled", () => {
+    const { engine, map } = makeEngine();
+    const layer = parcel();
+    layer.metadata.bounds = [-10, 38, -9, 39];
+    engine.syncLayers([layer]);
+    engine.highlightFeature(layer, ["parcel"]);
+    const before = map.calls.filter((call) => call.startsWith("fitBounds:")).length;
+    engine.highlightFeature(layer, null, { fit: true });
+    assert.equal(map.calls.filter((call) => call.startsWith("fitBounds:")).length, before);
+  });
+
+  it("labels in the scale bar's unit system", () => {
+    const { engine, map } = makeEngine();
+    const layer = parcel();
+    engine.syncLayers([layer]);
+    engine.setEdgeLengthLabels(true);
+    engine.highlightFeature(layer, ["parcel"]);
+    assert.ok(labelSource(map)!.data.features.every((f) => f.properties.label.endsWith(" m")));
+    engine.applyMapPreferences({
+      minZoom: 0,
+      maxZoom: 22,
+      maxPitch: 60,
+      bounds: [-180, -90, 180, 90],
+      restrictBounds: false,
+      renderWorldCopies: true,
+      projection: "mercator",
+      terrainEnabled: false,
+      scaleUnit: "imperial",
+    } as unknown as MapPreferences);
+    assert.ok(labelSource(map)!.data.features.every((f) => f.properties.label.endsWith(" ft")));
+  });
+
+  it("reads terrain elevation when enabled, zero when flat or globe, and falls back to retained center altitude", () => {
+    const { engine, map } = makeEngine();
+    let queriedElevation: number | null = 720;
+    let projectionName = "mercator";
+    let terrainOn = false;
+    const mapExt = map as unknown as {
+      getProjection: () => { name: string };
+      getTerrain: () => unknown;
+      queryTerrainElevation: () => number | null;
+      transform?: { _centerAltitude?: number };
+    };
+    mapExt.getProjection = () => ({ name: projectionName });
+    mapExt.getTerrain = () => (terrainOn ? { source: "mapbox-dem" } : null);
+    mapExt.queryTerrainElevation = () => queriedElevation;
+
+    // Terrain disabled -> known 0.
+    assert.equal(engine.readTerrainElevation(), 0);
+
+    // Terrain enabled in Mercator -> queried elevation.
+    terrainOn = true;
+    assert.equal(engine.readTerrainElevation(), 720);
+    assert.equal(engine.readTerrainElevation([7.4, 46.9]), 720);
+
+    // Missing query sample at center falls back to retained transform._centerAltitude,
+    // while explicit target query returns null (distinguished from known 0).
+    queriedElevation = null;
+    mapExt.transform = { _centerAltitude: 540 };
+    assert.equal(engine.readTerrainElevation(), 540);
+    assert.equal(engine.readTerrainElevation([7.4, 46.9]), null);
+
+    // Without retained offset, unreadable center sample returns null.
+    mapExt.transform = {};
+    assert.equal(engine.readTerrainElevation(), null);
+
+    // Globe projection -> 0.
+    projectionName = "globe";
+    assert.equal(engine.readTerrainElevation(), 0);
   });
 });

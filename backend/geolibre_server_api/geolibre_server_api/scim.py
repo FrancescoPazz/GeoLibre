@@ -566,9 +566,39 @@ def _group_member_rows(session: Session, group_id: str) -> list[tuple[str, str |
     )
 
 
-def _group_json(request: Request, session: Session, group: Group, scim_group: ScimGroup) -> dict:
+def _group_member_rows_by_group(
+    session: Session, group_ids: list[str]
+) -> dict[str, list[tuple[str, str | None]]]:
+    """Batch-load accepted SCIM group members for multiple groups in a single query."""
+    grouped: dict[str, list[tuple[str, str | None]]] = {gid: [] for gid in group_ids}
+    if not group_ids:
+        return grouped
+    rows = session.execute(
+        select(GroupMember.group_id, GroupMember.account_id, Account.username)
+        .join(Account, Account.id == GroupMember.account_id)
+        .where(
+            GroupMember.group_id.in_(group_ids),
+            GroupMember.role == "member",
+            GroupMember.status == "accepted",
+        )
+        .order_by(GroupMember.group_id, GroupMember.created_at, GroupMember.account_id)
+    ).all()
+    for group_id, account_id, username in rows:
+        grouped.setdefault(group_id, []).append((account_id, username))
+    return grouped
+
+
+def _group_json(
+    request: Request,
+    session: Session,
+    group: Group,
+    scim_group: ScimGroup,
+    *,
+    member_rows: list[tuple[str, str | None]] | None = None,
+) -> dict:
     members = []
-    for account_id, username in _group_member_rows(session, group.id):
+    rows = member_rows if member_rows is not None else _group_member_rows(session, group.id)
+    for account_id, username in rows:
         member = {"value": account_id}
         if username is not None:
             member["display"] = username
@@ -631,10 +661,27 @@ def _require_provisioned(session: Session, organization_id: str, account_ids: li
         raise ScimError(400, "member is not provisioned in this organization", "invalidValue")
 
 
+_MEMBER_LOOKUP_BATCH_SIZE = 500
+
+
 def _add_members(session: Session, group_id: str, account_ids: list[str]) -> None:
     """Add plain members; owner and manager rows are never modified."""
-    for account_id in account_ids:
-        row = session.get(GroupMember, (group_id, account_id))
+    unique_ids = list(dict.fromkeys(account_ids))
+    if not unique_ids:
+        return
+    existing: dict[str, GroupMember] = {}
+    for start in range(0, len(unique_ids), _MEMBER_LOOKUP_BATCH_SIZE):
+        chunk = unique_ids[start : start + _MEMBER_LOOKUP_BATCH_SIZE]
+        for row in session.scalars(
+            select(GroupMember).where(
+                GroupMember.group_id == group_id,
+                GroupMember.account_id.in_(chunk),
+            )
+        ):
+            existing[row.account_id] = row
+    created_at = auth.now()
+    for account_id in unique_ids:
+        row = existing.get(account_id)
         if row is None:
             session.add(
                 GroupMember(
@@ -642,7 +689,7 @@ def _add_members(session: Session, group_id: str, account_ids: list[str]) -> Non
                     account_id=account_id,
                     role="member",
                     status="accepted",
-                    created_at=auth.now(),
+                    created_at=created_at,
                 )
             )
         elif row.role == "member" and row.status != "accepted":
@@ -1018,7 +1065,17 @@ def build_scim_router() -> APIRouter:
         rows = session.execute(
             query.order_by(ScimGroup.created_at, Group.id).offset(start - 1).limit(count)
         ).all()
-        resources = [_group_json(request, session, group, scim_group) for group, scim_group in rows]
+        members_by_group = _group_member_rows_by_group(session, [group.id for group, _ in rows])
+        resources = [
+            _group_json(
+                request,
+                session,
+                group,
+                scim_group,
+                member_rows=members_by_group.get(group.id, []),
+            )
+            for group, scim_group in rows
+        ]
         return scim_response(_list_response(resources, total or 0, start))
 
     @router.post("/Groups")

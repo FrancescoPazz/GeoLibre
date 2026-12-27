@@ -69,7 +69,7 @@ GeoLibre registers 74 built-in plugins.
 | **Fields of the World** | Plugins → Web services | `fields-of-the-world` | Global agricultural field boundaries for 2017–2025, colored by model score. See [Fields of the World](web-services.md#fields-of-the-world). |
 | **Sentinel-2 explorer** | Plugins → Web services | `sentinel2-explorer` | Sentinel-2 imagery search and viewer over static STAC-GeoParquet, with no API. See [Sentinel-2 explorer](web-services.md#sentinel-2-explorer). |
 | **Ocean Data Platform** | Plugins → Web services | `ocean-data-platform` | HUB Ocean's public ocean datasets: habitats, protected areas, fisheries, and observations. See [Ocean Data Platform](web-services.md#ocean-data-platform). |
-| **Dynamical** | Plugins → Web services | `dynamical` | dynamical.org weather forecasts, ensembles and analyses (NOAA GFS, GEFS, HRRR and MRMS, ECMWF AIFS and IFS, DWD ICON-EU, ECCC HRDPS, NASA IMERG) as Zarr layers. See [Dynamical](web-services.md#dynamical). |
+| **Dynamical** | Plugins → Web services | `dynamical` | dynamical.org weather forecasts, ensembles and analyses (NOAA GFS, GEFS, HRRR and MRMS, ECMWF AIFS and IFS, DWD ICON-EU, ECCC HRDPS, NASA IMERG) as Zarr layers, and their winds as arrows or moving lines. See [Dynamical](web-services.md#dynamical). |
 | **JAXA Earth** | Plugins → Web services | `jaxa-earth` | JAXA Earth API datasets (ALOS elevation and forest maps, GSMaP precipitation, GCOM-C land and sea surface temperature, vegetation, soil moisture) drawn as color-mapped tiles. See [JAXA Earth](web-services.md#jaxa-earth). |
 | **GeoLens** | Plugins → Web services | `geolens` | A self-hosted GeoLens spatial catalog. See [GeoLens](web-services.md#geolens). |
 | **Street View** | Plugins | `streetview` | Google Street View panoramas at a clicked point. |
@@ -83,7 +83,7 @@ GeoLibre registers 74 built-in plugins.
 | **Geohash** | Plugins → DGGS | `geohash` | The Geohash grid over the current view; identify a cell and export the grid or selection. |
 | **Tilecode** | Plugins → DGGS | `tilecode` | The web-map tile grid (z/x/y tile codes) over the current view; identify a cell and export the grid or selection. |
 | **Basemaps** | Plugins | `basemap-control` | A basemap gallery for switching the background map, from the same catalog as the Change background dialog. |
-| **Historical imagery** | Plugins | `esri-wayback` | Browse historical aerial and satellite imagery (Esri World Imagery Wayback) for a location. |
+| **Historical imagery** | Plugins | `esri-wayback` | Browse historical aerial and satellite imagery (Esri World Imagery Wayback) for a location. Turn on **Only versions with local changes** to label and sort the timeline by when the imagery at the map center was acquired. |
 | **Time slider** | Plugins | `time-slider` | Filter a temporal layer by a date or number field, or step a time-enabled raster or Zarr cube through its time axis. |
 | **Timelapse** | Plugins | `timelapse` | Animate annual cloudless basemaps (EOX Sentinel-2, NASA GIBS Landsat/WELD and MODIS land cover) and record them to video. |
 | **Overture Maps** | Plugins | `overture-maps` | Browse and add Overture Maps themes. |
@@ -95,7 +95,7 @@ GeoLibre registers 74 built-in plugins.
 | **Precipitation** | Controls → Weather | `precipitation` | RainViewer precipitation radar, animated over roughly the last two hours. |
 | **Atmospheric effects** | Controls → Atmospheric effects | `atmosphere-effects` | A deep-space backdrop, starfield, comets, and an atmospheric halo at low zoom. |
 | **Sun simulation** | Controls → Sun | `sun` | The sun's position and the day/night terminator for any date and time. |
-| **Route animation** | Controls → Route animation | `route-animation` | Animate a marker along a line layer with play/pause, speed, a trail, and camera follow. |
+| **Route animation** | Controls → Route animation | `route-animation` | Animate a marker along a line layer with play/pause, speed, a trail, and camera follow. The marker can be an arrow, a point, or a 3D aircraft (drone, plane, helicopter, or your own .glb or .gltf model link) with its own Size and Bank in turns options. A flight can be planned by clicking points on the map, with a height for each stretch. |
 | **Flight simulator** | Plugins; also Controls → Flight simulator | `flight-simulator` | Fly over terrain and 3D layers with keyboard controls. |
 | **3D Tools** | Controls → 3D Measure and the other 3D tools | `rer-3d-tools` | Cesium-native measuring, line of sight, viewshed area, Play Path, globe clipping and elevation bands on the 3D globe, with heights above mean sea level (EGM96). |
 | **Catalog** | Plugins | `terria-catalog` | A geoportal's data tree read from TerriaJS init files (`CATALOG_URLS`), searchable; an entry is added to the map as a regular layer. See [Catalog](../getting-started.md#catalog). |
@@ -107,6 +107,22 @@ GeoLibre registers 74 built-in plugins.
 | **Deck.gl layer** | Add data → Deck.gl layer | `deckgl-viz` | The deck.gl overlay that renders layers built in the Deck.gl Layer dialog. |
 | **Components** | Controls (Search, Legend, Measure, …) | `components` | The component panels; each is toggled from the Controls menu rather than as one plugin. See [Components](map-controls.md#component-tools). |
 <!-- plugin-reference:end -->
+
+### GeoEditor Delete Ring
+
+To remove a hole from a polygon, pick **Delete Ring** in the GeoEditor toolbar and click inside the hole (or on its edge). The tool stays active so several holes can be removed in a row, works on polygons and multipolygons, and each removal can be undone. Clicking the polygon's filled area does nothing.
+
+### GeoEditor snapping, COGO and trace
+
+**Snapping tolerance.** **Settings → Geo editor → Snapping tolerance (px)** sets how close, in screen pixels, the pointer must be to a vertex or a segment before it snaps (default 18). A vertex in range always wins over a segment. The value is saved with the project and applies immediately to the GeoEditor's drawing tools and to COGO and trace picking.
+
+**COGO and trace** builds a line or polygon from survey-style input. Open it from the command palette (**COGO and trace digitizing**) or right-click the map → **Quick analysis → Start a COGO traverse here**.
+
+- **Pick start** places the first vertex; **Add points** adds vertices by clicking. Clicks snap to vertices and edges of visible vector layers within the snapping tolerance.
+- **Bearing** and **Distance** add a leg from the last vertex. A bearing is an azimuth in degrees (`135.5`, `135°30'`, `135 30 00`) or a quadrant bearing (`S44°30'E`, `N 12 30 W`). Distances can be entered in metres, kilometres, feet, US survey feet, or miles, and legs follow the great circle.
+- **Trace** follows an existing feature: click its edge where the trace should start, then click the same edge where it should end. On a ring the shorter way round is traced; tick **Trace the long way round a ring** for the other way.
+- The panel shows the vertex count, the total length, the last leg as a quadrant bearing, and for a polygon the length of the closing edge (a quick misclosure check). **Undo last step** removes a whole leg or trace.
+- **Add to editor** hands the shape to the GeoEditor as a new sketch, where it stays editable; **Save as layer** adds it as a new layer.
 
 ### God's Eye View
 
@@ -125,13 +141,17 @@ Ontario 511, DriveBC, Live Traffic NSW, and Caltrans under each provider's
 public-data terms.
 
 Some layers have options under their own row, saved with the project.
-**Radio Stations** has a **Category** filter (News, Talk, Weather / Emergency,
-Public Safety, Aviation / Marine, Traffic / Transit, Music, or Other), matched
-from each station's Radio Browser tags. **Public CCTV Cameras** has **Snapshots
-on map**: by default, snapshots appear only once you zoom in past street level;
-**Always** shows them at any zoom, and **Off** keeps plain markers, with the
-snapshot still in each camera's popup. Either way, cameras load only for a view
-less than 5° across.
+**Live Flights** and **Military Flights** have a **3D models** option: **Off
+(markers only)** is the default; **Nearest** renders 3D aircraft models oriented
+along their track for the flights closest to the map center (keeping plain
+markers for the rest); and **All** renders 3D aircraft models across the
+snapshot up to a per-feed safety cap. **Radio Stations** has a **Category**
+filter (News, Talk, Weather / Emergency, Public Safety, Aviation / Marine,
+Traffic / Transit, Music, or Other), matched from each station's Radio Browser
+tags. **Public CCTV Cameras** has **Snapshots on map**: by default, snapshots
+appear only once you zoom in past street level; **Always** shows them at any
+zoom, and **Off** keeps plain markers, with the snapshot still in each camera's
+popup. Either way, cameras load only for a view less than 5° across.
 
 Two layers use a key of your own, entered under **API keys** at the bottom of
 the panel. **Live AIS Vessels** streams ship positions from
@@ -184,7 +204,7 @@ Open **Settings → Manage Plugins** to browse the marketplace. The dialog is mo
 - **Uninstall** (after a confirmation) unregisters the plugin at runtime and tears down any active control.
 - The **Settings** section installs a packaged plugin (`.zip`) with **Install from file** and manages additional plugin sources: extra local directories (desktop only) and manual manifest URLs.
 
-Compatibility is checked against each entry's `minGeoLibreVersion`, so incompatible plugins are flagged rather than installed.
+Compatibility is checked against each entry's `minGeoLibreVersion` (GeoLibre application version) and `pluginApiVersion` (supported plugin API version or SemVer range), so incompatible plugins are flagged with an explanation rather than installed or activated.
 
 !!! note "Trust model"
     The registry is a curated source, manifests require HTTPS (or HTTP on localhost, 127.0.0.1, or `[::1]` for development), and installs require explicit consent. Deployment plugin policy also governs whether external plugins load; trust confirmation does not bypass it. This client policy is bypassable and provides neither signing nor sandboxing.

@@ -5,8 +5,9 @@
 // trust path. See docs/plugin-api.md and docs/roadmap.md.
 
 import { isAllowedPluginManifestUrl, setRegistryPublishableSettings } from "@geolibre/core";
+import { MAX_PLUGIN_API_VERSION_LENGTH } from "@geolibre/plugins/runtime";
 import { getDeploymentPolicy } from "./deployment-env";
-import { pinPluginBundle } from "./plugin-integrity";
+import { isValidPluginBundleHash, pinPluginBundle } from "./plugin-integrity";
 import { readBodyBytesWithCap } from "./capped-body";
 
 /** A single curated plugin in the marketplace registry. */
@@ -22,6 +23,11 @@ export interface PluginRegistryEntry {
   categories?: string[];
   /** Minimum GeoLibre app version this plugin supports, e.g. "1.0.0". */
   minGeoLibreVersion?: string;
+  /**
+   * Plugin API version or SemVer range this plugin supports, e.g. "^1.0.0" or
+   * ">=1.0.0 <2.0.0". Checked separately from `minGeoLibreVersion`.
+   */
+  pluginApiVersion?: string;
   /**
    * Project-state keys that survive "Strip credentials" and shared exports.
    * `null` keeps the plugin's whole state. Absent means nothing is kept.
@@ -240,6 +246,7 @@ function normalizeEntry(value: unknown, registryUrl: string): PluginRegistryEntr
     homepage: httpUrlOrUndefined(trimmedString(record.homepage, 2048)),
     categories: stringArray(record.categories),
     minGeoLibreVersion: trimmedString(record.minGeoLibreVersion, 64) || undefined,
+    pluginApiVersion: normalizePluginApiVersion(record.pluginApiVersion),
     publishableSettings: normalizePublishableSettings(record.publishableSettings),
     bundleSha256: bundleHashOrUndefined(record.bundleSha256, id),
   };
@@ -252,9 +259,9 @@ function normalizeEntry(value: unknown, registryUrl: string): PluginRegistryEntr
 // same as an absent field and is not worth a warning.
 function bundleHashOrUndefined(value: unknown, id: string): string | undefined {
   if (value === undefined || value === null) return undefined;
-  if (typeof value === "string" && /^[0-9a-f]{64}$/.test(value)) return value;
+  if (typeof value === "string" && isValidPluginBundleHash(value)) return value;
   console.warn(
-    `[GeoLibre] Ignoring the registry's bundleSha256 for "${id}": expected 64 lowercase hex characters. Installing it falls back to trust-on-first-use.`,
+    `[GeoLibre] Ignoring the registry's bundleSha256 for "${id}": expected 64 lowercase hex characters (with optional v2: prefix). Installing it falls back to trust-on-first-use.`,
   );
   return undefined;
 }
@@ -269,7 +276,7 @@ function bundleHashOrUndefined(value: unknown, id: string): string | undefined {
  */
 export function pinRegistryEntryBundle(entry: PluginRegistryEntry): void {
   if (entry.bundleSha256) {
-    pinPluginBundle(entry.manifestUrl, entry.bundleSha256, entry.version);
+    pinPluginBundle(entry.manifestUrl, entry.bundleSha256, entry.version, entry.id);
   }
 }
 
@@ -279,6 +286,19 @@ function trimmedString(value: unknown, maxLength?: number): string {
   if (typeof value !== "string") return "";
   const trimmed = value.trim();
   return maxLength === undefined ? trimmed : trimmed.slice(0, maxLength);
+}
+
+// Preserve over-long, empty, or non-string declarations as a bounded invalid
+// sentinel rather than dropping them or silently truncating to a valid prefix.
+function normalizePluginApiVersion(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") return "invalid";
+  const trimmed = value.trim();
+  if (!trimmed) return "invalid";
+  if (trimmed.length > MAX_PLUGIN_API_VERSION_LENGTH) {
+    return `${trimmed.slice(0, MAX_PLUGIN_API_VERSION_LENGTH)}…`;
+  }
+  return trimmed;
 }
 
 // Only http(s) homepages are kept so a registry cannot inject a javascript: or

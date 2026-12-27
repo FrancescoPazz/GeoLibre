@@ -1,6 +1,6 @@
 import type { DuckDbCapability, DuckDbGeoJsonSource } from "@geolibre/processing";
 import type { FeatureCollection } from "geojson";
-import { stripAutoFidColumn } from "./duckdb-geometry";
+import { prepareGeoJsonForStRead } from "./duckdb-geometry";
 
 let counter = 0;
 
@@ -35,9 +35,9 @@ export function createDuckDbCapability(): DuckDbCapability {
       const connection = await db.connect();
       try {
         if (names.includes("spatial")) await ensureSpatialExtension(db, connection);
-        if (names.includes("h3")) await ensureH3Extension(connection);
-        if (names.includes("a5")) await ensureA5Extension(connection);
-        if (names.includes("duck_dggs")) await ensureDuckDggsExtension(connection);
+        if (names.includes("h3")) await ensureH3Extension(db, connection);
+        if (names.includes("a5")) await ensureA5Extension(db, connection);
+        if (names.includes("duck_dggs")) await ensureDuckDggsExtension(db, connection);
       } finally {
         await connection.close();
       }
@@ -52,8 +52,10 @@ export function createDuckDbCapability(): DuckDbCapability {
       // a layer from a GDAL export (e.g. a GeoParquet whose columns include
       // OGC_FID) carries it as a property, and GDAL's GeoJSON driver adds its
       // own OGC_FID id column, so the read aborts with a duplicate-column
-      // binder error (issues #499, #944).
-      await db.registerFileText(name, JSON.stringify(stripAutoFidColumn(geojson)));
+      // binder error (issues #499, #944). Case-only duplicate property names
+      // (`NAME` and `name`) collide the same way, since DuckDB column names are
+      // case-insensitive, so later casings are renamed (issue #3514).
+      await db.registerFileText(name, JSON.stringify(prepareGeoJsonForStRead(geojson)));
       return {
         sql: `ST_Read(${quoteSqlString(name)})`,
         async release(): Promise<void> {

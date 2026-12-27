@@ -31,10 +31,12 @@ import {
   isAbsoluteFilesystemPath,
   isCredentialFieldName,
   isGooglePhotorealisticTilesetUrl,
+  isPrivateHostname,
   MAX_REDACT_DEPTH,
   redactUrlCredentials,
   type GeoLibreLayer,
 } from "@geolibre/core";
+import { BROKER_STATUS_HEADER, parseBrokerResponseStatus } from "./credential-broker";
 import { classifyFetchFailure } from "./fetch-error";
 
 /** How a reference will behave for a recipient. */
@@ -59,6 +61,10 @@ export type ShareSourceReason =
   | "credential-stripped"
   /** The service itself answered 401/403 without the author's credentials. */
   | "auth-required"
+  /** A brokered credential has reached its monthly request cap. */
+  | "broker-cap-reached"
+  /** A brokered credential has expired, been revoked, or rejected this origin. */
+  | "broker-unavailable"
   | "cors"
   | "not-found"
   | "local-file"
@@ -211,62 +217,6 @@ function hasCredentialField(value: unknown, depth = 0): boolean {
   return false;
 }
 
-/**
- * Whether a hostname only resolves on the author's machine or network.
- *
- * Covers loopback, the RFC 1918 and link-local ranges, the RFC 6598
- * carrier-grade NAT range that some corporate networks use for internal
- * addressing, IPv6 unique-local and link-local literals, the reserved intranet
- * suffixes, and a bare single-label hostname (`gis-server`), which by
- * definition needs the author's search domain to resolve.
- */
-export function isPrivateHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
-  if (host === "") return false;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "0.0.0.0") return true;
-  if (
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".intranet") ||
-    host.endsWith(".home.arpa")
-  ) {
-    return true;
-  }
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const first = Number(ipv4[1]);
-    const second = Number(ipv4[2]);
-    if (first === 10 || first === 127) return true;
-    if (first === 172 && second >= 16 && second <= 31) return true;
-    if (first === 192 && second === 168) return true;
-    if (first === 169 && second === 254) return true;
-    // RFC 6598, 100.64.0.0/10.
-    if (first === 100 && second >= 64 && second <= 127) return true;
-    return false;
-  }
-  // Only an IPv6 literal can carry these prefixes; a registered domain may
-  // legitimately start with "fd" or "fe80".
-  if (host.includes(":")) {
-    if (host === "::") return true;
-    // An IPv4-mapped address (`::ffff:127.0.0.1`, which `URL` normalizes to
-    // `::ffff:7f00:1`) reaches the embedded IPv4 host.
-    const mapped = /^::ffff:(?:(\d{1,3}(?:\.\d{1,3}){3})|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(
-      host,
-    );
-    if (mapped) {
-      if (mapped[1]) return isPrivateHostname(mapped[1]);
-      const high = Number.parseInt(mapped[2], 16);
-      const low = Number.parseInt(mapped[3], 16);
-      return isPrivateHostname(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`);
-    }
-    // fc00::/7 unique-local and fe80::/10 link-local (fe80 through febf).
-    return /^f[cd][0-9a-f]{0,2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host);
-  }
-  // A single-label name has no public DNS answer.
-  return !host.includes(".");
-}
-
 /** Whether a URL still holds a tile/service placeholder such as `{z}`. */
 function isTemplateUrl(url: string): boolean {
   // Besides map tiles (`{z}`), temporal sources use format-bearing tokens such
@@ -330,11 +280,21 @@ function classifyReference(url: string): Classification | null {
   if (value === "") return null;
   // Inline payloads travel inside the project file; nothing to check.
   if (value.startsWith("data:")) return null;
+  // Same-origin credential broker routes (`/broker/<id>/...`) are server paths,
+  // not local filesystem files on POSIX.
+  if (/^\/broker\/[A-Za-z0-9_-]+(?:\/|$|[?#])/.test(value)) return null;
   // A blob URL is this session's copy of a file the recipient does not have.
   if (value.startsWith("blob:")) {
     return { status: "local", reason: "local-file", probeUrl: null };
   }
-  if (value.startsWith("file://") || isAbsoluteFilesystemPath(value)) {
+  // A UNC share (`//server/share`, or with backslashes) is not an absolute
+  // local path, but it is still a file on this machine's network, not one a
+  // recipient can open. A protocol-relative web URL (`//cdn.example.com/x.json`) reads the same and
+  // is flagged too, as it was when every leading `/` meant a local path: the two
+  // cannot be told apart, and probing a UNC host over HTTP could make Windows
+  // authenticate against it. It does not load on desktop either, where it
+  // resolves against the app's own scheme.
+  if (value.startsWith("file://") || /^[\\/]{2}/.test(value) || isAbsoluteFilesystemPath(value)) {
     return { status: "local", reason: "local-file", probeUrl: null };
   }
   if (!/^https?:\/\//i.test(value)) {
@@ -416,7 +376,7 @@ function layerReferences(layer: GeoLibreLayer): { field: string; url: string }[]
 /** Whether the layer's features travel inside the project file. */
 function carriesOwnData(layer: GeoLibreLayer, embeddedLayerIds?: ReadonlySet<string>): boolean {
   if (embeddedLayerIds?.has(layer.id)) return true;
-  if (layer.geojson) return true;
+  if (layer.geojson || layer.datasetId || layer.geoarrow) return true;
   const metadata = layer.metadata ?? {};
   if (metadata.embeddedGeoJSON) return true;
   const data = (layer.source ?? {}).data;
@@ -525,7 +485,18 @@ type ProbeOutcome = Pick<ShareSourceRef, "status" | "reason">;
 /** Statuses a HEAD may reject on while the resource itself is fine over GET. */
 const RETRY_WITH_RANGED_GET = new Set([400, 403, 405, 501]);
 
-function outcomeForStatus(status: number): ProbeOutcome {
+function outcomeForStatus(status: number, rawBrokerStatus?: string | null): ProbeOutcome {
+  const brokerStatus = parseBrokerResponseStatus(rawBrokerStatus);
+  if (brokerStatus === "cap-reached") {
+    return { status: "credentialed", reason: "broker-cap-reached" };
+  }
+  if (
+    brokerStatus === "expired" ||
+    brokerStatus === "revoked" ||
+    brokerStatus === "origin-denied"
+  ) {
+    return { status: "credentialed", reason: "broker-unavailable" };
+  }
   if (status === 401 || status === 403 || status === 407) {
     return { status: "credentialed", reason: "auth-required" };
   }
@@ -568,24 +539,27 @@ async function probeTarget(
 
   try {
     const head = await request("HEAD");
-    if (!RETRY_WITH_RANGED_GET.has(head.status)) return outcomeForStatus(head.status);
-    // Plenty of object stores and CDNs refuse HEAD while serving GET happily,
-    // so a one-byte ranged GET decides it rather than a false "needs a login".
+    const headBrokerRaw = head.headers?.get(BROKER_STATUS_HEADER) ?? null;
+    const headBroker = parseBrokerResponseStatus(headBrokerRaw);
+    const isTerminalBrokerStatus =
+      headBroker === "cap-reached" ||
+      headBroker === "expired" ||
+      headBroker === "revoked" ||
+      headBroker === "origin-denied";
+    if (isTerminalBrokerStatus || !RETRY_WITH_RANGED_GET.has(head.status)) {
+      return outcomeForStatus(head.status, headBrokerRaw);
+    }
+    // Plenty of object stores, CDNs, and GET-only broker routes refuse HEAD
+    // while serving GET happily, so a one-byte ranged GET decides it rather
+    // than a false "needs a login" or skipped probe.
     try {
       const ranged = await request("GET");
-      return outcomeForStatus(ranged.status);
+      return outcomeForStatus(ranged.status, ranged.headers?.get(BROKER_STATUS_HEADER) ?? null);
     } catch (error) {
       const failure = classifyFetchFailure(error);
       if (failure.kind === "abort") return { status: "unchecked", reason: "aborted" };
       if (failure.kind === "timeout") return { status: "unchecked", reason: "timeout" };
-      // The HEAD already proved the host answers and lets this origin read the
-      // response, so a rejection here is about the ranged request rather than
-      // the host. `Range` is CORS-safelisted only for a simple byte range, and
-      // an older webview may preflight it and get no matching
-      // `Access-Control-Allow-Headers` back, even though the plain GET a
-      // renderer issues would succeed. Fall back to what HEAD said instead of
-      // reporting a working host as unreachable.
-      return outcomeForStatus(head.status);
+      return outcomeForStatus(head.status, headBrokerRaw);
     }
   } catch (error) {
     const failure = classifyFetchFailure(error);

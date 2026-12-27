@@ -1,18 +1,22 @@
 import {
+  assertImportedDocumentCopiesAvailable,
   cascadeLayerJoinRefresh,
   hydrateProjectLayer,
   normalizeGroupContiguity,
   normalizeLegendConfig,
+  normalizeOverviewMapConfig,
   normalizePrintLayoutConfig,
   normalizeProjectComments,
   normalizeSecondaryMapViews,
   normalizeStoryMap,
   normalizeWidgets,
+  rebaseImportedDocumentLayer,
   type DashboardWidget,
   type GeoLibreLayer,
   type GeoLibreProject,
   type LayerGroup,
   type LegendConfig,
+  type OverviewMapConfig,
   type PrintLayoutConfig,
   type ProjectComment,
   type SecondaryMapView,
@@ -85,6 +89,7 @@ export interface LayerReferenceState {
   storymap: StoryMap | null;
   secondaryMapViews: SecondaryMapView[];
   printLayout: PrintLayoutConfig;
+  overviewMap?: OverviewMapConfig;
 }
 
 /**
@@ -145,10 +150,39 @@ export function restoreLayerReferencesFromSnapshot(
   );
   let panesChanged = false;
   const secondaryMapViews = current.secondaryMapViews.map((pane) => {
-    const visible = snapshotPanes.get(pane.id)?.layerVisibility[layerId];
-    if (visible === undefined || layerId in pane.layerVisibility) return pane;
+    const snapPane = snapshotPanes.get(pane.id);
+    const visible =
+      snapPane && Object.hasOwn(snapPane.layerVisibility, layerId)
+        ? snapPane.layerVisibility[layerId]
+        : undefined;
+    const style =
+      snapPane?.layerStyles && Object.hasOwn(snapPane.layerStyles, layerId)
+        ? snapPane.layerStyles[layerId]
+        : undefined;
+    const restoreVis = visible !== undefined && !Object.hasOwn(pane.layerVisibility, layerId);
+    const restoreStyle =
+      style !== undefined && !(pane.layerStyles && Object.hasOwn(pane.layerStyles, layerId));
+    if (!restoreVis && !restoreStyle) return pane;
     panesChanged = true;
-    return { ...pane, layerVisibility: { ...pane.layerVisibility, [layerId]: visible } };
+    return {
+      ...pane,
+      ...(restoreVis
+        ? {
+            layerVisibility: Object.fromEntries([
+              ...Object.entries(pane.layerVisibility),
+              [layerId, visible],
+            ]),
+          }
+        : {}),
+      ...(restoreStyle
+        ? {
+            layerStyles: Object.fromEntries([
+              ...Object.entries(pane.layerStyles ?? {}),
+              [layerId, style],
+            ]),
+          }
+        : {}),
+    };
   });
   if (panesChanged) patch.secondaryMapViews = secondaryMapViews;
 
@@ -158,6 +192,19 @@ export function restoreLayerReferencesFromSnapshot(
     layerId,
   );
   if (printLayout !== current.printLayout) patch.printLayout = printLayout;
+
+  if (current.overviewMap) {
+    const snapOverview = normalizeOverviewMapConfig(snapshot.overviewMap);
+    if (
+      snapOverview?.layerIds.includes(layerId) &&
+      !current.overviewMap.layerIds.includes(layerId)
+    ) {
+      patch.overviewMap = {
+        ...current.overviewMap,
+        layerIds: [...current.overviewMap.layerIds, layerId],
+      };
+    }
+  }
 
   return patch;
 }
@@ -310,9 +357,16 @@ export function applySnapshotLayerRestore(
     layerId,
   );
   if (!restoredLayers) throw new Error(`Snapshot has no layer ${layerId}.`);
+  assertImportedDocumentCopiesAvailable(
+    restoredLayers.filter((layer) => layer.id === layerId),
+    state.nativeDocumentCopyError,
+  );
+  const recoveredLayers = restoredLayers.map((layer) =>
+    layer.id === layerId ? rebaseImportedDocumentLayer(layer, state.nativeDocumentCopyRoot) : layer,
+  );
   // Layers that join on the restored one re-derive their columns from it,
   // as they do after any change to a join source.
-  const layers = cascadeLayerJoinRefresh(restoredLayers, layerId);
+  const layers = cascadeLayerJoinRefresh(recoveredLayers, layerId);
   const restored = layers.find((layer) => layer.id === layerId);
   if (!restored) throw new Error(`Snapshot has no layer ${layerId}.`);
   // Deleting a layer scrubbed every reference to it, so a re-inserted

@@ -13,14 +13,31 @@ import {
 import {
   FetchSource,
   FileSource,
+  type Entry,
+  type Header,
   PMTiles,
   type RangeResponse,
+  SharedPromiseCache,
   type Source,
   TileType,
 } from "pmtiles";
+import {
+  getByteRangeCache,
+  isAnonymousCacheableRequest,
+  isResponseCacheable,
+  MAX_CACHED_BYTE_RANGE_BYTES,
+} from "./range-cache";
+import { tileRequestHeadersFor } from "./tile-request-headers";
 import { encodeVectorTileLayerPart } from "./vector-tile-layer-ids";
 
 export const PMTILES_PROTOCOL = "pmtiles";
+
+/** The archive URL behind a `pmtiles://` one; any other URL comes back as it is. */
+export function stripPMTilesProtocol(url: string): string {
+  return url.startsWith(`${PMTILES_PROTOCOL}://`)
+    ? url.slice(`${PMTILES_PROTOCOL}://`.length)
+    : url;
+}
 
 export function normalizePMTilesUrl(url: string): string {
   return url.startsWith(`${PMTILES_PROTOCOL}://`) ? url : `${PMTILES_PROTOCOL}://${url}`;
@@ -51,6 +68,57 @@ export function pmtilesVectorLayerId(sourceId: string, sourceLayer: string, kind
  */
 export function pmtilesControlLayerId(sourceId: string, sourceLayer: string, kind: string): string {
   return `${sourceId}-${sourceLayer}-${kind}`;
+}
+
+/**
+ * The GeoLibre-owned symbol layer that repeats the line-decoration icon (flow
+ * arrows and the like) along one source layer of a PMTiles archive. Keyed on
+ * the store layer id, not the archive's source id, so two store layers split
+ * from one archive never share a decoration layer.
+ *
+ * @param layerId - The store layer id.
+ * @param sourceLayer - The archive source layer the decorations follow.
+ * @returns The decoration style layer id.
+ */
+export function pmtilesLineDecorationLayerId(layerId: string, sourceLayer: string): string {
+  // Plain percent-encoding, not encodeVectorTileLayerPart: that maps `%` to `_`, so `a b` and
+  // `a_20b` would share one decoration layer and the second would never be drawn.
+  return `layer-${layerId}-line-decoration-${encodeURIComponent(sourceLayer)}`;
+}
+
+/**
+ * Every line-decoration layer id a PMTiles store layer can have, one per source layer it names.
+ * The ids exist on the map only while decorations are on; callers check with `getLayer`.
+ *
+ * @param layer - The store layer.
+ * @returns The candidate decoration layer ids.
+ */
+export function pmtilesLineDecorationLayerIds(layer: GeoLibreLayer): string[] {
+  if (layer.type !== "pmtiles") return [];
+  const names = layer.source.sourceLayers ?? layer.metadata.sourceLayers;
+  return Array.isArray(names)
+    ? names
+        .filter((name): name is string => typeof name === "string" && name.length > 0)
+        .map((name) => pmtilesLineDecorationLayerId(layer.id, name))
+    : [];
+}
+
+/**
+ * Whether layer sync draws line decorations (flow arrows) for this PMTiles store layer: a vector
+ * archive added through the PMTiles control or Add Data, the only PMTiles path GeoLibre styles
+ * itself. Shared by the sync and the Style panel so the panel never offers a silent no-op.
+ *
+ * @param layer - The store layer.
+ * @returns Whether decorations apply to the layer.
+ */
+export function pmtilesLayerDrawsLineDecorations(layer: GeoLibreLayer): boolean {
+  return (
+    layer.type === "pmtiles" &&
+    layer.metadata.sourceKind === "pmtiles-url" &&
+    layer.metadata.externalNativeLayer === true &&
+    layer.metadata.tileType !== "raster" &&
+    layer.source.type !== "raster"
+  );
 }
 
 /**
@@ -113,6 +181,8 @@ export interface PMTilesStoreLayerOptions {
   opacity?: number;
   /** Merged over the defaults, for callers that paint their PMTiles layers their own way. */
   style?: Partial<LayerStyle>;
+  /** Attribution string shown in the map's attribution control. */
+  attribution?: string;
   pickable?: boolean;
   sourceLayerColors?: Record<string, string>;
   /** The MapLibre ids a control created itself; derived from the naming scheme otherwise. */
@@ -135,6 +205,9 @@ export function createPMTilesStoreLayer(options: PMTilesStoreLayerOptions): GeoL
     (sourceLayers[0] ? options.sourceLayerColors?.[sourceLayers[0]] : undefined) ??
     DEFAULT_LAYER_STYLE.fillColor;
 
+  const attribution =
+    typeof options.attribution === "string" ? options.attribution.trim() : undefined;
+
   return {
     id,
     name,
@@ -145,6 +218,7 @@ export function createPMTilesStoreLayer(options: PMTilesStoreLayerOptions): GeoL
       tileType,
       type: tileType === "raster" ? "raster" : "vector",
       ...(options.encoding ? { encoding: options.encoding } : {}),
+      ...(attribution ? { attribution } : {}),
       url,
     },
     sourcePath: url,
@@ -271,16 +345,33 @@ export interface PMTilesArchiveInfo {
 export function createArcgisPMTilesArchiveLayers(
   options: PMTilesStoreLayerOptions & Pick<PMTilesArchiveInfo, "bounds" | "minZoom" | "maxZoom">,
 ): GeoLibreLayer[] {
-  return createPMTilesArchiveLayers(options).map((layer) => ({
+  return createPMTilesArchiveLayers(options).map((layer) =>
+    withPMTilesArchiveExtent(layer, options),
+  );
+}
+
+/**
+ * A PMTiles store layer with its archive's extent and zoom limits, which the ArcGIS renderer
+ * needs and Zoom to layer reads.
+ *
+ * @param layer - A layer from {@link createPMTilesStoreLayer}.
+ * @param extent - The archive header's bounds and zoom range.
+ * @returns A copy of the layer with them.
+ */
+export function withPMTilesArchiveExtent(
+  layer: GeoLibreLayer,
+  extent: Pick<PMTilesArchiveInfo, "bounds" | "minZoom" | "maxZoom">,
+): GeoLibreLayer {
+  return {
     ...layer,
     source: {
       ...layer.source,
-      bounds: options.bounds,
-      minzoom: options.minZoom,
-      maxzoom: options.maxZoom,
+      bounds: extent.bounds,
+      minzoom: extent.minZoom,
+      maxzoom: extent.maxZoom,
     },
-    metadata: { ...layer.metadata, bounds: options.bounds },
-  }));
+    metadata: { ...layer.metadata, bounds: extent.bounds },
+  };
 }
 
 /**
@@ -297,13 +388,19 @@ export function readPMTilesArchiveInfo(bytes: Uint8Array): Promise<PMTilesArchiv
 /**
  * The same facts for an archive that stays where it is. The header and metadata are range
  * requests, so this costs a few kilobytes rather than the whole file.
+ *
+ * @param url - The archive's URL.
+ * @param signal - Aborts the reads.
+ * @param headers - Sent with the reads instead of those registered for `url`, for an archive
+ *   read before its layer exists to register them.
  */
 export function readRemotePMTilesInfo(
   url: string,
   signal?: AbortSignal,
+  headers?: Record<string, string>,
 ): Promise<PMTilesArchiveInfo> {
   if (needsS3Resolution(url)) return readArchive(new PMTiles(new S3ResolvedSource(url, signal)));
-  return readArchive(new PMTiles(signal ? new AbortableSource(url, signal) : url));
+  return readArchive(new PMTiles(new RemoteSource(url, { signal, headers })));
 }
 
 /** Whether an archive URL must be resolved (signed, or mapped to HTTPS) before each read. */
@@ -318,7 +415,39 @@ function needsS3Resolution(url: string): boolean {
  * simply minted again.
  */
 export function remotePMTilesArchive(url: string): PMTiles {
-  return needsS3Resolution(url) ? new PMTiles(new S3ResolvedSource(url)) : new PMTiles(url);
+  const source = needsS3Resolution(url) ? new S3ResolvedSource(url) : new RemoteSource(url);
+  return new PMTiles(source, new RetryingCache());
+}
+
+/**
+ * The library's cache keeps a failed read for good, so an archive read before its headers or S3
+ * credentials were set, or after its token expired, would fail all session. A failure empties the
+ * cache so the next read starts again; the library already drops aborted reads.
+ */
+class RetryingCache extends SharedPromiseCache {
+  override getHeader(source: Source): Promise<Header> {
+    return this.forgetFailure(super.getHeader(source));
+  }
+
+  override getDirectory(
+    source: Source,
+    offset: number,
+    length: number,
+    header: Header,
+    signal?: AbortSignal,
+  ): Promise<Entry[]> {
+    return this.forgetFailure(super.getDirectory(source, offset, length, header, signal));
+  }
+
+  private forgetFailure<T>(read: Promise<T>): Promise<T> {
+    read.catch((error: unknown) => {
+      if (error instanceof Error && error.name === "AbortError") return;
+      this.cache.clear();
+      // A failed `invalidate` stays in here otherwise, and every later one returns early.
+      this.invalidations.clear();
+    });
+    return read;
+  }
 }
 
 class S3ResolvedSource implements Source {
@@ -352,16 +481,19 @@ class S3ResolvedSource implements Source {
 }
 
 /**
- * A source's `getBytes` takes a signal, but the header and metadata reads above it never pass one,
- * so a caller's signal has no way in. Wrapping the library's own source carries it down without
- * reimplementing its ETag, 416 and content-length handling.
+ * HTTP range reads carrying the headers registered for the URL at read time, and the caller's
+ * `signal`, which header and metadata reads never pass. Wrapping `FetchSource` keeps its ETag, 416
+ * and content-length handling.
+ * `options.headers`, when given, replaces the lookup.
  */
-class AbortableSource implements Source {
+class RemoteSource implements Source {
   private readonly inner: FetchSource;
+  private bypassHeaderCacheOnce = false;
+  private confirmedEtag: string | undefined;
 
   constructor(
     url: string,
-    private readonly signal: AbortSignal,
+    private readonly options: { signal?: AbortSignal; headers?: Record<string, string> } = {},
   ) {
     this.inner = new FetchSource(url);
   }
@@ -370,13 +502,102 @@ class AbortableSource implements Source {
     return this.inner.getKey();
   }
 
-  getBytes(
+  async getBytes(
     offset: number,
     length: number,
     signal?: AbortSignal,
     etag?: string,
   ): Promise<RangeResponse> {
-    return this.inner.getBytes(offset, length, signal ?? this.signal, etag);
+    const effectiveSignal = signal ?? this.options.signal;
+    const resolvedHeaders =
+      this.options.headers ?? tileRequestHeadersFor(this.inner.getKey(), { preferNewest: true });
+    const cache = getByteRangeCache();
+    const url = this.inner.getKey();
+    const cacheEligible =
+      cache !== null &&
+      length > 0 &&
+      length <= MAX_CACHED_BYTE_RANGE_BYTES &&
+      isAnonymousCacheableRequest(url, { headers: resolvedHeaders }) &&
+      (cache.shouldCache ? cache.shouldCache(url) : true);
+
+    const bypassForRecovery = this.bypassHeaderCacheOnce && offset === 0 && !etag;
+    if (bypassForRecovery) {
+      this.bypassHeaderCacheOnce = false;
+    }
+
+    if (cacheEligible && cache && !bypassForRecovery) {
+      if (effectiveSignal?.aborted) {
+        throw (
+          effectiveSignal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+        );
+      }
+      let hit = null;
+      try {
+        hit = await cache.get(url, offset, length);
+      } catch {
+        // Non-fatal: fall back to live network fetch.
+        hit = null;
+      }
+      if (effectiveSignal?.aborted) {
+        throw (
+          effectiveSignal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+        );
+      }
+      if (hit) {
+        // When the archive supplies an ETag, require an exact cached ETag match
+        // (rejecting older validator-less tiles from a prior archive generation);
+        // for static validator-less hosts, staleness is bounded by the OPFS
+        // range cache TTL (1 h) and Settings -> Clear cache.
+        const expectedEtag = etag ?? this.confirmedEtag;
+        if (!expectedEtag || hit.etag === expectedEtag) {
+          return { data: hit.data, etag: hit.etag };
+        }
+        this.bypassHeaderCacheOnce = true;
+        this.confirmedEtag = undefined;
+        void cache.delete?.(url, offset, length)?.catch(() => undefined);
+      }
+    }
+
+    // FetchSource copies its headers before it first awaits, so reads in flight keep their own.
+    this.inner.setHeaders(new Headers(resolvedHeaders));
+    let response: RangeResponse;
+    try {
+      response = await this.inner.getBytes(offset, length, effectiveSignal, etag);
+    } catch (error) {
+      // On ETag mismatch (HTTP 412), force the subsequent header retry to bypass
+      // OPFS so PMTiles reloads the fresh archive header from the network.
+      if (error instanceof Error && error.name === "EtagMismatch") {
+        this.bypassHeaderCacheOnce = true;
+        this.confirmedEtag = undefined;
+        if (cache) {
+          void cache.delete?.(url, offset, length)?.catch(() => undefined);
+          void cache.delete?.(url, 0, 16384)?.catch(() => undefined);
+        }
+      }
+      throw error;
+    }
+
+    if (response.etag) {
+      this.confirmedEtag = response.etag;
+    }
+    const spanMatches =
+      offset === 0 ? response.data.byteLength <= length : response.data.byteLength === length;
+    if (
+      cacheEligible &&
+      cache &&
+      spanMatches &&
+      isResponseCacheable(response.cacheControl) &&
+      response.data.byteLength > 0 &&
+      response.data.byteLength <= MAX_CACHED_BYTE_RANGE_BYTES
+    ) {
+      void cache
+        .put(url, offset, length, response.data.slice(0), {
+          etag: response.etag,
+          mimeType: "application/vnd.pmtiles",
+        })
+        .catch(() => undefined);
+    }
+    return response;
   }
 }
 

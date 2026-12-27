@@ -1,4 +1,5 @@
 import {
+  resolveLayerGeoArrow,
   shouldZoomToNewLayers,
   DEFAULT_LAYER_STYLE,
   useAppStore,
@@ -6,14 +7,12 @@ import {
   type MapScaleUnit,
 } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
-import {
-  getNetworkTool,
-  getVectorTool,
-  runAlgorithmCapture,
-  type ProcessingAlgorithm,
-} from "@geolibre/processing";
+import type { ProcessingAlgorithm } from "@geolibre/processing";
 import type { Feature, FeatureCollection } from "geojson";
+import { lazyChunk } from "./lazy-chunk";
 import { beginProcessingRun } from "./processing-history";
+import { markLayerAsProcessingOutput } from "./processing-output";
+import { uniqueLayerName } from "./unique-layer-name";
 
 /**
  * Quick analysis (issue #1523): run the most-asked-for processing tools straight
@@ -25,7 +24,20 @@ import { beginProcessingRun } from "./processing-history";
  * so the result is identical to running the same tool from the Processing
  * dialog — and it lands in the Processing History panel like any other run,
  * re-runnable and copyable as Python.
+ *
+ * The menus import this module at startup, so the registries load with the
+ * first run (issue #4110). Do not import `@geolibre/processing` statically here.
  */
+
+type ProcessingTools = Pick<
+  typeof import("@geolibre/processing"),
+  "getNetworkTool" | "getVectorTool" | "runAlgorithmCapture"
+>;
+
+const loadProcessingTools = lazyChunk<ProcessingTools>(
+  "The processing tools",
+  () => import("@geolibre/processing"),
+);
 
 /** Synthetic layer id for the clicked point fed to a point-input tool. */
 const CLICKED_POINT_LAYER_ID = "__geolibre_quick_analysis_point";
@@ -120,6 +132,91 @@ export function clickedPointLayer(lng: number, lat: number): GeoLibreLayer {
   };
 }
 
+/**
+ * Add a clicked map coordinate to the project as a real 1-feature Point layer
+ * so Processing dialogs can select it directly and run any tool against it.
+ */
+export function addClickedPointLayer(lng: number, lat: number, baseName = "Clicked point"): string {
+  const store = useAppStore.getState();
+  const layerName = uniqueLayerName(baseName, store.layers);
+  const fc: FeatureCollection = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [lng, lat] },
+        properties: {
+          lng: Number(lng.toFixed(6)),
+          lat: Number(lat.toFixed(6)),
+        },
+      },
+    ],
+  };
+  return store.addGeoJsonLayer(layerName, fc);
+}
+
+/**
+ * Materialize the clicked point as a layer and open Buffer in the Vector tools
+ * dialog with that point pre-selected, carried across compatible tools in the
+ * toolbox for this session, and units matching the map's scale bar.
+ */
+export function openQuickBufferInProcessing(
+  lng: number,
+  lat: number,
+  options: { scaleUnit: MapScaleUnit; pointLayerName?: string },
+): string {
+  const layerId = addClickedPointLayer(lng, lat, options.pointLayerName);
+  const preset = bufferPresetsFor(options.scaleUnit)[0];
+  // The dialog fills in the tool's other defaults.
+  const parameters: Record<string, unknown> = {
+    layer: layerId,
+    distance: preset.distance,
+    units: preset.units,
+  };
+  const store = useAppStore.getState();
+  store.setProcessingRerun({
+    kind: "vector",
+    toolId: "buffer",
+    parameters,
+    engine: "client",
+    autoRun: false,
+    carryLayerAcrossTools: true,
+  });
+  store.setVectorToolOpen("buffer");
+  return layerId;
+}
+
+/**
+ * Materialize the clicked point as a layer and open the Network Isochrone tool
+ * with that point pre-selected so the user can customize travel mode, time or
+ * distance metric, and contour breaks.
+ */
+export function openQuickTravelTimeInProcessing(
+  lng: number,
+  lat: number,
+  options: { mode?: "auto" | "pedestrian"; pointLayerName?: string } = {},
+): string {
+  const layerId = addClickedPointLayer(lng, lat, options.pointLayerName);
+  // The dialog fills in the tool's other defaults and the routing endpoint.
+  const parameters: Record<string, unknown> = {
+    layer: layerId,
+    mode: options.mode ?? "auto",
+    metric: "time",
+    contours: QUICK_TRAVEL_CONTOURS,
+  };
+  const store = useAppStore.getState();
+  store.setProcessingRerun({
+    kind: "network",
+    toolId: "isochrone",
+    parameters,
+    engine: "client",
+    autoRun: false,
+    carryLayerAcrossTools: true,
+  });
+  store.setNetworkToolOpen("isochrone");
+  return layerId;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Run status                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -211,8 +308,12 @@ export interface QuickAnalysisRequest {
   mapControllerRef: { current: MapEngine | null };
 }
 
-/** Resolve a tool id against the registries Quick analysis draws from. */
-export function resolveQuickTool(toolId: string): ProcessingAlgorithm | undefined {
+/** Load the registries Quick analysis draws from and resolve a tool id against them. */
+export async function resolveQuickTool(
+  toolId: string,
+  loadTools: () => Promise<ProcessingTools> = loadProcessingTools,
+): Promise<ProcessingAlgorithm | undefined> {
+  const { getNetworkTool, getVectorTool } = await loadTools();
   return getVectorTool(toolId) ?? getNetworkTool(toolId);
 }
 
@@ -225,33 +326,38 @@ export function resolveQuickTool(toolId: string): ProcessingAlgorithm | undefine
  * Quick analysis banner, whose "View details" opens that panel.
  *
  * @param request - The tool, its parameters, and where to put the result.
+ * @param loadTools - Loads the processing tools; replaced in tests.
  * @returns The new layer's id, or `null` when the run produced nothing.
  */
-export async function runQuickAnalysis(request: QuickAnalysisRequest): Promise<string | null> {
+export async function runQuickAnalysis(
+  request: QuickAnalysisRequest,
+  loadTools: () => Promise<ProcessingTools> = loadProcessingTools,
+): Promise<string | null> {
   const { toolId, parameters, resultName, extraLayers = [], mapControllerRef } = request;
-  const tool = resolveQuickTool(toolId);
-  if (!tool) {
-    setStatus({
-      phase: "error",
-      toolName: toolId,
-      message: `Unknown tool "${toolId}"`,
-    });
-    return null;
-  }
-
   const run = ++latestRun;
   const setRunStatus = (next: QuickAnalysisStatus): void => {
     if (run === latestRun) setStatus(next);
   };
 
-  setRunStatus({ phase: "running", toolName: tool.name });
-  const tracker = beginProcessingRun({
-    kind: "vector",
-    toolId: tool.id,
-    toolName: tool.name,
-    engine: "client",
-    parameters,
+  // Everything below is claimed before the tools load, so the run uses the
+  // layers the user picked even if the project changes during the download.
+  // A layer can hold its features only by `datasetId`, and a project change
+  // drops those datasets, so the features themselves are kept with the layer.
+  const layers = [...useAppStore.getState().layers, ...extraLayers].map((layer) => {
+    const geoarrow = resolveLayerGeoArrow(layer);
+    return geoarrow ? { ...layer, geoarrow } : layer;
   });
+  // The tool's display name is only known once the tools have loaded. The
+  // tracker reads it when the run finishes.
+  const entry = { kind: "vector" as const, toolId, toolName: toolId, engine: "client", parameters };
+  const tracker = beginProcessingRun(entry);
+  setRunStatus({ phase: "running", toolName: toolId });
+
+  const fail = (message: string): null => {
+    tracker.finish("error", message);
+    setRunStatus({ phase: "error", toolName: entry.toolName, message });
+    return null;
+  };
 
   // The client tools report failure by logging an "Error: ..." line rather than
   // throwing, so the log is the only signal that an apparently empty result was
@@ -264,28 +370,25 @@ export async function runQuickAnalysis(request: QuickAnalysisRequest): Promise<s
   };
 
   try {
+    const tool = await resolveQuickTool(toolId, loadTools);
+    if (!tool) return fail(`Unknown tool "${toolId}"`);
+    entry.toolName = tool.name;
+    setRunStatus({ phase: "running", toolName: tool.name });
+    const { runAlgorithmCapture } = await loadTools();
     const captured = await runAlgorithmCapture(tool, parameters, {
-      layers: [...useAppStore.getState().layers, ...extraLayers],
+      layers,
       log,
       viewportBounds: () => mapControllerRef.current?.getViewBounds() ?? null,
     });
 
-    if (softError) {
-      tracker.finish("error", softError);
-      setRunStatus({ phase: "error", toolName: tool.name, message: softError });
-      return null;
-    }
+    if (softError) return fail(softError);
     const features = (captured as FeatureCollection | null)?.features ?? [];
-    if (!features.length) {
-      const message = logLines.at(-1) ?? "The tool produced no features";
-      tracker.finish("error", message);
-      setRunStatus({ phase: "error", toolName: tool.name, message });
-      return null;
-    }
+    if (!features.length) return fail(logLines.at(-1) ?? "The tool produced no features");
 
     const layerId = useAppStore
       .getState()
       .addGeoJsonLayer(resultName, captured as FeatureCollection);
+    markLayerAsProcessingOutput(layerId);
     tracker.addOutputLayer(resultName);
     tracker.finish("success");
     const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
@@ -293,9 +396,7 @@ export async function runQuickAnalysis(request: QuickAnalysisRequest): Promise<s
     setRunStatus({ phase: "idle" });
     return layerId;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    tracker.finish("error", message);
-    setRunStatus({ phase: "error", toolName: tool.name, message });
-    return null;
+    // This includes a failed download of the tools; the next run tries again.
+    return fail(error instanceof Error ? error.message : String(error));
   }
 }

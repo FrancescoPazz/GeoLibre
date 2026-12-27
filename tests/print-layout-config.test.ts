@@ -10,6 +10,25 @@ import {
   scrubPrintLayoutForRemovedLayers,
   type PrintLayoutConfig,
 } from "../packages/core/src/print-layout-config";
+import { PAPER_SIZES } from "../apps/geolibre-desktop/src/lib/print-layout";
+
+it("normalizes fixed MGRS intervals to the supported kilometre precision", () => {
+  assert.equal(
+    normalizePrintLayoutConfig({ gridType: "mgrs", gridInterval: 500 })?.gridInterval,
+    1000,
+  );
+  assert.equal(normalizePrintLayoutConfig({ gridType: "mgrs", gridInterval: 0 })?.gridInterval, 0);
+  assert.equal(
+    normalizePrintLayoutConfig({ gridType: "mgrs", gridInterval: 1500 })?.gridInterval,
+    2000,
+  );
+  assert.equal(
+    normalizePrintLayoutConfig({ gridType: "mgrs", gridInterval: 2000 })?.gridInterval,
+    2000,
+  );
+  assert.equal(normalizePrintLayoutConfig({ gridInterval: Infinity })?.gridInterval, 0);
+  assert.equal(normalizePrintLayoutConfig({ gridInterval: -1 })?.gridInterval, 0);
+});
 
 // The Print Layout composer's settings describe the project's map document, so
 // they round-trip through `.geolibre.json`. Before GeoLibre discussion #1992
@@ -42,6 +61,14 @@ describe("normalizePrintLayoutConfig", () => {
     assert.deepEqual(config.tableColumns, []);
     // A project saved before the page background existed keeps a white page.
     assert.equal(config.pageBackground, "#ffffff");
+    // One saved before booklets existed keeps an atlas of single pages.
+    assert.equal(config.atlasBooklet, "none");
+  });
+
+  it("keeps every page size the composer offers", () => {
+    for (const { id } of PAPER_SIZES) {
+      assert.equal(normalizePrintLayoutConfig({ paperSize: id })?.paperSize, id);
+    }
   });
 
   it("keeps only a hex page background", () => {
@@ -92,6 +119,7 @@ describe("normalizePrintLayoutConfig", () => {
       atlasEnabled: true,
       atlasLayerId: "layer-c",
       atlasMarginPct: 15,
+      atlasBooklet: "right",
     });
     assert.deepEqual(normalizePrintLayoutConfig(saved), saved);
   });
@@ -103,6 +131,7 @@ describe("normalizePrintLayoutConfig", () => {
       tablePosition: "middle",
       chartType: "sunburst",
       panelTheme: "sepia",
+      atlasBooklet: "top",
     });
     assert.ok(config);
     assert.equal(config.panelTheme, "light");
@@ -110,6 +139,7 @@ describe("normalizePrintLayoutConfig", () => {
     assert.equal(config.orientation, DEFAULT_PRINT_LAYOUT.orientation);
     assert.equal(config.tablePosition, DEFAULT_PRINT_LAYOUT.tablePosition);
     assert.equal(config.chartType, DEFAULT_PRINT_LAYOUT.chartType);
+    assert.equal(config.atlasBooklet, DEFAULT_PRINT_LAYOUT.atlasBooklet);
   });
 
   it("clamps out-of-range numbers and rejects non-finite ones", () => {
@@ -189,6 +219,11 @@ describe("normalizePrintLayoutConfig", () => {
   it("keeps a page border at a width that actually draws", () => {
     assert.equal(normalizePrintLayoutConfig({ pageBorderWidth: 0 })?.pageBorderWidth, 1);
     assert.equal(normalizePrintLayoutConfig({ pageBorderWidth: 4 })?.pageBorderWidth, 4);
+    // Export resolution: only the offered DPIs survive a load (GH #3523).
+    assert.equal(normalizePrintLayoutConfig({ exportDpi: 300 })?.exportDpi, 300);
+    assert.equal(normalizePrintLayoutConfig({ exportDpi: 600 })?.exportDpi, 150);
+    assert.equal(normalizePrintLayoutConfig({ exportDpi: "150" })?.exportDpi, 150);
+    assert.equal(normalizePrintLayoutConfig({})?.exportDpi, 150);
   });
 
   it("filters non-string table columns", () => {
@@ -323,4 +358,79 @@ describe("scrubPrintLayoutForRemovedLayers", () => {
     assert.equal(scrubPrintLayoutForRemovedLayers(config, "gone"), config);
     assert.equal(scrubPrintLayoutForRemovedLayers(config, []), config);
   });
+});
+
+describe("cartographic extras (GH #3530)", () => {
+  it("opens a layout saved before them in the automatic arrangement", () => {
+    const config = normalizePrintLayoutConfig({ title: "Old", paperSize: "a3" });
+    assert.ok(config);
+    assert.equal(config.mapFrameBox, null);
+    assert.equal(config.insetBox, null);
+    assert.deepEqual(config.elementOffsets, {});
+    assert.equal(config.showInset, false);
+    assert.equal(config.showGrid, false);
+    assert.equal(config.gridType, "dms");
+    assert.equal(config.gridInterval, 0);
+  });
+
+  it("round-trips the inset, grid and arrangement", () => {
+    const saved = withOverrides({
+      showInset: true,
+      insetBasemap: "osm",
+      insetZoomOffset: -6,
+      insetExtentColor: "#2563eb",
+      insetBox: { x: 0.05, y: 0.6, w: 0.25, h: 0.3 },
+      showGrid: true,
+      gridType: "mgrs",
+      gridInterval: 5000,
+      gridFontSize: 9,
+      gridLines: true,
+      mapFrameBox: { x: 0.1, y: 0.15, w: 0.8, h: 0.7 },
+      elementOffsets: {
+        legend: { dx: 0.02, dy: -0.01, scale: 1.25 },
+        northArrow: { dx: -0.1, dy: 0.05, scale: 0.5 },
+      },
+    });
+    assert.deepEqual(normalizePrintLayoutConfig(JSON.parse(JSON.stringify(saved))), saved);
+  });
+
+  it("drops or clamps malformed boxes and offsets from a hand-edited file", () => {
+    const config = normalizePrintLayoutConfig({
+      insetBasemap: "satellite",
+      insetZoomOffset: 3,
+      gridType: "geohash",
+      insetBox: { x: 0.9, y: -1, w: 0.5, h: 0.5 },
+      mapFrameBox: { x: 0, y: 0, w: "wide", h: 1 },
+      elementOffsets: {
+        legend: { dx: 5, dy: 0, scale: 100 },
+        title: { dx: 0, dy: 0 },
+        compass: { dx: 0, dy: 0, scale: 1 },
+      },
+    });
+    assert.ok(config);
+    assert.equal(config.insetBasemap, "positron");
+    assert.equal(config.insetZoomOffset, 0);
+    assert.equal(config.gridType, "dms");
+    assert.deepEqual(config.insetBox, { x: 0.5, y: 0, w: 0.5, h: 0.5 });
+    assert.equal(config.mapFrameBox, null);
+    assert.deepEqual(config.elementOffsets, { legend: { dx: 1, dy: 0, scale: 4 } });
+  });
+
+  it("compares offsets by value regardless of key order", () => {
+    const a = withOverrides({
+      elementOffsets: { legend: { dx: 0.1, dy: 0, scale: 1 }, title: { dx: 0, dy: 0.1, scale: 1 } },
+    });
+    const b = withOverrides({
+      elementOffsets: { title: { scale: 1, dy: 0.1, dx: 0 }, legend: { dx: 0.1, dy: 0, scale: 1 } },
+    });
+    assert.equal(printLayoutConfigsEqual(a, b), true);
+    assert.equal(isDefaultPrintLayout(a), false);
+  });
+});
+
+it("expands shorthand inset colors for native color inputs", () => {
+  assert.equal(
+    normalizePrintLayoutConfig({ insetExtentColor: "#f00" })?.insetExtentColor,
+    "#ff0000",
+  );
 });

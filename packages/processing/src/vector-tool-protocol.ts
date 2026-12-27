@@ -9,19 +9,28 @@
 // and one message is one uninterrupted task. Splitting the features over
 // several messages bounds each task by the chunk size instead of by the layer.
 import type { Feature, FeatureCollection } from "geojson";
-import { setActiveEllipsoidId, type GeoLibreLayer } from "@geolibre/core/worker-safe";
-import type { ProcessingContext, ResultLayerOptions } from "./types";
-import { WORKER_VECTOR_TOOLS } from "./vector-tool-worker-tools";
+import {
+  geoArrowToFeatureCollection,
+  setActiveEllipsoidId,
+  type GeoLibreLayer,
+} from "@geolibre/core/worker-safe";
+import type { ProcessingContext, ResultLayerOptions, VectorToolProgress } from "./types";
+import { GEOARROW_NATIVE_WORKER_TOOL_IDS, WORKER_VECTOR_TOOLS } from "./vector-tool-worker-tools";
 
 /** Features per chunk message. */
 export const VECTOR_TOOL_CHUNK_FEATURES = 2_000;
 
 /**
- * The part of a layer a Turf vector tool reads. Only these fields cross to the
- * worker, so styling, metadata, and anything else a layer record carries never
- * has to survive a structured clone.
+ * The part of a layer a Turf or spatial-statistics tool reads. Only these
+ * fields cross to the worker, so styling, metadata, and anything else a layer
+ * record carries never has to survive a structured clone. When a GeoArrowBatch
+ * is attached, the worker reads typed coordinate and attribute arrays directly
+ * instead of receiving chunked GeoJSON features.
  */
-export type VectorToolWorkerLayer = Pick<GeoLibreLayer, "id" | "name" | "type" | "geojson">;
+export type VectorToolWorkerLayer = Pick<
+  GeoLibreLayer,
+  "id" | "name" | "type" | "geojson" | "geoarrow"
+>;
 
 /** The run itself, posted after every input layer has been sent. */
 export interface VectorToolRunRequest {
@@ -42,6 +51,8 @@ export interface VectorToolRunRequest {
    * this before the run.
    */
   ellipsoidId: string;
+  /** When true, the worker streams `progress` messages live during execution and result transfer. */
+  reportProgress?: boolean;
 }
 
 /**
@@ -64,6 +75,7 @@ export type VectorToolWorkerMessage =
   /** Posted once when the worker's module has loaded, before any request. */
   | { type: "ready" }
   | { type: "log"; message: string }
+  | { type: "progress"; progress: VectorToolProgress }
   | {
       type: "result-start";
       name: string;
@@ -109,6 +121,24 @@ export function createVectorToolSession(
 ): (request: VectorToolWorkerRequest) => Promise<void> {
   const layers = new Map<string, VectorToolWorkerLayer>();
 
+  let reportingProgress = false;
+
+  const postProgress = (progress: VectorToolProgress) => {
+    const percent = Number.isFinite(progress.percent)
+      ? Math.max(0, Math.min(100, progress.percent))
+      : 0;
+    post({
+      type: "progress",
+      progress: {
+        phase: progress.phase,
+        processed: progress.processed,
+        total: progress.total,
+        percent,
+        ...(progress.message !== undefined ? { message: progress.message } : {}),
+      },
+    });
+  };
+
   const postResult = (name: string, geojson: FeatureCollection, options?: ResultLayerOptions) => {
     const { header, chunks } = chunkFeatureCollection(geojson);
     post(
@@ -116,7 +146,21 @@ export function createVectorToolSession(
         ? { type: "result-start", name, collection: header }
         : { type: "result-start", name, collection: header, options },
     );
-    for (const features of chunks) post({ type: "result-features", features });
+    const totalFeatures = geojson.features.length;
+    let sentFeatures = 0;
+    for (const features of chunks) {
+      post({ type: "result-features", features });
+      sentFeatures += features.length;
+      if (reportingProgress && totalFeatures > 0) {
+        postProgress({
+          phase: "transfer-out",
+          processed: sentFeatures,
+          total: totalFeatures,
+          percent: Math.round((sentFeatures / totalFeatures) * 100),
+          message: name,
+        });
+      }
+    }
     post({ type: "result-end" });
   };
 
@@ -133,11 +177,27 @@ export function createVectorToolSession(
         if (features) for (const feature of request.features) features.push(feature);
         return;
       }
-      const runLayers = [...layers.values()] as GeoLibreLayer[];
+      const rawLayers = [...layers.values()] as GeoLibreLayer[];
       layers.clear();
       const tool = WORKER_VECTOR_TOOLS.get(request.toolId);
       if (!tool) throw new Error(`Unknown tool "${request.toolId}"`);
+      // Non-native worker tools (e.g. merge-layers, joins, local network) read
+      // `layer.geojson` directly; materialize batch-only layers inside the
+      // worker so the main thread stays free of GeoJSON conversion.
+      const nativeGeoArrow = GEOARROW_NATIVE_WORKER_TOOL_IDS.has(request.toolId);
+      const runLayers = nativeGeoArrow
+        ? rawLayers
+        : rawLayers.map((layer) =>
+            !layer.geojson && layer.geoarrow
+              ? {
+                  ...layer,
+                  geojson: geoArrowToFeatureCollection(layer.geoarrow) as FeatureCollection,
+                }
+              : layer,
+          );
       setActiveEllipsoidId(request.ellipsoidId);
+      reportingProgress = request.reportProgress === true;
+      let toolEmittedProgress = false;
       const ctx: ProcessingContext = {
         layers: runLayers,
         parameters: request.parameters,
@@ -145,9 +205,30 @@ export function createVectorToolSession(
         fitBounds: (bounds) => post({ type: "fit-bounds", bounds }),
         addResultLayer: postResult,
         viewportBounds: () => request.viewportBounds,
+        ...(reportingProgress
+          ? {
+              onProgress: (progress: VectorToolProgress) => {
+                toolEmittedProgress = true;
+                postProgress(progress);
+              },
+            }
+          : {}),
       };
-      await tool.run(ctx);
-      post({ type: "done" });
+      try {
+        await tool.run(ctx);
+        if (reportingProgress && !toolEmittedProgress) {
+          postProgress({
+            phase: "running",
+            processed: 1,
+            total: 1,
+            percent: 100,
+            message: tool.name,
+          });
+        }
+        post({ type: "done" });
+      } finally {
+        reportingProgress = false;
+      }
     } catch (error) {
       post({ type: "error", message: error instanceof Error ? error.message : String(error) });
     }

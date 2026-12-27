@@ -4,8 +4,16 @@
  * tracks (see `undo-history.ts`), so opening or closing a dialog never records
  * an undo step and undo/redo never toggles one.
  */
+import type { Feature, Geometry } from "geojson";
 import type { ProcessingRerunRequest } from "../types";
 import type { SliceCreator } from "./types";
+
+/** The feature a Find similar features search starts from. */
+export interface SimilarFeaturesReference {
+  layerId: string;
+  /** The id the selection knows the feature by (see `featureSelectionId`). */
+  featureId: string;
+}
 
 export type ConversionToolKind =
   | "vector-to-vector"
@@ -58,13 +66,24 @@ export type VectorToolKind =
   | "decode-polyline"
   | "encode-polyline"
   | "merge-layers"
+  | "create-routes"
+  | "locate-features-along-routes"
+  | "dynamic-segmentation"
   | "check-validity"
   | "fix-geometries"
   | "check-topology-rules"
-  | "fix-topology";
+  | "fix-topology"
+  | "fix-polygon-overlaps"
+  | "fill-polygon-gaps";
 
 /** Identifiers of the network-analysis tools (`NETWORK_TOOLS` ids). */
-export type NetworkToolKind = "isochrone" | "od-matrix" | "sequential-route";
+export type NetworkToolKind =
+  | "isochrone"
+  | "od-matrix"
+  | "sequential-route"
+  | "local-shortest-path"
+  | "local-closest-facility"
+  | "local-service-area";
 
 /** Identifiers of the spatial-statistics tools (`STATISTICS_TOOLS` ids). */
 export type StatisticsToolKind =
@@ -74,7 +93,12 @@ export type StatisticsToolKind =
   | "average-nearest-neighbor"
   | "kernel-density"
   | "emerging-hot-spot"
-  | "composite-score";
+  | "composite-score"
+  | "ols-regression"
+  | "gwr"
+  | "dbscan"
+  | "hdbscan"
+  | "kriging-diagnostics";
 
 /**
  * Identifiers of the raster processing tools. Kept in sync by hand with the
@@ -97,7 +121,28 @@ export type RasterToolKind =
   | "spectral-index"
   | "reclassify"
   | "mosaic"
-  | "focal";
+  | "focal"
+  | "change-difference"
+  | "ndvi-change"
+  | "transition-matrix"
+  | "sar-db"
+  | "speckle-filter"
+  | "sar-rgb"
+  | "flood-map"
+  | "cut-fill"
+  | "building-shadows";
+
+/** Unsaved cell text, keyed by feature id and field name. Kept only for this project session. */
+export type AttributeTableDrafts = Record<string, Record<string, string>>;
+
+/** A draft target: a GeoJSON feature, or an id-less row snapshot without geometry. */
+export type AttributeTableDraftTarget = Feature<Geometry | null>;
+
+/** Values and the original GeoJSON targets captured when each row is first edited. */
+export interface AttributeTableDraftSession {
+  values: AttributeTableDrafts;
+  targets: Record<string, AttributeTableDraftTarget>;
+}
 
 export interface UiSlice {
   ui: {
@@ -113,6 +158,8 @@ export interface UiSlice {
     networkToolOpen: NetworkToolKind | null;
     statisticsToolOpen: StatisticsToolKind | null;
     rasterToolOpen: RasterToolKind | null;
+    changeDetectionOpen: boolean;
+    embeddingAnalyticsOpen: boolean;
     segmentationOpen: boolean;
     objectDetectionOpen: boolean;
     segmentEverythingOpen: boolean;
@@ -122,10 +169,16 @@ export interface UiSlice {
     // Store layer preselected in the "Load Features into Editor" dialog when it
     // is opened from a layer's context menu, or null when opened without a target.
     loadEditorFeaturesLayerId: string | null;
+    /** Per-feature image export dialog visibility (GH #3456). */
+    perFeatureExportOpen: boolean;
+    /** Store layer preselected in the Per-Feature Image Export dialog, or null. */
+    perFeatureExportLayerId: string | null;
     pythonConsoleOpen: boolean;
     notebookOpen: boolean;
     assistantOpen: boolean;
     attributeTableOpen: boolean;
+    /** Drafts survive layer selection and panel remounts; Save/Cancel clears one layer. */
+    attributeTableDrafts: Record<string, AttributeTableDraftSession>;
     /**
      * Pending "open the attribute table in edit mode" request for this layer,
      * written by Identify's Edit attributes action (#2932). The table consumes
@@ -156,6 +209,8 @@ export interface UiSlice {
     storymapComposingId: string | null;
     /** The Batch tools dialog (run one tool across many layers). */
     batchToolsOpen: boolean;
+    /** Remote OGC API process execution and job controls. */
+    ogcProcessesOpen: boolean;
     /** The Model Builder canvas panel (author a processing graph). */
     modelBuilderOpen: boolean;
     /** One-shot request for Model Builder to load a saved model. */
@@ -175,6 +230,14 @@ export interface UiSlice {
     selectByLocationOpen: boolean;
     /** Same contract as `selectByExpressionLayerId`, for Select by Location. */
     selectByLocationLayerId: string | null;
+    /** Find similar features panel visibility. */
+    similarFeaturesOpen: boolean;
+    /**
+     * The feature the Find similar features panel compares the rest of its
+     * layer with, or null while the panel waits for one. Named by id, so the
+     * panel reads the feature's attributes as they are now.
+     */
+    similarFeaturesReference: SimilarFeaturesReference | null;
     /**
      * Pending "re-run from History" request. Written by the History panel just
      * before it opens the target processing dialog; consumed and cleared by
@@ -182,6 +245,11 @@ export interface UiSlice {
      */
     processingRerun: ProcessingRerunRequest | null;
     zoomToSelectedFeature: boolean;
+    /**
+     * Whether the map labels each side of the selected polygons with its
+     * length, on engines that can (`MapEngineCapabilities.edgeLengthLabels`).
+     */
+    showEdgeLengths: boolean;
     // Live-collaboration dialog visibility. Lifted into the store (rather than
     // local toolbar state) so the on-canvas session-status badge can reopen the
     // Collaborate dialog from outside the toolbar's component tree (#754).
@@ -195,16 +263,30 @@ export interface UiSlice {
   setNetworkToolOpen: (kind: NetworkToolKind | null) => void;
   setStatisticsToolOpen: (kind: StatisticsToolKind | null) => void;
   setRasterToolOpen: (kind: RasterToolKind | null) => void;
+  setChangeDetectionOpen: (open: boolean) => void;
+  setEmbeddingAnalyticsOpen: (open: boolean) => void;
   setSegmentationOpen: (open: boolean) => void;
   setObjectDetectionOpen: (open: boolean) => void;
   setSegmentEverythingOpen: (open: boolean) => void;
   setGeocodeOpen: (open: boolean) => void;
   setSqlWorkspaceOpen: (open: boolean) => void;
   setLoadEditorFeaturesOpen: (open: boolean, layerId?: string | null) => void;
+  /** Open/close the Per-Feature Image Export dialog, optionally preselecting a layer. */
+  setPerFeatureExportOpen: (open: boolean, layerId?: string | null) => void;
   setPythonConsoleOpen: (open: boolean) => void;
   setNotebookOpen: (open: boolean) => void;
   setAssistantOpen: (open: boolean) => void;
   setAttributeTableOpen: (open: boolean) => void;
+  /**
+   * Replace a layer's unsaved attribute table drafts. The first edit of a row
+   * snapshots its target from `sourceFeatures` (rows of a layer with no
+   * `geojson`, such as a DuckDB query) or else from the layer's features.
+   */
+  setAttributeTableDrafts: (
+    layerId: string,
+    drafts: AttributeTableDrafts,
+    sourceFeatures?: ReadonlyMap<string, AttributeTableDraftTarget>,
+  ) => void;
   /**
    * Ask the attribute table to open in edit mode on `layerId` (opening the
    * table too), or clear a pending request with `null`.
@@ -221,6 +303,7 @@ export interface UiSlice {
   setStorymapLayerOpacity: (changes: Record<string, number>) => void;
   setStorymapComposing: (chapterId: string | null) => void;
   setBatchToolsOpen: (open: boolean) => void;
+  setOgcProcessesOpen: (open: boolean) => void;
   setModelBuilderOpen: (open: boolean) => void;
   setModelBuilderRequestedModelId: (id: string | null) => void;
   setProcessingHistoryOpen: (open: boolean) => void;
@@ -228,9 +311,15 @@ export interface UiSlice {
   setSelectByExpressionOpen: (open: boolean, layerId?: string | null) => void;
   /** Open/close Select by Location, optionally preselecting a target layer. */
   setSelectByLocationOpen: (open: boolean, layerId?: string | null) => void;
+  /**
+   * Open/close Find similar features. Opening with a reference points the
+   * panel at that feature, also when it is open already; closing forgets it.
+   */
+  setSimilarFeaturesOpen: (open: boolean, reference?: SimilarFeaturesReference | null) => void;
   setProcessingRerun: (request: ProcessingRerunRequest | null) => void;
   setCollaborateDialogOpen: (open: boolean) => void;
   setZoomToSelectedFeature: (enabled: boolean) => void;
+  setShowEdgeLengths: (enabled: boolean) => void;
   setStyleManagerOpen: (open: boolean) => void;
 }
 
@@ -243,6 +332,8 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     networkToolOpen: null,
     statisticsToolOpen: null,
     rasterToolOpen: null,
+    changeDetectionOpen: false,
+    embeddingAnalyticsOpen: false,
     segmentationOpen: false,
     objectDetectionOpen: false,
     segmentEverythingOpen: false,
@@ -250,10 +341,13 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     sqlWorkspaceOpen: false,
     loadEditorFeaturesOpen: false,
     loadEditorFeaturesLayerId: null,
+    perFeatureExportOpen: false,
+    perFeatureExportLayerId: null,
     pythonConsoleOpen: false,
     notebookOpen: false,
     assistantOpen: false,
     attributeTableOpen: false,
+    attributeTableDrafts: {},
     attributeTableEditLayerId: null,
     rasterAttributeTableOpen: false,
     dashboardOpen: false,
@@ -263,6 +357,7 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     storymapLayerOpacity: {},
     storymapComposingId: null,
     batchToolsOpen: false,
+    ogcProcessesOpen: false,
     modelBuilderOpen: false,
     modelBuilderRequestedModelId: null,
     styleManagerOpen: false,
@@ -271,8 +366,11 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     selectByExpressionLayerId: null,
     selectByLocationOpen: false,
     selectByLocationLayerId: null,
+    similarFeaturesOpen: false,
+    similarFeaturesReference: null,
     processingRerun: null,
     zoomToSelectedFeature: false,
+    showEdgeLengths: false,
     collaborateDialogOpen: false,
   },
 
@@ -296,6 +394,9 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
   setNetworkToolOpen: (kind) => set((s) => ({ ui: { ...s.ui, networkToolOpen: kind } })),
   setStatisticsToolOpen: (kind) => set((s) => ({ ui: { ...s.ui, statisticsToolOpen: kind } })),
   setRasterToolOpen: (kind) => set((s) => ({ ui: { ...s.ui, rasterToolOpen: kind } })),
+  setChangeDetectionOpen: (open) => set((s) => ({ ui: { ...s.ui, changeDetectionOpen: open } })),
+  setEmbeddingAnalyticsOpen: (open) =>
+    set((s) => ({ ui: { ...s.ui, embeddingAnalyticsOpen: open } })),
   setSegmentationOpen: (open) => set((s) => ({ ui: { ...s.ui, segmentationOpen: open } })),
   setObjectDetectionOpen: (open) => set((s) => ({ ui: { ...s.ui, objectDetectionOpen: open } })),
   setSegmentEverythingOpen: (open) =>
@@ -310,10 +411,60 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
         loadEditorFeaturesLayerId: open ? (layerId ?? null) : null,
       },
     })),
+  setPerFeatureExportOpen: (open, layerId) =>
+    set((s) => ({
+      ui: {
+        ...s.ui,
+        perFeatureExportOpen: open,
+        perFeatureExportLayerId: open ? (layerId ?? null) : null,
+      },
+    })),
   setPythonConsoleOpen: (open) => set((s) => ({ ui: { ...s.ui, pythonConsoleOpen: open } })),
   setNotebookOpen: (open) => set((s) => ({ ui: { ...s.ui, notebookOpen: open } })),
   setAssistantOpen: (open) => set((s) => ({ ui: { ...s.ui, assistantOpen: open } })),
   setAttributeTableOpen: (open) => set((s) => ({ ui: { ...s.ui, attributeTableOpen: open } })),
+  setAttributeTableDrafts: (layerId, drafts, sourceFeatures) =>
+    set((s) => {
+      const layer = s.layers.find((candidate) => candidate.id === layerId);
+      if (!layer) return s;
+      const attributeTableDrafts = { ...s.ui.attributeTableDrafts };
+      if (Object.values(drafts).some((row) => Object.keys(row).length > 0)) {
+        const previousTargets = attributeTableDrafts[layerId]?.targets ?? {};
+        let features: ReadonlyMap<string, AttributeTableDraftTarget> | undefined;
+        const entries: [string, AttributeTableDraftTarget][] = [];
+        let targetsChanged = false;
+        for (const [featureId, row] of Object.entries(drafts)) {
+          if (Object.keys(row).length === 0) continue;
+          // The usual keystroke reuses the first target without scanning the
+          // source. Own keys also allow IDs such as "constructor" or "toString".
+          if (Object.hasOwn(previousTargets, featureId)) {
+            entries.push([featureId, previousTargets[featureId]]);
+            continue;
+          }
+          targetsChanged = true;
+          features ??=
+            sourceFeatures ??
+            new Map(
+              layer.geojson?.features.map((feature, index) => [
+                String(feature.id ?? index),
+                feature,
+              ]),
+            );
+          const target = features.get(featureId);
+          if (target) entries.push([featureId, target]);
+        }
+        // Preserve this reference while only cell text changes, so the table's
+        // target-safety memo does not repeat feature comparisons on keystrokes.
+        const targets =
+          !targetsChanged && entries.length === Object.keys(previousTargets).length
+            ? previousTargets
+            : Object.fromEntries(entries);
+        attributeTableDrafts[layerId] = { values: drafts, targets };
+      } else {
+        delete attributeTableDrafts[layerId];
+      }
+      return { ui: { ...s.ui, attributeTableDrafts } };
+    }),
   requestAttributeTableEdit: (layerId) =>
     set((s) => ({
       ui: {
@@ -368,6 +519,7 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
   setStorymapComposing: (chapterId) =>
     set((s) => ({ ui: { ...s.ui, storymapComposingId: chapterId } })),
   setBatchToolsOpen: (open) => set((s) => ({ ui: { ...s.ui, batchToolsOpen: open } })),
+  setOgcProcessesOpen: (open) => set((s) => ({ ui: { ...s.ui, ogcProcessesOpen: open } })),
   setModelBuilderOpen: (open) => set((s) => ({ ui: { ...s.ui, modelBuilderOpen: open } })),
   setModelBuilderRequestedModelId: (id) =>
     set((s) => ({ ui: { ...s.ui, modelBuilderRequestedModelId: id } })),
@@ -390,10 +542,19 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
         selectByLocationLayerId: open ? (layerId ?? null) : null,
       },
     })),
+  setSimilarFeaturesOpen: (open, reference) =>
+    set((s) => ({
+      ui: {
+        ...s.ui,
+        similarFeaturesOpen: open,
+        similarFeaturesReference: open ? (reference ?? null) : null,
+      },
+    })),
   setCollaborateDialogOpen: (open) =>
     set((s) => ({ ui: { ...s.ui, collaborateDialogOpen: open } })),
   setZoomToSelectedFeature: (enabled) =>
     set((s) => ({ ui: { ...s.ui, zoomToSelectedFeature: enabled } })),
+  setShowEdgeLengths: (enabled) => set((s) => ({ ui: { ...s.ui, showEdgeLengths: enabled } })),
 
   setStyleManagerOpen: (open) => set((s) => ({ ui: { ...s.ui, styleManagerOpen: open } })),
 });

@@ -1,4 +1,4 @@
-import { createEgm96Geoid, type Egm96Geoid } from "@geolibre/plugins";
+import { createEgm96Geoid, type Egm96Geoid } from "@geolibre/plugins/rer-3d-tools/egm96";
 
 /**
  * The EGM96 geoid the app refers heights to mean sea level with — one

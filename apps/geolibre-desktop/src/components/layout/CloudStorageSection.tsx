@@ -2,19 +2,24 @@ import { Button, Input, Label, Select } from "@geolibre/ui";
 import { Check, Cloud, ExternalLink, Loader2, LogIn, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { credentialStorageLocation } from "../../lib/credential-store";
+import { useCredentialStorageLocation } from "../../lib/credential-store";
 import { isTauri } from "../../lib/is-tauri";
 import { openExternalLink } from "../../lib/open-external";
 import {
   createS3Connection,
   DESKTOP_ONLY_S3_SOURCES,
+  isAmbientS3Source,
+  isCustomNonAwsS3Endpoint,
   needsDesktopResolution,
   normalizeS3DefaultLocation,
+  normalizeS3EndpointOrigin,
   parseBucketPatterns,
+  s3PublicUrlBaseProblem,
   S3_CREDENTIAL_SOURCES,
   type S3Connection,
   type S3CredentialSource,
 } from "../../lib/s3-connections";
+import { listS3AmbientCustomEndpoints } from "../../lib/tauri-s3-media";
 import {
   listAwsProfiles,
   signInWithAwsSso,
@@ -52,7 +57,9 @@ export function CloudStorageSection({
 }: CloudStorageSectionProps) {
   const { t } = useTranslation();
   const desktop = isTauri();
-  const keychain = credentialStorageLocation() === "keychain";
+  const credentialLocation = useCredentialStorageLocation();
+  const keychain = credentialLocation === "keychain";
+  const sessionOnly = credentialLocation === "session";
   const [expandedId, setExpandedId] = useState<string | null>(connections[0]?.id ?? null);
   const [profiles, setProfiles] = useState<AwsProfileSummary[]>([]);
   const [profilesError, setProfilesError] = useState<string | null>(null);
@@ -87,14 +94,41 @@ export function CloudStorageSection({
     setExpandedId(connection.id);
   };
 
+  // Ambient custom-endpoint allowlist changes are staged on the Settings draft
+  // and reconciled with Rust only when the user clicks Save, so Cancel never
+  // leaves persistent allowlist grants or revocations behind.
   const remove = (id: string) => {
-    onChange(connections.filter((connection) => connection.id !== id));
+    const remaining = connections.filter((connection) => connection.id !== id);
+    onChange(remaining);
     if (expandedId === id) setExpandedId(null);
+  };
+
+  const toggleAmbientEndpoint = (connection: S3Connection, checked: boolean) => {
+    update(connection.id, { allowAmbientCustomEndpoint: checked });
   };
 
   const runTest = async (connection: S3Connection) => {
     setTests((current) => ({ ...current, [connection.id]: { status: "running" } }));
     try {
+      if (
+        desktop &&
+        isAmbientS3Source(connection.source) &&
+        isCustomNonAwsS3Endpoint(connection.endpoint) &&
+        connection.allowAmbientCustomEndpoint === true
+      ) {
+        const origin = normalizeS3EndpointOrigin(connection.endpoint);
+        const allowlisted = await listS3AmbientCustomEndpoints();
+        if (!origin || !allowlisted.includes(origin)) {
+          setTests((current) => ({
+            ...current,
+            [connection.id]: {
+              status: "error",
+              message: t("settings.cloudStorage.saveBeforeTestAmbient"),
+            },
+          }));
+          return;
+        }
+      }
       const result = await testS3Connection(connection);
       const message =
         result.kind === "listed"
@@ -157,6 +191,14 @@ export function CloudStorageSection({
         const expanded = expandedId === connection.id;
         const test = tests[connection.id] ?? { status: "idle" };
         const profile = profiles.find((item) => item.name === (connection.profile || "default"));
+        const publicUrlProblem =
+          s3PublicUrlBaseProblem(connection) ??
+          // Browsers block http reads from an https page (mixed content).
+          (!desktop &&
+          window.location.protocol === "https:" &&
+          /^http:/i.test(connection.publicUrlBase)
+            ? "insecure"
+            : null);
         const unavailable = !desktop && needsDesktopResolution(connection);
         const fieldId = (name: string) => `s3-${connection.id}-${name}`;
         return (
@@ -312,7 +354,9 @@ export function CloudStorageSection({
                       <p className="text-xs text-muted-foreground">
                         {keychain
                           ? t("settings.cloudStorage.storageNoteKeychain")
-                          : t("settings.cloudStorage.storageNote")}
+                          : sessionOnly
+                            ? t("settings.cloudStorage.storageNoteSession")
+                            : t("settings.cloudStorage.storageNote")}
                       </p>
                     </div>
                   </div>
@@ -411,6 +455,56 @@ export function CloudStorageSection({
                   />
                   {t("settings.cloudStorage.pathStyle")}
                 </label>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor={fieldId("public-url")}>
+                    {t("settings.cloudStorage.publicUrlBase")}
+                  </Label>
+                  <Input
+                    id={fieldId("public-url")}
+                    value={connection.publicUrlBase}
+                    spellCheck={false}
+                    placeholder="https://pub-xxxxxxxx.r2.dev"
+                    aria-invalid={publicUrlProblem !== null}
+                    aria-describedby={fieldId("public-url-help")}
+                    onChange={(event) =>
+                      update(connection.id, { publicUrlBase: event.target.value.trim() })
+                    }
+                  />
+                  <p
+                    id={fieldId("public-url-help")}
+                    className={`text-xs ${publicUrlProblem ? "text-destructive" : "text-muted-foreground"}`}
+                  >
+                    {publicUrlProblem === "invalid"
+                      ? t("settings.cloudStorage.publicUrlBaseInvalid")
+                      : publicUrlProblem === "ambiguous"
+                        ? t("settings.cloudStorage.publicUrlBaseAmbiguous")
+                        : publicUrlProblem === "insecure"
+                          ? t("settings.cloudStorage.publicUrlBaseInsecure")
+                          : t("settings.cloudStorage.publicUrlBaseHelp")}
+                  </p>
+                </div>
+
+                {desktop &&
+                isAmbientS3Source(connection.source) &&
+                isCustomNonAwsS3Endpoint(connection.endpoint) ? (
+                  <div className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2">
+                    <label className="flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={connection.allowAmbientCustomEndpoint === true}
+                        onChange={(event) =>
+                          toggleAmbientEndpoint(connection, event.target.checked)
+                        }
+                      />
+                      <span>{t("settings.cloudStorage.allowAmbientCustomEndpoint")}</span>
+                    </label>
+                    <p className="ps-6 text-xs text-muted-foreground">
+                      {t("settings.cloudStorage.allowAmbientCustomEndpointHelp")}
+                    </p>
+                  </div>
+                ) : null}
 
                 {ssoCode?.id === connection.id ? (
                   <div className="rounded-md bg-muted px-3 py-2 text-xs">

@@ -68,10 +68,45 @@ export interface MapEngine {
   /** The camera's current position, in the store's engine-neutral shape. */
   readView(): MapViewState;
   /**
-   * Camera height above the ground in metres, or `null` when the engine cannot
-   * report one (no map yet, or a projection with no metric altitude).
+   * Camera eye altitude in metres, or `null` when the engine cannot report one
+   * (no map yet, or a projection with no metric altitude).
+   *
+   * Renderer-dependent datum:
+   * - MapLibre and Mapbox report datum-relative altitude (including the ground
+   *   elevation under the map center on Mercator views). Callers converting
+   *   between altitude and zoom must subtract {@link readTerrainElevation}.
+   * - Cesium subtracts ground elevation under the eye in `readCameraAltitude`
+   *   and omits {@link readTerrainElevation}; callers treat an omitted method
+   *   as zero additional center offset.
    */
   readCameraAltitude(): number | null;
+  /**
+   * Ground terrain elevation in metres already included in
+   * {@link readCameraAltitude} at `lngLat` (defaults to the camera center).
+   *
+   * Returns `0` when no center offset applies (terrain is disabled, or the
+   * rendered camera is vertical-perspective / globe), and `null` when terrain
+   * is enabled but the elevation sample is currently unavailable. Engines
+   * whose {@link readCameraAltitude} already subtracts ground height (such as
+   * Cesium) omit this method.
+   */
+  readTerrainElevation?(lngLat?: [number, number]): number | null;
+  /**
+   * Whether camera altitude scales with `cos(latitude)` at fixed zoom.
+   * Defaults to `true` (MapLibre, Mapbox, and 3D globe); flat Mercator
+   * Columbus view returns `false`.
+   */
+  usesLatitudeScaledAltitude?(): boolean;
+  /**
+   * Whether the active scene honors heading/bearing and pitch edits. Defaults
+   * to `true`; Cesium's 2D scene returns `false`.
+   */
+  supportsOrientation?(): boolean;
+  /**
+   * Whether the engine is mid-transition between scene modes and cannot accept
+   * camera edits yet. Defaults to `false`.
+   */
+  isMorphing?(): boolean;
   /** Animate to a partial camera description; omitted fields are left alone. */
   flyTo(camera: FlyToCamera): void;
   /** Animate to a story-chapter location. */
@@ -97,16 +132,29 @@ export interface MapEngine {
   resetNorthPitch(): void;
   /** Reset pitch to nadir, keeping the current bearing. */
   resetPitch(): void;
-  /** Frame `bounds` (`[west, south, east, north]`) with the standard padding. */
-  fitBounds(bounds: [number, number, number, number]): void;
+  /** Frame `bounds` (`[west, south, east, north]`) with optional padding, zoom ceiling, and pitch. */
+  fitBounds(bounds: [number, number, number, number], options?: FitBoundsOptions): void;
   /**
    * Frame a layer's extent. Returns false, without moving the camera, when the
-   * layer's extent is unknown, so a caller can tell the user why nothing moved.
-   * An engine that hands the fit to an asynchronous loader returns true.
+   * layer's extent is unknown or lies wholly off the map CRS's grid
+   * ({@link isLayerOutsideMapCrs}), so a caller can tell the user why nothing
+   * moved. An engine that hands the fit to an asynchronous loader returns true.
    */
   fitLayer(layer: GeoLibreLayer): boolean;
+  /**
+   * Whether a layer's extent lies wholly outside the area the map's custom CRS
+   * can show, so {@link fitLayer} cannot frame it. Only MapLibre draws other
+   * CRSs, so the other engines leave it out.
+   */
+  isLayerOutsideMapCrs?(layer: GeoLibreLayer): boolean;
   /** The projection the map is currently drawing in. */
   readProjection(): MapProjection;
+  /**
+   * The spatial reference WKID an engine is drawing its flat map in when it
+   * differs from default Web Mercator (for example ArcGIS custom WKIDs such as
+   * 4326 or 54030), or `null` on a globe or default Web Mercator map.
+   */
+  readDisplayWkid?(): number | null;
   /** Apply min/max zoom, max pitch, and bounds constraints from the project. */
   applyMapPreferences(preferences: MapPreferences): void;
 
@@ -163,6 +211,12 @@ export interface MapEngine {
     options?: { fit?: boolean },
   ): void;
   clearFeatureHighlight(): void;
+  /**
+   * Label each side of the highlighted polygons with its length (or stop), on
+   * engines with {@link MapEngineCapabilities.edgeLengthLabels}. The labels
+   * follow every later {@link highlightFeature} until switched off.
+   */
+  setEdgeLengthLabels?(enabled: boolean): void;
   /** Draw a temporary search marker or cell outline; dispose clears only this result. */
   showSearchResult(geometry: Point | Polygon): () => void;
   /**
@@ -234,7 +288,15 @@ export interface MapEngine {
   setTerrainExaggeration(exaggeration: number): void;
   /** The COG URL currently backing terrain, or `null` for the default source. */
   getTerrainCogSource(): string | null;
+  /** Human-readable label for the active custom 3D terrain COG (URL or local filename). */
+  getTerrainCogSourceName?(): string | null;
   hasCustomTerrainSource(): boolean;
+  /**
+   * Read raw Float32 elevations (in metres, 256 x 256 Web Mercator tile, NaN for
+   * missing/nodata) from the active custom 3D terrain COG source, or `null` when
+   * no custom 3D terrain source is active.
+   */
+  readTerrainDemTile?(z: number, x: number, y: number): Promise<Float32Array | null>;
   /**
    * `options.fillOutside` sets {@link MapEngine.setTerrainFillOutside} along
    * with the new DEM, applied only once it has opened.
@@ -388,6 +450,23 @@ export interface MapEngineCapabilities {
   /** The built-in measure control can draw its sketch on this engine. */
   readonly measureTool: boolean;
   /**
+   * {@link MapEngine.setEdgeLengthLabels} labels the sides of the selected
+   * polygons, so the "Show edge lengths" toggle is offered.
+   */
+  readonly edgeLengthLabels: boolean;
+  /**
+   * The hover tooltip compares a hovered feature with the one pinned for
+   * comparison (`comparePin` in the store), so "Pin feature to compare" is
+   * offered.
+   */
+  readonly featureCompare: boolean;
+  /**
+   * The engine draws the shapes a style derives from a layer's geometry
+   * (`style.geometryGenerator`), arrows sized by a value among them. Without it
+   * no new wind is read for a layer of wind arrows as the map moves.
+   */
+  readonly geometryGenerators: boolean;
+  /**
    * The raster and PMTiles add-layer panels (`IControl`s the plugins mount on
    * the map) work here. Without it those formats, and Zarr, are added through
    * the Add Data dialog's forms instead.
@@ -407,6 +486,12 @@ export interface MapEngineCapabilities {
    * deck.gl overlay, so they also need {@link deckOverlay}.
    */
   readonly supportedLayerKinds: SupportedLayerKinds;
+  /**
+   * Maximum value-arrow length in screen pixels when the engine imposes a lower
+   * limit than the style's own maximum (ArcGIS picture markers cap at 99 px).
+   * Absent when the engine draws the full style range.
+   */
+  readonly maxValueArrowLength?: number;
 }
 
 /**
@@ -438,6 +523,9 @@ export const MAPLIBRE_CAPABILITIES: MapEngineCapabilities = Object.freeze({
   nativeDataSources: false,
   deferredEngineReady: false,
   measureTool: true,
+  edgeLengthLabels: true,
+  featureCompare: true,
+  geometryGenerators: true,
   controlLayerPanels: true,
   supportedLayerKinds: MAPLIBRE_SUPPORTED_LAYER_KINDS,
 });
@@ -457,6 +545,13 @@ export interface FlyToCamera {
   bearing?: number;
   pitch?: number;
   duration?: number;
+}
+
+/** Optional framing overrides for {@link MapEngine.fitBounds}. */
+export interface FitBoundsOptions {
+  padding?: number;
+  maxZoom?: number;
+  pitch?: number;
 }
 
 /** Options for {@link MapEngine.startManualPlacement}. */

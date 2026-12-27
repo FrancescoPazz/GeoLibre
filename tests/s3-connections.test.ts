@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { registerS3UrlSigner } from "../packages/core/src/s3";
+import {
+  isCredentialedS3Url,
+  registerS3UrlSigner,
+  resolveReadableUrl,
+} from "../packages/core/src/s3";
 import {
   createS3Connection,
+  isCustomNonAwsS3Endpoint,
   isS3ConnectionComplete,
   matchS3Connection,
   needsDesktopResolution,
   normalizeS3Connections,
   normalizeS3DefaultLocation,
+  normalizeS3EndpointOrigin,
+  optedInAmbientS3EndpointOrigins,
   parseBucketPatterns,
   presignLifetimeSeconds,
+  s3PublicUrlBaseProblem,
   type S3Connection,
 } from "../apps/geolibre-desktop/src/lib/s3-connections";
 import {
@@ -19,6 +27,7 @@ import {
 } from "../apps/geolibre-desktop/src/lib/desktop-settings-secrets";
 import { normalizeDesktopSettings } from "../apps/geolibre-desktop/src/hooks/useDesktopSettings";
 import { resolveCloudUrls } from "../apps/geolibre-desktop/src/lib/sql-cloud-urls";
+import { mergeEditedS3Connection } from "../apps/geolibre-desktop/src/lib/desktop-settings-sync";
 import { createS3Signer } from "../apps/geolibre-desktop/src/lib/s3-signer";
 
 function connection(id: string, patch: Partial<S3Connection> = {}): S3Connection {
@@ -95,6 +104,100 @@ describe("S3 connections", () => {
     assert.equal(normalizeS3DefaultLocation(42), "");
   });
 });
+
+describe("S3 public URL base", () => {
+  const plain = "https://pub-x.r2.dev";
+
+  it("applies a plain base only to a connection naming one bucket", () => {
+    const problem = (patch: Partial<S3Connection>) =>
+      s3PublicUrlBaseProblem(connection("c", patch));
+    assert.equal(problem({}), null);
+    assert.equal(problem({ buckets: ["b"], publicUrlBase: plain }), null);
+    assert.equal(problem({ publicUrlBase: plain }), "ambiguous");
+    assert.equal(problem({ buckets: ["a", "b"], publicUrlBase: plain }), "ambiguous");
+    assert.equal(problem({ buckets: ["b-*"], publicUrlBase: plain }), "ambiguous");
+    assert.equal(problem({ publicUrlBase: "https://cdn.test/{bucket}" }), null);
+    assert.equal(problem({ buckets: ["b"], publicUrlBase: "cdn.test" }), "invalid");
+  });
+
+  it("resolves through the connection that covers the bucket", () => {
+    const signer = createS3Signer(() => [
+      connection("one", { buckets: ["one"], publicUrlBase: plain }),
+      connection("private", { buckets: ["private"] }),
+      connection("many", { buckets: ["m-*"], publicUrlBase: "https://cdn.test/{bucket}" }),
+      connection("rest", { publicUrlBase: plain }),
+    ]);
+    assert.equal(signer.publicUrl?.({ bucket: "one", key: "a b.tif" }), `${plain}/a%20b.tif`);
+    assert.equal(signer.publicUrl?.({ bucket: "m-1", key: "k" }), "https://cdn.test/m-1/k");
+    assert.equal(signer.publicUrl?.({ bucket: "private", key: "k" }), null);
+    assert.equal(signer.publicUrl?.({ bucket: "other", key: "k" }), null);
+  });
+
+  it("reads an AWS-hosted public URL unsigned, and still signs the s3:// URI", async () => {
+    const keyed = connection("aws", {
+      buckets: ["maps"],
+      region: "us-west-2",
+      accessKeyId: "AKIAEXAMPLE",
+      secretAccessKey: "secret",
+      publicUrlBase: "https://maps.s3.us-west-2.amazonaws.com",
+    });
+    const publicUrl = `${keyed.publicUrlBase}/a%20b.tif`;
+    try {
+      registerS3UrlSigner(createS3Signer(() => [keyed]));
+      assert.equal(isCredentialedS3Url(publicUrl), false);
+      assert.equal(await resolveReadableUrl(publicUrl), publicUrl);
+      assert.equal(isCredentialedS3Url("s3://maps/a b.tif"), true);
+      assert.match(await resolveReadableUrl("s3://maps/a b.tif"), /X-Amz-Signature=/);
+
+      // A base with a path: that path is part of the parsed key.
+      const prefixed = { ...keyed, publicUrlBase: `${keyed.publicUrlBase}/public` };
+      registerS3UrlSigner(createS3Signer(() => [prefixed]));
+      const inside = `${prefixed.publicUrlBase}/a%20b.tif`;
+      assert.equal(await resolveReadableUrl(inside), inside);
+      // Outside the base, or in another connection's bucket, still signed.
+      for (const url of [publicUrl, `${prefixed.publicUrlBase}-not/a.tif`]) {
+        assert.match(await resolveReadableUrl(url), /X-Amz-Signature=/);
+      }
+      // {bucket} in the path matches the bucket's own name only.
+      const nested = { ...keyed, publicUrlBase: `${keyed.publicUrlBase}/{bucket}` };
+      registerS3UrlSigner(createS3Signer(() => [nested]));
+      const own = `${keyed.publicUrlBase}/maps/a.tif`;
+      assert.equal(await resolveReadableUrl(own), own);
+      assert.match(
+        await resolveReadableUrl(`${keyed.publicUrlBase}/private/a.tif`),
+        /X-Amz-Signature=/,
+      );
+      const template = { ...keyed, publicUrlBase: "https://{bucket}.s3.us-west-2.amazonaws.com" };
+      const other = { ...keyed, id: "other", buckets: ["private"], publicUrlBase: "" };
+      registerS3UrlSigner(createS3Signer(() => [template, other]));
+      assert.equal(await resolveReadableUrl(publicUrl), publicUrl);
+      assert.match(
+        await resolveReadableUrl("https://private.s3.us-west-2.amazonaws.com/a.tif"),
+        /X-Amz-Signature=/,
+      );
+
+      registerS3UrlSigner(createS3Signer(() => [{ ...keyed, publicUrlBase: "" }]));
+      assert.equal(isCredentialedS3Url(publicUrl), true);
+      assert.match(await resolveReadableUrl(publicUrl), /X-Amz-Signature=/);
+    } finally {
+      registerS3UrlSigner(null);
+    }
+  });
+
+  it("survives storage and a merge with another window's edit", () => {
+    const [stored] = normalizeS3Connections([{ id: "c", publicUrlBase: ` ${plain} ` }]);
+    assert.equal(stored.publicUrlBase, plain);
+    assert.equal(normalizeS3Connections([{ id: "c" }])[0].publicUrlBase, "");
+    const before = connection("c");
+    const merged = mergeEditedS3Connection({ ...before, name: "Renamed" }, before, {
+      ...before,
+      publicUrlBase: plain,
+    });
+    assert.equal(merged.name, "Renamed");
+    assert.equal(merged.publicUrlBase, plain);
+  });
+});
+
 describe("S3 signing region", () => {
   it("prefers an AWS URL region over a connection default", async () => {
     const regionalConnection = connection("regional", {
@@ -288,6 +391,68 @@ describe("S3 connection secrets", () => {
     const merged = mergeDesktopSettingsSecrets(publicSettings, secrets);
     assert.equal(merged.s3Connections[0].secretAccessKey, "secret");
     assert.equal(merged.s3Connections[0].sessionToken, "token");
+  });
+});
+
+describe("S3 ambient endpoint origin normalization", () => {
+  it("normalizes custom endpoints to canonical origins and deduplicates across paths", () => {
+    assert.equal(
+      normalizeS3EndpointOrigin("https://MinIO.Example.com:443/bucket-a/"),
+      "https://minio.example.com",
+    );
+    assert.equal(
+      normalizeS3EndpointOrigin("http://127.0.0.1:9000/bucket-b"),
+      "http://127.0.0.1:9000",
+    );
+    assert.equal(normalizeS3EndpointOrigin("minio.example.com/sub"), "https://minio.example.com");
+    assert.equal(normalizeS3EndpointOrigin("https://user:pass@minio.example.com"), null);
+    assert.equal(normalizeS3EndpointOrigin(""), null);
+
+    // Standard AWS S3 service endpoints require `s3` or `s3-*` as the FIRST
+    // label before `.amazonaws.com`; bucket-prefixed hosts must be treated as
+    // custom endpoints so ambient credentials are not sent without opt-in.
+    assert.equal(isCustomNonAwsS3Endpoint("https://s3.amazonaws.com"), false);
+    assert.equal(isCustomNonAwsS3Endpoint("https://s3.us-west-2.amazonaws.com"), false);
+    assert.equal(isCustomNonAwsS3Endpoint("https://s3.dualstack.eu-west-1.amazonaws.com"), false);
+    assert.equal(isCustomNonAwsS3Endpoint("https://s3-fips.us-east-1.amazonaws.com"), false);
+    assert.equal(
+      isCustomNonAwsS3Endpoint("https://s3-fips.dualstack.us-gov-west-1.amazonaws.com"),
+      false,
+    );
+    assert.equal(isCustomNonAwsS3Endpoint("https://s3-us-west-2.amazonaws.com"), false);
+    assert.equal(isCustomNonAwsS3Endpoint("https://s3.cn-north-1.amazonaws.com.cn"), false);
+    assert.equal(isCustomNonAwsS3Endpoint("https://attacker-bucket.s3.amazonaws.com"), true);
+    assert.equal(
+      isCustomNonAwsS3Endpoint("https://attacker-bucket.s3.us-east-1.amazonaws.com"),
+      true,
+    );
+    assert.equal(isCustomNonAwsS3Endpoint("https://s3-owned.s3.us-east-1.amazonaws.com"), true);
+    assert.equal(isCustomNonAwsS3Endpoint("https://s3-owned.amazonaws.com"), true);
+    assert.equal(isCustomNonAwsS3Endpoint("https://minio.example.com"), true);
+
+    const origins = optedInAmbientS3EndpointOrigins([
+      connection("a", {
+        source: "profile",
+        endpoint: "https://minio.example.com/bucket-a",
+        allowAmbientCustomEndpoint: true,
+      }),
+      connection("b", {
+        source: "environment",
+        endpoint: "https://MINIO.EXAMPLE.COM:443/bucket-b",
+        allowAmbientCustomEndpoint: true,
+      }),
+      connection("c", {
+        source: "keys",
+        endpoint: "https://keys-only.example.com",
+        allowAmbientCustomEndpoint: true,
+      }),
+      connection("d", {
+        source: "profile",
+        endpoint: "https://s3.us-west-2.amazonaws.com",
+        allowAmbientCustomEndpoint: true,
+      }),
+    ]);
+    assert.deepEqual([...origins], ["https://minio.example.com"]);
   });
 });
 

@@ -1,48 +1,24 @@
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
-  CHAT_HISTORY_LIMIT,
-  MAX_CHAT_STORAGE_BYTES,
-  MAX_CHAT_TEXT_LENGTH,
-  MAX_COMMENTS_PER_SESSION,
-  MAX_REPLIES_PER_COMMENT,
+  CollabSessionController,
   MAX_SNAPSHOT_BYTES,
-  MIN_COMMENT_INTERVAL_MS,
-  MIN_CHAT_INTERVAL_MS,
-  authorizeHostAction,
-  authorizeSnapshot,
-  RELAY_SNAPSHOT_ORIGIN,
-  shouldResyncRejectedSnapshot,
-  clearParticipantOverrides,
-  diffLockedLayers,
-  getParticipantKey,
+  SessionEngine,
+  isAllowedOrigin,
   isIdentityConfigured,
   normalizeMode,
-  participantCanEdit,
-  preserveStoredComments,
-  sanitizeCursor,
-  sanitizeDisplayName,
-  sanitizeColor,
-  sanitizeView,
-  setParticipantOverride,
-  toWireParticipant,
-  validateComment,
-  validateReply,
-  verifyIdentityToken,
-  isBoundedId,
-  type ClientMessage,
   type CollabChatMessage,
-  type CollabInvite,
+  type CollabHttpResponse,
+  type CollabPeerAdapter,
+  type CollabSessionStorage,
   type CollaborationMode,
-  type CollaborationRole,
-  type ParticipantIdentity,
-  type PresenceEntry,
   type ServerMessage,
   type SessionParticipant,
 } from "@geolibre/collab-core";
+import { MAX_DOC_BYTES } from "@geolibre/collab-core/crdt-relay";
 import { WebSocket, WebSocketServer } from "ws";
-import { SessionStore, type StoredSession } from "./store.js";
+import { SessionStore, type SessionMetadata } from "./store.js";
 
 const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const CODE_LENGTH = 8;
@@ -50,79 +26,63 @@ const CODE_LENGTH = 8;
 const MAX_SESSION_BODY_BYTES = 16_384;
 
 const DEFAULT_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
-const ENCODER = new TextEncoder();
 
 const MAX_RATE_LIMIT_KEYS = 10_000;
 const SWEEP_INTERVAL_MS = 60_000;
 
-function isAllowedOrigin(
-  originHeader: string | undefined,
-  envAllowed = process.env.ALLOWED_ORIGINS,
-): boolean {
-  if (!originHeader) return true;
-  const allowedList = envAllowed
-    ? envAllowed
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : [
-        "https://geolibre.app",
-        "https://web.geolibre.app",
-        "https://viewer.geolibre.app",
-        "https://studio.geolibre.app",
-        "https://collab.geolibre.app",
-        "http://localhost",
-        "http://127.0.0.1",
-        "tauri://localhost",
-      ];
+const MAX_PENDING_FRAMES = 64;
 
-  try {
-    const originUrl = new URL(originHeader);
-    const host = originUrl.hostname;
-    if (!envAllowed) {
-      if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".localhost")) return true;
-      const previewSuffix = ".geolibre-preview.pages.dev";
-      const previewLabel = host.endsWith(previewSuffix) ? host.slice(0, -previewSuffix.length) : "";
-      if (
-        originUrl.protocol === "https:" &&
-        !originUrl.port &&
-        previewLabel &&
-        !previewLabel.includes(".")
-      ) {
-        return true;
-      }
-    }
-    return allowedList.some((allowed) => {
-      if (allowed === "*") return true;
-      try {
-        const allowedUrl = new URL(allowed);
-        return originUrl.origin === allowedUrl.origin;
-      } catch {
-        return originHeader === allowed || host === allowed;
-      }
-    });
-  } catch {
-    return false;
+function rawDataByteLength(raw: WebSocket.RawData): number {
+  if (typeof raw === "string") return Buffer.byteLength(raw);
+  if (Buffer.isBuffer(raw)) return raw.byteLength;
+  if (Array.isArray(raw)) {
+    let total = 0;
+    for (const chunk of raw) total += chunk.byteLength;
+    return total;
   }
+  return raw.byteLength;
+}
+
+function rawDataToUint8Array(raw: WebSocket.RawData): Uint8Array {
+  if (Buffer.isBuffer(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (Array.isArray(raw)) {
+    const merged = Buffer.concat(raw);
+    return new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+  }
+  return new Uint8Array(raw);
 }
 
 interface Peer {
   socket: WebSocket;
   participant?: SessionParticipant;
   /**
-   * Tail of this peer's frame-handling chain. `handleMessage` became async when
-   * identity verification did (Web Crypto has no sync HMAC), and `ws` delivers
-   * frames without waiting, so frames are chained rather than started
-   * concurrently — otherwise a `snapshot` sent right behind a `join` could
-   * overtake it and be rejected with "Send a join message first".
+   * Tail of this peer's frame-handling chain. `ws` delivers frames without
+   * waiting, so frames are serialized per peer; otherwise a frame sent behind
+   * `join` could overtake async identity verification.
    */
   queue?: Promise<void>;
+  /** Number of frames currently queued or running for this peer. */
+  pendingFrames: number;
+  /** Aggregate bytes of frames currently queued or running for this peer. */
+  pendingBytes: number;
+  /** Unref'd timer closing sockets that never send a valid `join` in time. */
+  joinTimer?: NodeJS.Timeout;
+  /** Set when the relay closes this peer due to frame-queue overflow. */
+  overflowClosed?: boolean;
 }
 
 interface LiveSession {
   peers: Set<Peer>;
-  presence: Map<string, PresenceEntry>;
+  controller: CollabSessionController<Peer>;
   cleanup?: NodeJS.Timeout;
+  /** Scheduled idle-expiry epoch ms while empty; null while peers are connected. */
+  expiresAt: number | null;
+  /** Cached lightweight metadata so hot message paths do not re-query SQLite. */
+  meta?: SessionMetadata;
+  /** Cached bounded chat history while the session is live. */
+  chat?: CollabChatMessage[];
 }
 
 export interface RelayOptions {
@@ -130,8 +90,16 @@ export interface RelayOptions {
   host?: string;
   dbPath?: string;
   maxSnapshotBytes?: number;
+  /** Ceiling on a session's op-level document; `COLLAB_MAX_DOC_BYTES`. */
+  maxDocBytes?: number;
   idleTtlMs?: number;
   trustProxy?: boolean;
+  /**
+   * Number of trusted reverse-proxy hops in front of the relay when
+   * `trustProxy` is enabled (defaults to `1`, or `TRUST_PROXY_HOPS`).
+   * The client IP is read that many entries from the right of `X-Forwarded-For`.
+   */
+  trustProxyHops?: number;
   /**
    * HMAC-SHA256 secret shared with this deployment's identity issuer, normally
    * from `COLLAB_IDENTITY_SECRET`. Unset disables identity: `identityToken` is
@@ -139,6 +107,16 @@ export interface RelayOptions {
    * cannot be turned on.
    */
   identitySecret?: string;
+  /** Optional override for pre-join socket deadline in milliseconds. */
+  preJoinTimeoutMs?: number;
+  /** Optional override for pre-join frame byte limit. */
+  maxPreJoinFrameBytes?: number;
+  /** Optional override for per-peer pending frame byte cap. */
+  maxPendingFrameBytes?: number;
+  /** Optional override for max concurrent peers per session. */
+  maxPeersPerSession?: number;
+  /** Optional override for max invite tokens per session. */
+  maxInvitesPerSession?: number;
 }
 
 function positive(value: string | undefined, fallback: number): number {
@@ -155,18 +133,62 @@ function randomToken(): string {
   return randomBytes(24).toString("hex");
 }
 
-function send(peer: Peer, message: ServerMessage): void {
-  if (peer.socket.readyState === WebSocket.OPEN) peer.socket.send(JSON.stringify(message));
+function sendRaw(peer: Peer, payload: string): void {
+  if (peer.socket.readyState === WebSocket.OPEN) peer.socket.send(payload);
 }
 
-function json(response: import("node:http").ServerResponse, status: number, body: unknown): void {
+function sendBinaryRaw(peer: Peer, payload: Uint8Array): void {
+  if (peer.socket.readyState === WebSocket.OPEN) peer.socket.send(payload, { binary: true });
+}
+
+function send(peer: Peer, message: ServerMessage): void {
+  sendRaw(peer, JSON.stringify(message));
+}
+
+/** CORS headers for every HTTP response; matches the Worker's `CORS_HEADERS`. */
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+  "access-control-allow-headers": "Content-Type, Authorization",
+  "access-control-max-age": "86400",
+} as const;
+
+function json(
+  response: ServerResponse,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): void {
   response.writeHead(status, {
     "content-type": "application/json",
-    "access-control-allow-origin": "*",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "Content-Type",
+    ...CORS_HEADERS,
+    ...headers,
   });
   response.end(JSON.stringify(body));
+}
+
+function writeControllerResponse(response: ServerResponse, res: CollabHttpResponse): void {
+  const headers: Record<string, string> = {};
+  if (res.headers) {
+    for (const [key, value] of Object.entries(res.headers)) {
+      headers[key.toLowerCase()] = value;
+    }
+  }
+  if ("binary" in res) {
+    response.writeHead(res.status, {
+      "content-type": "application/octet-stream",
+      ...headers,
+      ...CORS_HEADERS,
+    });
+    response.end(Buffer.from(res.binary));
+    return;
+  }
+  if ("json" in res) {
+    json(response, res.status, res.json, headers);
+    return;
+  }
+  response.writeHead(res.status, { ...CORS_HEADERS, ...headers });
+  response.end();
 }
 
 export function createRelay(options: RelayOptions = {}): {
@@ -177,12 +199,26 @@ export function createRelay(options: RelayOptions = {}): {
   const dbPath = options.dbPath ?? process.env.COLLAB_DB_PATH ?? "./data/collab.sqlite";
   const maxSnapshotBytes =
     options.maxSnapshotBytes ?? positive(process.env.COLLAB_MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_BYTES);
+  const maxDocBytes =
+    options.maxDocBytes ?? positive(process.env.COLLAB_MAX_DOC_BYTES, MAX_DOC_BYTES);
   const idleTtlMs =
     options.idleTtlMs ?? positive(process.env.COLLAB_IDLE_TTL_MS, DEFAULT_IDLE_TTL_MS);
   const trustProxy =
     options.trustProxy ?? (process.env.TRUST_PROXY === "true" || process.env.TRUST_PROXY === "1");
+  const trustProxyHops = Math.max(
+    1,
+    Math.floor(options.trustProxyHops ?? positive(process.env.TRUST_PROXY_HOPS, 1)),
+  );
   const identitySecret = options.identitySecret ?? process.env.COLLAB_IDENTITY_SECRET;
   const identitySupported = isIdentityConfigured(identitySecret);
+  const engine = new SessionEngine({
+    maxSnapshotBytes,
+    preJoinTimeoutMs: options.preJoinTimeoutMs,
+    maxPreJoinFrameBytes: options.maxPreJoinFrameBytes,
+    maxPendingFrameBytes: options.maxPendingFrameBytes,
+    maxPeersPerSession: options.maxPeersPerSession,
+    maxInvitesPerSession: options.maxInvitesPerSession,
+  });
   const store = new SessionStore(dbPath);
   const sessions = new Map<string, LiveSession>();
   const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
@@ -212,7 +248,8 @@ export function createRelay(options: RelayOptions = {}): {
     record.count += 1;
     return true;
   }
-  const wss = new WebSocketServer({ noServer: true, maxPayload: maxSnapshotBytes + 64_000 });
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: engine.maxPostJoinFrameBytes() });
 
   const sweep = (): void => store.deleteStaleBefore(Date.now() - idleTtlMs, sessions.keys());
   sweep();
@@ -234,43 +271,168 @@ export function createRelay(options: RelayOptions = {}): {
   }, 30_000);
   heartbeat.unref();
 
-  function live(id: string): LiveSession {
+  function createStorageAdapter(
+    id: string,
+    getLiveSession: () => LiveSession | undefined,
+  ): CollabSessionStorage {
+    return {
+      loadMetadata: () => {
+        const liveSession = getLiveSession();
+        if (liveSession?.meta) {
+          return { sessionId: id, ...liveSession.meta };
+        }
+        const loaded = store.getMetadata(id);
+        if (!loaded) return null;
+        if (liveSession) liveSession.meta = loaded;
+        return { sessionId: id, ...loaded };
+      },
+      getHostToken: () => getLiveSession()?.meta?.hostToken ?? store.getHostToken(id),
+      saveMode: (mode, updatedAt) => {
+        store.saveMode(id, mode);
+        const meta = getLiveSession()?.meta;
+        if (meta) {
+          meta.mode = mode;
+          meta.updatedAt = updatedAt;
+        }
+      },
+      saveRev: (rev, updatedAt) => {
+        store.saveRev(id, rev);
+        const meta = getLiveSession()?.meta;
+        if (meta) {
+          meta.rev = rev;
+          meta.updatedAt = updatedAt;
+        }
+      },
+      saveSessionConfig: (requireIdentity, updatedAt) => {
+        store.saveSessionConfig(id, requireIdentity);
+        const meta = getLiveSession()?.meta;
+        if (meta) {
+          meta.requireIdentity = requireIdentity;
+          meta.updatedAt = updatedAt;
+        }
+      },
+      saveLayerLocks: (lockedLayerIds, updatedAt) => {
+        store.saveLayerLocks(id, lockedLayerIds);
+        const meta = getLiveSession()?.meta;
+        if (meta) {
+          meta.lockedLayerIds = lockedLayerIds;
+          meta.updatedAt = updatedAt;
+        }
+      },
+      loadChat: () => {
+        const liveSession = getLiveSession();
+        if (liveSession?.chat) return liveSession.chat;
+        const loaded = store.getChat(id);
+        if (liveSession) liveSession.chat = loaded;
+        return loaded;
+      },
+      saveChat: (history, _serialized, updatedAt) => {
+        store.saveChat(id, history);
+        const liveSession = getLiveSession();
+        if (liveSession) {
+          liveSession.chat = history;
+          if (liveSession.meta) liveSession.meta.updatedAt = updatedAt;
+        }
+      },
+      getInvites: () => store.getInvites(id),
+      saveInvite: (invite) => store.saveInvite(id, invite),
+      claimInvite: (token) => {
+        if (!store.atomicClaimInvite(id, token)) return null;
+        return store.getInvites(id).find((i) => i.token === token) ?? null;
+      },
+      revokeInvite: (token) => store.revokeInvite(id, token),
+      pruneInactiveInvites: () => store.pruneInactiveInvites(id),
+      getDurableOverride: (key) => store.getDurableOverride(id, key),
+      saveDurableOverride: (key, canEdit) => store.saveDurableOverride(id, key, canEdit),
+      clearDurableOverrides: () => store.clearDurableOverrides(id),
+      isBlockedKey: (key) => store.isBlockedKey(id, key),
+      blockKey: (key) => store.blockKey(id, key),
+      loadSessionLog: () => store.getSessionLog(id),
+      appendSessionLog: (entry) => store.appendSessionLog(id, entry),
+      clearSessionLog: () => store.clearSessionLog(id),
+      docStorage: () => store.docStorage(id),
+      hasStoredDoc: () => store.hasDoc(id),
+      loadLegacySnapshot: () => store.getLegacySnapshot(id),
+      onLegacySnapshotMigrated: () => store.clearSnapshot(id),
+      readDocStorageStats: () => store.getDocStorageStats(id),
+    };
+  }
+
+  function createPeerAdapter(getPeers: () => Set<Peer>): CollabPeerAdapter<Peer> {
+    return {
+      listPeers: () => getPeers(),
+      getParticipant: (peer) => peer.participant ?? null,
+      setParticipant: (peer, participant) => {
+        peer.participant = participant;
+      },
+      isConnected: (peer) =>
+        getPeers().has(peer) && !peer.overflowClosed && peer.socket.readyState === WebSocket.OPEN,
+      sendText: (peer, payload) => sendRaw(peer, payload),
+      sendBinary: (peer, payload) => sendBinaryRaw(peer, payload),
+      close: (peer, code, reason) => peer.socket.close(code, reason),
+      countPeersForJoinCapacity: (peer) => {
+        const peers = getPeers();
+        return peers.has(peer) ? peers.size - 1 : peers.size;
+      },
+      onPeerJoined: (peer) => {
+        if (peer.joinTimer) {
+          clearTimeout(peer.joinTimer);
+          peer.joinTimer = undefined;
+        }
+      },
+    };
+  }
+
+  function createController(
+    id: string,
+    getLiveSession: () => LiveSession | undefined,
+  ): CollabSessionController<Peer> {
+    const emptyPeers = new Set<Peer>();
+    return new CollabSessionController<Peer>({
+      engine,
+      storage: createStorageAdapter(id, getLiveSession),
+      peers: createPeerAdapter(() => getLiveSession()?.peers ?? emptyPeers),
+      maxDocBytes,
+      identitySecret,
+      generateId: () => randomUUID(),
+    });
+  }
+
+  function live(id: string, meta?: SessionMetadata): LiveSession {
     let session = sessions.get(id);
     if (!session) {
-      session = { peers: new Set(), presence: new Map() };
-      sessions.set(id, session);
+      const created: LiveSession = {
+        peers: new Set(),
+        controller: undefined as unknown as CollabSessionController<Peer>,
+        expiresAt: null,
+        ...(meta ? { meta } : {}),
+      };
+      created.controller = createController(id, () => created);
+      sessions.set(id, created);
+      session = created;
+    } else if (meta && !session.meta) {
+      session.meta = meta;
     }
     if (session.cleanup) {
       clearTimeout(session.cleanup);
       session.cleanup = undefined;
     }
+    session.expiresAt = null;
     return session;
   }
 
-  function participants(session: LiveSession): SessionParticipant[] {
-    return [...session.peers].flatMap((peer) => (peer.participant ? [peer.participant] : []));
-  }
-
-  function broadcast(session: LiveSession, message: ServerMessage, except?: Peer): void {
-    for (const peer of session.peers) if (peer !== except) send(peer, message);
-  }
-
-  function broadcastParticipants(session: LiveSession, except?: Peer): void {
-    broadcast(
-      session,
-      {
-        type: "participants",
-        participants: participants(session).map(toWireParticipant),
-      },
-      except,
-    );
-  }
-
   function closePeer(id: string, session: LiveSession, peer: Peer): void {
+    if (peer.joinTimer) {
+      clearTimeout(peer.joinTimer);
+      peer.joinTimer = undefined;
+    }
     if (!session.peers.delete(peer)) return;
-    if (peer.participant) session.presence.delete(peer.participant.clientId);
-    broadcastParticipants(session);
+    void session.controller.handlePeerDisconnect(peer).catch(() => {});
     if (session.peers.size === 0) {
+      session.controller.reset(true);
+      session.meta = undefined;
+      session.chat = undefined;
+      session.expiresAt = Date.now() + idleTtlMs;
       session.cleanup = setTimeout(() => {
         if (session.peers.size !== 0) return;
         sessions.delete(id);
@@ -280,566 +442,47 @@ export function createRelay(options: RelayOptions = {}): {
     }
   }
 
-  async function handleMessage(
-    id: string,
-    session: LiveSession,
-    peer: Peer,
-    raw: WebSocket.RawData,
-  ): Promise<void> {
-    const text = raw.toString();
-    let message: ClientMessage;
+  function parseRequestUrl(rawUrl: string | undefined): URL | null {
     try {
-      const parsed: unknown = JSON.parse(text);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("not an object");
-      }
-      message = parsed as ClientMessage;
+      return new URL(rawUrl ?? "/", "http://localhost");
     } catch {
-      send(peer, { type: "error", code: "bad-message", message: "Malformed JSON." });
-      return;
-    }
-
-    if (message.type === "presence" && peer.participant) {
-      const cursor = sanitizeCursor(message.cursor);
-      const view = sanitizeView(message.view);
-      const clientId = peer.participant.clientId;
-      session.presence.set(clientId, { cursor, view });
-      broadcast(session, { type: "presence", clientId, cursor, view }, peer);
-      return;
-    }
-
-    const persisted = store.get(id);
-    if (!persisted) {
-      peer.socket.close(1008, "Unknown session");
-      return;
-    }
-
-    if (message.type === "join") {
-      if (peer.participant) return;
-      let role: CollaborationRole =
-        message.hostToken && persisted.hostToken && message.hostToken === persisted.hostToken
-          ? "host"
-          : "guest";
-
-      let inviteToken: string | undefined = undefined;
-      let matchedInvite: CollabInvite | undefined = undefined;
-      if (role === "guest" && message.inviteToken && typeof message.inviteToken === "string") {
-        const invites = store.getInvites(id);
-        const inv = invites.find((i) => i.token === message.inviteToken && !i.revoked);
-        if (inv && (!inv.maxUses || inv.useCount < inv.maxUses)) {
-          inviteToken = inv.token;
-          matchedInvite = inv;
-        }
-      }
-
-      // Signature-checked against the configured issuer secret, so `identity`
-      // is only ever non-null for a credential this deployment actually minted.
-      // With no secret configured it is null for every token, making every
-      // joiner anonymous rather than trusting self-reported claims.
-      const identity: ParticipantIdentity | null = await verifyIdentityToken(
-        message.identityToken,
-        identitySecret,
-      );
-
-      if (persisted.requireIdentity && !identity && role !== "host") {
-        send(peer, {
-          type: "error",
-          code: "identity-required",
-          message: "Sign-in required to join this session.",
-        });
-        return;
-      }
-
-      const socketClientId = randomUUID();
-      const joiningParticipant: SessionParticipant = {
-        clientId: socketClientId,
-        displayName: identity ? identity.username : sanitizeDisplayName(message.displayName),
-        color: sanitizeColor(message.color),
-        role,
-        identity,
-        inviteToken,
-      };
-      const participantKey = getParticipantKey(joiningParticipant);
-
-      if (store.isBlockedKey(id, participantKey)) {
-        send(peer, {
-          type: "error",
-          code: "forbidden",
-          message: "You have been blocked from this session by the host.",
-        });
-        return;
-      }
-
-      const durableOverride = store.getDurableOverride(id, participantKey);
-      let initialOverride: boolean | undefined = undefined;
-      if (durableOverride !== undefined) {
-        initialOverride = durableOverride;
-      } else if (matchedInvite) {
-        initialOverride = matchedInvite.role === "co-edit";
-      }
-
-      if (matchedInvite) {
-        // Use an atomic SQL UPDATE to close the TOCTOU window: the initial
-        // maxUses check (line 312) happened before `await verifyIdentityToken`,
-        // and another join could have consumed the invite in the meantime.
-        if (!store.atomicClaimInvite(id, matchedInvite.token)) {
-          // Invite was consumed or revoked between the initial check and now.
-          matchedInvite = undefined;
-          inviteToken = undefined;
-        }
-      }
-
-      peer.participant = {
-        clientId: socketClientId,
-        displayName: identity ? identity.username : sanitizeDisplayName(message.displayName),
-        color: sanitizeColor(message.color),
-        role,
-        ...(initialOverride !== undefined ? { editOverride: initialOverride } : {}),
-        identity,
-        inviteToken,
-      };
-
-      const welcomeInvites = role === "host" ? store.getInvites(id) : undefined;
-
-      send(peer, {
-        type: "welcome",
-        clientId: peer.participant.clientId,
-        role,
-        mode: persisted.mode,
-        participants: participants(session).map(toWireParticipant),
-        snapshot: persisted.snapshot,
-        presence: Object.fromEntries(session.presence),
-        chat: persisted.chat,
-        rev: persisted.rev,
-        requireIdentity: persisted.requireIdentity,
-        identitySupported,
-        lockedLayerIds: persisted.lockedLayerIds,
-        ...(welcomeInvites ? { invites: welcomeInvites } : {}),
-      });
-      broadcastParticipants(session, peer);
-      return;
-    }
-
-    const participant = peer.participant;
-    if (!participant) {
-      send(peer, {
-        type: "error",
-        code: "bad-message",
-        message: "Send a join message first.",
-      });
-      return;
-    }
-
-    if (message.type === "snapshot") {
-      const authorization = authorizeSnapshot(
-        participant,
-        persisted.mode,
-        ENCODER.encode(text).length,
-        maxSnapshotBytes,
-        persisted.snapshot,
-        message.project,
-        persisted.lockedLayerIds,
-      );
-      if (!authorization.ok) {
-        send(peer, {
-          type: "error",
-          code: authorization.code,
-          message: authorization.message,
-        });
-        if (shouldResyncRejectedSnapshot(authorization) && persisted.snapshot) {
-          send(peer, {
-            type: "snapshot",
-            project: persisted.snapshot,
-            origin: RELAY_SNAPSHOT_ORIGIN,
-            rev: persisted.rev ?? 0,
-          });
-        }
-        return;
-      }
-      const project = preserveStoredComments(message.project ?? null, persisted.snapshot);
-      const nextRev = (persisted.rev ?? 0) + 1;
-      store.saveSnapshot(id, project, nextRev);
-      persisted.rev = nextRev;
-      broadcast(
-        session,
-        { type: "snapshot", project, origin: participant.clientId, rev: nextRev },
-        peer,
-      );
-      return;
-    }
-
-    if (message.type === "presence") return;
-
-    if (message.type === "set-mode") {
-      const authorization = authorizeHostAction(participant, "session mode");
-      if (authorization) {
-        send(peer, { type: "error", code: "forbidden", message: authorization });
-        return;
-      }
-      const mode = normalizeMode(message.mode);
-      store.saveMode(id, mode);
-      const list = participants(session);
-      if (clearParticipantOverrides(list)) broadcastParticipants(session);
-      // Also clear persisted durable overrides so disconnected participants
-      // don't reconnect with a stale override that contradicts the new mode.
-      store.clearDurableOverrides(id);
-      broadcast(session, { type: "mode", mode });
-      return;
-    }
-
-    if (message.type === "set-participant-mode") {
-      const authorization = authorizeHostAction(participant, "participant permissions");
-      if (authorization) {
-        send(peer, { type: "error", code: "forbidden", message: authorization });
-        return;
-      }
-      if (
-        typeof message.clientId === "string" &&
-        setParticipantOverride(
-          participant,
-          participants(session),
-          message.clientId,
-          message.canEdit,
-        )
-      ) {
-        const targetPeer = [...session.peers].find(
-          (p) => p.participant?.clientId === message.clientId,
-        );
-        if (targetPeer?.participant) {
-          const targetKey = getParticipantKey(targetPeer.participant);
-          store.saveDurableOverride(id, targetKey, targetPeer.participant.editOverride);
-        }
-        broadcastParticipants(session);
-      }
-      return;
-    }
-
-    if (message.type === "mint-invite") {
-      const authorization = authorizeHostAction(participant, "session invites");
-      if (authorization) {
-        send(peer, { type: "error", code: "forbidden", message: authorization });
-        return;
-      }
-      const role: CollaborationMode = message.role === "view-only" ? "view-only" : "co-edit";
-      const token = randomUUID();
-      const maxUses =
-        Number.isSafeInteger(message.maxUses) && (message.maxUses as number) > 0
-          ? (message.maxUses as number)
-          : undefined;
-      const invite: CollabInvite = {
-        token,
-        role,
-        createdAt: Date.now(),
-        ...(maxUses !== undefined ? { maxUses } : {}),
-        useCount: 0,
-        revoked: false,
-      };
-      store.saveInvite(id, invite);
-      for (const p of session.peers) {
-        if (p.participant?.role === "host") {
-          send(p, { type: "invite-created", invite });
-        }
-      }
-      return;
-    }
-
-    if (message.type === "revoke-invite") {
-      const authorization = authorizeHostAction(participant, "session invites");
-      if (authorization) {
-        send(peer, { type: "error", code: "forbidden", message: authorization });
-        return;
-      }
-      if (typeof message.token === "string") {
-        store.revokeInvite(id, message.token);
-        for (const p of session.peers) {
-          if (p.participant?.role === "host") {
-            send(p, { type: "invite-revoked", token: message.token });
-          }
-        }
-      }
-      return;
-    }
-
-    if (message.type === "set-session-config") {
-      const authorization = authorizeHostAction(participant, "session settings");
-      if (authorization) {
-        send(peer, { type: "error", code: "forbidden", message: authorization });
-        return;
-      }
-      if (message.requireIdentity !== undefined) {
-        const req = message.requireIdentity === true;
-        // Refuse to arm a gate no one could pass: without an issuer, every
-        // joiner is anonymous, so turning this on would strand the host's own
-        // session with no way to undo it from a second client.
-        if (req && !identitySupported) {
-          send(peer, {
-            type: "error",
-            code: "identity-unavailable",
-            message: "This relay has no sign-in provider configured.",
-          });
-          return;
-        }
-        store.saveSessionConfig(id, req);
-        broadcast(session, { type: "session-config", requireIdentity: req });
-      }
-      return;
-    }
-
-    if (message.type === "set-layer-locks") {
-      const authorization = authorizeHostAction(participant, "layer locks");
-      if (authorization) {
-        send(peer, { type: "error", code: "forbidden", message: authorization });
-        return;
-      }
-      const lockedLayerIds = Array.isArray(message.lockedLayerIds)
-        ? message.lockedLayerIds.filter((item: unknown): item is string => typeof item === "string")
-        : [];
-      store.saveLayerLocks(id, lockedLayerIds);
-      broadcast(session, { type: "layer-locks", lockedLayerIds });
-      return;
-    }
-
-    if (message.type === "kick-participant") {
-      const authorization = authorizeHostAction(participant, "participant moderation");
-      if (authorization) {
-        send(peer, { type: "error", code: "forbidden", message: authorization });
-        return;
-      }
-      if (typeof message.clientId !== "string") return;
-      const targetPeer = [...session.peers].find(
-        (p) => p.participant?.clientId === message.clientId,
-      );
-      if (!targetPeer || targetPeer.participant?.role === "host") return;
-
-      send(targetPeer, {
-        type: "kicked",
-        reason: message.reason ?? "Kicked by session host.",
-      });
-      targetPeer.socket.close(4000, "Kicked by host");
-      return;
-    }
-
-    if (message.type === "block-participant") {
-      const authorization = authorizeHostAction(participant, "participant moderation");
-      if (authorization) {
-        send(peer, { type: "error", code: "forbidden", message: authorization });
-        return;
-      }
-      if (typeof message.clientId !== "string") return;
-      const targetPeer = [...session.peers].find(
-        (p) => p.participant?.clientId === message.clientId,
-      );
-      if (!targetPeer || !targetPeer.participant || targetPeer.participant.role === "host") return;
-
-      const targetKey = getParticipantKey(targetPeer.participant);
-      store.blockKey(id, targetKey);
-
-      send(targetPeer, {
-        type: "kicked",
-        reason: message.reason ?? "Blocked by session host.",
-      });
-      targetPeer.socket.close(4001, "Blocked by host");
-      return;
-    }
-
-    if (message.type === "chat") {
-      const chatText =
-        typeof message.text === "string" ? message.text.trim().slice(0, MAX_CHAT_TEXT_LENGTH) : "";
-      if (!chatText) return;
-      const now = Date.now();
-      if (
-        participant.lastChatTs !== undefined &&
-        now - participant.lastChatTs < MIN_CHAT_INTERVAL_MS
-      )
-        return;
-      participant.lastChatTs = now;
-      const chatMessage: CollabChatMessage = {
-        id: randomUUID(),
-        clientId: participant.clientId,
-        displayName: participant.displayName,
-        color: participant.color,
-        text: chatText,
-        coordinate: sanitizeCursor(message.coordinate),
-        ts: now,
-      };
-      let chat = [...persisted.chat, chatMessage].slice(-CHAT_HISTORY_LIMIT);
-      while (
-        chat.length > 1 &&
-        ENCODER.encode(JSON.stringify(chat)).length > MAX_CHAT_STORAGE_BYTES
-      )
-        chat = chat.slice(1);
-      store.saveChat(id, chat);
-      broadcast(session, { type: "chat", message: chatMessage });
-      return;
-    }
-
-    if (message.type === "comment-mutation") {
-      // Shape is validated before the permission check, matching the Worker
-      // (workers/collab/src/session.ts). Checking permission first made a
-      // malformed frame from a view-only guest answer `forbidden` here and
-      // `bad-message` there -- an observable difference between two relays this
-      // package exists to keep in lockstep.
-      const action = message.action;
-      if (!action || typeof action !== "object") {
-        send(peer, {
-          type: "error",
-          code: "bad-message",
-          message: "Missing or invalid comment-mutation action.",
-        });
-        return;
-      }
-      let sanitized: typeof action;
-      if (action.type === "add") {
-        const comment = validateComment(action.comment);
-        if (!comment) {
-          send(peer, { type: "error", code: "bad-message", message: "Invalid comment payload." });
-          return;
-        }
-        sanitized = { type: "add", comment };
-      } else if (action.type === "reply") {
-        const reply = validateReply(action.reply);
-        if (!isBoundedId(action.commentId) || !reply) {
-          send(peer, { type: "error", code: "bad-message", message: "Invalid reply payload." });
-          return;
-        }
-        sanitized = { type: "reply", commentId: action.commentId, reply };
-      } else if (action.type === "toggle-resolve" || action.type === "delete") {
-        if (!isBoundedId(action.commentId)) {
-          send(peer, { type: "error", code: "bad-message", message: "Invalid comment target." });
-          return;
-        }
-        sanitized =
-          action.type === "delete"
-            ? { type: "delete", commentId: action.commentId }
-            : {
-                type: "toggle-resolve",
-                commentId: action.commentId,
-                ...(action.resolved !== undefined ? { resolved: action.resolved === true } : {}),
-              };
-      } else {
-        send(peer, {
-          type: "error",
-          code: "bad-message",
-          message: "Unsupported comment-mutation action type.",
-        });
-        return;
-      }
-      if (!participantCanEdit(participant, persisted.mode)) {
-        send(peer, {
-          type: "error",
-          code: "forbidden",
-          message: "You are in view-only mode and cannot comment.",
-        });
-        return;
-      }
-      const now = Date.now();
-      if (
-        participant.lastCommentTs !== undefined &&
-        now - participant.lastCommentTs < MIN_COMMENT_INTERVAL_MS
-      )
-        return;
-      participant.lastCommentTs = now;
-      const project =
-        persisted.snapshot &&
-        typeof persisted.snapshot === "object" &&
-        !Array.isArray(persisted.snapshot)
-          ? { ...(persisted.snapshot as Record<string, unknown>) }
-          : {};
-      // Non-object entries are filtered out, not just checked for array-ness.
-      // Snapshot content is opaque and unvalidated, so a client can plant `null`
-      // into project.comments with an ordinary snapshot frame; every `.id` read
-      // below would then throw and leave commenting permanently broken for that
-      // session. The Worker tolerates the same corrupt data, so this is parity
-      // as well as robustness.
-      const comments = (Array.isArray(project.comments) ? project.comments : []).filter(
-        (entry): entry is Record<string, unknown> => !!entry && typeof entry === "object",
-      );
-      if (sanitized.type === "add") {
-        const comment = sanitized.comment as Record<string, unknown>;
-        if (
-          !comments.some((existing) => existing.id === comment.id) &&
-          comments.length >= MAX_COMMENTS_PER_SESSION
-        ) {
-          send(peer, {
-            type: "error",
-            code: "bad-message",
-            message: "Comment limit reached for this session.",
-          });
-          return;
-        }
-        project.comments = comments.some((existing) => existing.id === comment.id)
-          ? comments
-          : [...comments, comment];
-      } else if (sanitized.type === "reply") {
-        const target = comments.find((comment) => comment.id === sanitized.commentId);
-        if (!target) {
-          send(peer, { type: "error", code: "bad-message", message: "Invalid reply target." });
-          return;
-        }
-        const replies = (Array.isArray(target.replies) ? target.replies : []).filter(
-          (entry): entry is Record<string, unknown> => !!entry && typeof entry === "object",
-        );
-        if (replies.length >= MAX_REPLIES_PER_COMMENT) {
-          send(peer, {
-            type: "error",
-            code: "bad-message",
-            message: "Reply limit reached for this comment.",
-          });
-          return;
-        }
-        const reply = sanitized.reply as Record<string, unknown>;
-        project.comments = comments.map((comment) =>
-          comment.id !== sanitized.commentId || replies.some((existing) => existing.id === reply.id)
-            ? comment
-            : { ...comment, replies: [...replies, reply] },
-        );
-      } else if (sanitized.type === "toggle-resolve") {
-        project.comments = comments.map((comment) =>
-          comment.id === sanitized.commentId
-            ? {
-                ...comment,
-                resolved: sanitized.resolved !== undefined ? sanitized.resolved : !comment.resolved,
-              }
-            : comment,
-        );
-      } else {
-        project.comments = comments.filter((comment) => comment.id !== sanitized.commentId);
-      }
-      // The Worker bounds the mutated project the same way before persisting it
-      // (workers/collab/src/session.ts). Without this the per-comment caps still
-      // permit a worst case orders of magnitude past the snapshot ceiling, so
-      // the Node relay would store and broadcast a project the Worker would have
-      // refused.
-      if (ENCODER.encode(JSON.stringify(project)).length > maxSnapshotBytes) {
-        send(peer, {
-          type: "error",
-          code: "bad-message",
-          message: "Project is too large to store this comment.",
-        });
-        return;
-      }
-      store.saveProjectState(id, project);
-      broadcast(session, { type: "comment-mutation", action: sanitized }, peer);
+      return null;
     }
   }
 
   const server = createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://localhost");
-    if (request.method === "OPTIONS") return json(response, 204, null);
+    const url = parseRequestUrl(request.url);
+    if (!url) return json(response, 400, { error: "Bad request URL" });
+    if (request.method === "OPTIONS") {
+      response.writeHead(204, CORS_HEADERS);
+      response.end();
+      return;
+    }
     if ((url.pathname === "/" || url.pathname === "/health") && request.method === "GET")
-      // `identitySupported` lets the client hide the "require a signed-in
-      // account" option before it ever tries to create a session.
       return json(response, 200, { ok: true, service: "geolibre-collab", identitySupported });
+
     if (url.pathname === "/sessions" && request.method === "POST") {
       const origin = request.headers["origin"] ?? request.headers["referer"];
-      if (!isAllowedOrigin(origin)) {
+      if (!isAllowedOrigin(origin, process.env.ALLOWED_ORIGINS)) {
         return json(response, 403, { error: "Forbidden origin" });
       }
 
       const rawXff = trustProxy
         ? (request.headers["x-forwarded-for"] as string | undefined)
         : undefined;
-      const clientIp = rawXff?.split(",")[0].trim() || request.socket.remoteAddress || "unknown";
+      // Read the entry `trustProxyHops` from the right: the one appended by the
+      // nearest trusted proxy. When fewer entries are present, fall back to the
+      // socket address rather than trusting a leftmost, client-spoofable value.
+      const xffParts = rawXff
+        ?.split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const clientIp =
+        (xffParts && xffParts.length >= trustProxyHops
+          ? xffParts[xffParts.length - trustProxyHops]
+          : undefined) ||
+        request.socket.remoteAddress ||
+        "unknown";
       if (!checkRateLimit(clientIp, 10, 60_000)) {
         return json(response, 429, { error: "Too many session creation requests" });
       }
@@ -915,6 +558,82 @@ export function createRelay(options: RelayOptions = {}): {
       });
       return;
     }
+
+    const logMatch = url.pathname.match(/^\/sessions\/([^/]+)\/log$/);
+    if (logMatch && (request.method === "GET" || request.method === "DELETE")) {
+      const sessionId = logMatch[1];
+      const liveSession = sessions.get(sessionId);
+      const controller =
+        liveSession?.controller ?? createController(sessionId, () => sessions.get(sessionId));
+      const action =
+        request.method === "DELETE"
+          ? controller.handleDeleteLog(request.headers.authorization)
+          : controller.handleGetLog(request.headers.authorization);
+      void action.then(
+        (res) => writeControllerResponse(response, res),
+        () => {
+          if (!response.headersSent)
+            json(response, 500, { error: "Could not access session log." });
+        },
+      );
+      return;
+    }
+
+    const snapshotMatch = url.pathname.match(/^\/sessions\/([^/]+)\/snapshot$/);
+    if (snapshotMatch && request.method === "GET") {
+      const sessionId = snapshotMatch[1];
+      const liveSession = sessions.get(sessionId);
+      const controller =
+        liveSession?.controller ?? createController(sessionId, () => sessions.get(sessionId));
+      const shouldCompact =
+        url.searchParams.get("checkpoint") === "1" || url.searchParams.get("compact") === "1";
+      const wantsBinary =
+        url.searchParams.get("format") === "binary" ||
+        (request.headers.accept ?? "").includes("application/octet-stream");
+      void controller
+        .handleGetSnapshot(request.headers.authorization, {
+          wantsBinary,
+          shouldCompact,
+          fallbackSessionId: sessionId,
+          ephemeral: !liveSession?.controller.hasLiveDoc,
+        })
+        .then(
+          (res) => writeControllerResponse(response, res),
+          () => {
+            if (!response.headersSent) {
+              json(response, 500, { error: "Could not read or compact session snapshot." });
+            }
+          },
+        );
+      return;
+    }
+
+    const statsMatch = url.pathname.match(/^\/sessions\/([^/]+)\/stats$/);
+    if (statsMatch && request.method === "GET") {
+      const sessionId = statsMatch[1];
+      const liveSession = sessions.get(sessionId);
+      const controller =
+        liveSession?.controller ?? createController(sessionId, () => sessions.get(sessionId));
+      void controller
+        .handleGetStats(request.headers.authorization, {
+          fallbackSessionId: sessionId,
+          expiresAt: null,
+          resolveExpiresAt: (meta) =>
+            liveSession && liveSession.peers.size > 0
+              ? null
+              : (liveSession?.expiresAt ?? (meta.updatedAt ?? Date.now()) + idleTtlMs),
+        })
+        .then(
+          (res) => writeControllerResponse(response, res),
+          () => {
+            if (!response.headersSent) {
+              json(response, 500, { error: "Could not read session stats." });
+            }
+          },
+        );
+      return;
+    }
+
     json(response, 404, { error: "Not found" });
   });
 
@@ -924,40 +643,107 @@ export function createRelay(options: RelayOptions = {}): {
     // path, so it takes whatever port scanners and stray health checks send,
     // and the reject branch below writes to the socket and destroys it.
     socket.on("error", () => socket.destroy());
-    const url = new URL(request.url ?? "/", "http://localhost");
+    const url = parseRequestUrl(request.url);
+    if (!url) {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     const match = url.pathname.match(/^\/sessions\/([^/]+)\/ws$/);
-    if (request.method !== "GET" || !match || !store.get(match[1])) {
+    const id = match?.[1];
+    const cachedMeta = id ? sessions.get(id)?.meta : undefined;
+    const meta = id ? (cachedMeta ?? store.getMetadata(id)) : null;
+    if (request.method !== "GET" || !id || !meta) {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
-    const id = match[1];
+    const existingSession = sessions.get(id);
+    if (existingSession && !engine.checkPeerCapacity(existingSession.peers.size).ok) {
+      socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     wss.handleUpgrade(request, socket, head, (websocket: WebSocket) => {
-      const session = live(id);
-      const peer: Peer = { socket: websocket };
+      const session = live(id, meta);
+      if (!engine.checkPeerCapacity(session.peers.size).ok) {
+        websocket.close(1013, "Session is full");
+        return;
+      }
+      const peer: Peer = { socket: websocket, pendingFrames: 0, pendingBytes: 0 };
+      peer.joinTimer = setTimeout(() => {
+        if (peer.participant) return;
+        send(peer, {
+          type: "error",
+          code: "bad-message",
+          message: "Join timed out.",
+        });
+        peer.socket.close(4008, "Join timeout");
+      }, engine.preJoinTimeoutMs);
+      peer.joinTimer.unref();
       session.peers.add(peer);
       alive.add(websocket);
       websocket.on("pong", () => alive.add(websocket));
       websocket.on("message", (raw: WebSocket.RawData, isBinary: boolean) => {
-        if (isBinary) {
+        const frameBytes = rawDataByteLength(raw);
+        // Capture joined state at receive time so a client cannot bypass the
+        // pre-join byte cap by pipelining an oversized frame behind `join`
+        // before `join` resolves.
+        const joinedAtReceive = peer.participant !== undefined;
+        const sizeCheck = engine.checkFrameSize(frameBytes, joinedAtReceive);
+        if (!sizeCheck.ok) {
+          send(peer, sizeCheck.error);
+          return;
+        }
+        if (
+          !engine.canAcceptPendingFrame(
+            peer.pendingFrames,
+            peer.pendingBytes,
+            frameBytes,
+            MAX_PENDING_FRAMES,
+          )
+        ) {
+          peer.overflowClosed = true;
           send(peer, {
             type: "error",
             code: "bad-message",
-            message: "Binary frames are not supported.",
+            message: "Too many queued messages; reconnecting.",
           });
+          peer.socket.close(1008, "Too many queued messages");
           return;
         }
+        peer.pendingFrames += 1;
+        peer.pendingBytes += frameBytes;
         // Defence in depth: a throw (or rejection) here would otherwise be an
         // uncaught exception that stops the whole relay. No single session's
         // frame should be able to do that to the others.
         peer.queue = (peer.queue ?? Promise.resolve())
-          .then(() => handleMessage(id, session, peer, raw))
+          .then(() => {
+            if (peer.overflowClosed || !session.peers.has(peer)) return;
+            if (isBinary) {
+              return session.controller.handleBinaryMessage(
+                peer,
+                rawDataToUint8Array(raw),
+                joinedAtReceive,
+              );
+            }
+            return session.controller.handleTextMessage(
+              peer,
+              raw.toString(),
+              frameBytes,
+              joinedAtReceive,
+            );
+          })
           .catch(() => {
             send(peer, {
               type: "error",
               code: "bad-message",
               message: "Could not handle message.",
             });
+          })
+          .finally(() => {
+            peer.pendingFrames = Math.max(0, peer.pendingFrames - 1);
+            peer.pendingBytes = Math.max(0, peer.pendingBytes - frameBytes);
           });
       });
       websocket.on("close", () => closePeer(id, session, peer));
@@ -975,6 +761,10 @@ export function createRelay(options: RelayOptions = {}): {
       for (const session of sessions.values()) {
         if (session.cleanup) clearTimeout(session.cleanup);
         for (const peer of session.peers) {
+          if (peer.joinTimer) {
+            clearTimeout(peer.joinTimer);
+            peer.joinTimer = undefined;
+          }
           peer.socket.close(1001, "Server shutting down");
           open.push(peer.socket);
         }
@@ -1006,7 +796,7 @@ if (isMain) {
   // Without these, `docker stop` (and a Kubernetes pod eviction) terminates the
   // process on the default SIGTERM action, so relay.close() never runs: peers
   // get a raw socket drop instead of a 1001 close, and the SQLite handle is not
-  // closed cleanly. Nothing outside the tests called close() before this.
+  // closed cleanly.
   let closing = false;
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.on(signal, () => {

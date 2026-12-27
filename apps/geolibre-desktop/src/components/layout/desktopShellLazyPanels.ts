@@ -1,6 +1,34 @@
 // Code-split panels and dialogs mounted by DesktopShell. Each is loaded on
-// first render and falls back to a no-op component if its chunk fails to load.
+// first render, with fallbacks that keep the shell usable if a chunk fails to load.
 import { lazy } from "react";
+import { deferredComponent } from "../common/deferred-component";
+import { OgcProcessesLoadError } from "../processing/OgcProcessesLoadError";
+
+// Alternate renderer hosts stay out of the MapLibre first view. Their own
+// engine adapters already lazy-load the heaviest SDK pieces; this boundary also
+// keeps the host-specific UI and glue out until a project selects that engine.
+// Not React.lazy: the map's error boundary offers Retry, which has to import
+// the chunk again.
+export const PrimaryMapboxCanvas = deferredComponent(() =>
+  import("./PrimaryMapboxCanvas").then((module) => module.PrimaryMapboxCanvas),
+);
+
+export const PrimaryArcgisCanvas = deferredComponent(() =>
+  import("./PrimaryArcgisCanvas").then((module) => module.PrimaryArcgisCanvas),
+);
+
+export const PrimaryCesiumCanvas = deferredComponent(() =>
+  import("./PrimaryCesiumCanvas").then((module) => module.PrimaryCesiumCanvas),
+);
+
+export const OgcProcessesDialog = lazy(() =>
+  import("../processing/OgcProcessesDialog")
+    .then((module) => ({ default: module.OgcProcessesDialog }))
+    .catch((error) => {
+      console.error("Failed to load OgcProcessesDialog", error);
+      return { default: OgcProcessesLoadError };
+    }),
+);
 
 export const ProcessingDialog = lazy(() =>
   import("../processing/ProcessingDialog")
@@ -158,6 +186,20 @@ export const SelectByExpressionDialog = lazy(() =>
     }),
 );
 
+export const SimilarFeaturesPanel = lazy(() =>
+  import("../selection/SimilarFeaturesPanel")
+    .then((module) => ({
+      default: module.SimilarFeaturesPanel,
+    }))
+    .catch((error) => {
+      // Same chunk-load fallback rationale as ProcessingDialog above.
+      console.error("Failed to load SimilarFeaturesPanel", error);
+      const Fallback = (() =>
+        null) as unknown as typeof import("../selection/SimilarFeaturesPanel").SimilarFeaturesPanel;
+      return { default: Fallback };
+    }),
+);
+
 export const SelectByLocationDialog = lazy(() =>
   import("../selection/SelectByLocationDialog")
     .then((module) => ({
@@ -196,6 +238,32 @@ export const RasterToolsDialog = lazy(() =>
       console.error("Failed to load RasterToolsDialog", error);
       const Fallback = (() =>
         null) as unknown as typeof import("../processing/RasterToolsDialog").RasterToolsDialog;
+      return { default: Fallback };
+    }),
+);
+
+export const ChangeDetectionDialog = lazy(() =>
+  import("../processing/ChangeDetectionDialog")
+    .then((module) => ({
+      default: module.ChangeDetectionDialog,
+    }))
+    .catch((error) => {
+      console.error("Failed to load ChangeDetectionDialog", error);
+      const Fallback = (() =>
+        null) as unknown as typeof import("../processing/ChangeDetectionDialog").ChangeDetectionDialog;
+      return { default: Fallback };
+    }),
+);
+
+export const EmbeddingAnalyticsDialog = lazy(() =>
+  import("../processing/EmbeddingAnalyticsDialog")
+    .then((module) => ({
+      default: module.EmbeddingAnalyticsDialog,
+    }))
+    .catch((error) => {
+      console.error("Failed to load EmbeddingAnalyticsDialog", error);
+      const Fallback = (() =>
+        null) as unknown as typeof import("../processing/EmbeddingAnalyticsDialog").EmbeddingAnalyticsDialog;
       return { default: Fallback };
     }),
 );

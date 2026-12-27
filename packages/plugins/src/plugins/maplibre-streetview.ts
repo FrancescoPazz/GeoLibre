@@ -1,3 +1,4 @@
+import { builtInPluginProperties } from "../builtin-plugin-metadata";
 import { getGoogleMapsApiKey } from "@geolibre/core";
 import {
   StreetViewControl,
@@ -6,6 +7,7 @@ import {
 } from "maplibre-gl-streetview";
 import type { GeoLibreAppAPI, GeoLibreMapControlPosition, GeoLibrePlugin } from "../types";
 import { createCesiumDomMarker } from "./cesium-dom-marker";
+import { attachStreetViewMapSync, type StreetViewMapSyncHandle } from "./streetview-map-sync";
 
 const streetViewEnv = (
   import.meta as ImportMeta & {
@@ -100,14 +102,49 @@ function persistAppliedApiKeys(app: GeoLibreAppAPI, control: StreetViewControl):
   };
 }
 
+/**
+ * Attach the opt-in map sync bar and camera synchronization whenever the
+ * control mounts onto a map, and tear it down when removed (including across
+ * corner moves via `setMapControlPosition`).
+ */
+function attachMapSyncLifecycle(app: GeoLibreAppAPI, control: StreetViewControl): void {
+  const originalOnAdd = control.onAdd.bind(control);
+  const originalOnRemove = control.onRemove.bind(control);
+  let syncHandle: StreetViewMapSyncHandle | null = null;
+
+  control.onAdd = (map) => {
+    syncHandle?.dispose();
+    syncHandle = null;
+    const container = originalOnAdd(map);
+    syncHandle = attachStreetViewMapSync({
+      app,
+      control,
+      map,
+      initialFollow: streetViewFollowEnabled,
+      onFollowChange: (enabled) => {
+        streetViewFollowEnabled = enabled;
+      },
+    });
+    return container;
+  };
+
+  control.onRemove = () => {
+    syncHandle?.dispose();
+    syncHandle = null;
+    originalOnRemove();
+  };
+}
+
 /** Build a control seeded with the current keys, saving any the user applies. */
 function createStreetViewControl(app: GeoLibreAppAPI): StreetViewControl {
   const control = new StreetViewControl(getStreetViewOptions(app));
   persistAppliedApiKeys(app, control);
+  attachMapSyncLifecycle(app, control);
   return control;
 }
 
 let streetViewPosition: GeoLibreMapControlPosition = "top-right";
+let streetViewFollowEnabled = false;
 
 const STREET_VIEW_OPTIONS = {
   collapsed: false,
@@ -190,16 +227,15 @@ export function streetViewMarkerFactory(
 }
 
 export const maplibreStreetViewPlugin: GeoLibrePlugin = {
-  id: "maplibre-gl-streetview",
-  name: "Street View",
-  version: "0.5.0",
+  ...builtInPluginProperties("maplibre-gl-streetview"),
+
   // Both 2D engines and the globe: the control stays on the Style Spec surface
   // they share (the globe's control facade included), and the one MapLibre
   // class it built itself — the location `Marker` — now comes from
   // `createMarker` (see streetViewMarkerFactory). A renderer swap
   // tears every active plugin down and re-activates it, so the rebuilt control
   // picks up the new engine's factory.
-  engines: ["maplibre", "mapbox", "cesium"],
+
   activate: (app: GeoLibreAppAPI) => {
     activeApp = app;
     addRuntimeEnvListener();
@@ -219,6 +255,7 @@ export const maplibreStreetViewPlugin: GeoLibrePlugin = {
   deactivate: (app: GeoLibreAppAPI) => {
     if (streetViewControl) app.removeMapControl(streetViewControl);
     streetViewControl = null;
+    streetViewFollowEnabled = false;
     appliedCredentialsSignature = null;
     cleanupRuntimeEnvListener();
   },

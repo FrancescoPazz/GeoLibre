@@ -53,6 +53,11 @@ categories:
 | `network` | Failed requests: an HTTP error status such as `GET 404 Not Found`, or a request that never completed (`request failed (network/TLS/CORS)` or `timed out`), with a hint about the likely cause. |
 | `runtime` | Uncaught exceptions and promise rejections, a part of the interface that crashed, and plugin failures. |
 
+When a map style asks for an icon its sprite lacks, as the default basemap does
+for some places at street level, MapLibre warns `Image "…" could not be loaded`
+and the map draws that label without an icon. Those entries are recorded as
+info: they are listed, but not counted in the status bar.
+
 The filter buttons along the top show all entries, errors, warnings, or network
 entries. By default only failed requests are logged; tick
 **Log all network requests** to record successful and aborted requests too from
@@ -202,12 +207,15 @@ have your latest changes.
 
 ### Linux desktop app
 
-The Linux desktop app runs in WebKitGTK, which has its own GPU quirks. The app
-sets the WebKitGTK rendering options known to work for your WebKitGTK version
-and GPU at startup (including the DMA-BUF renderer settings on NVIDIA), and
-works around a WebAssembly crash on CPUs without AVX. A value you set yourself
-in the environment, such as `WEBKIT_DISABLE_DMABUF_RENDERER=1`, always wins, so
-that is the first thing to try if the window is blank or the map flickers. See
+The Linux desktop app runs in WebKitGTK, which has its own GPU and fontconfig
+quirks. At startup it sets the WebKitGTK rendering options known to work for
+your WebKitGTK version and GPU (including the DMA-BUF renderer settings on
+NVIDIA), isolates its fontconfig cache from corrupted or cross-version user
+caches and desktop `.woff`/`.woff2` fonts, and works around a WebAssembly crash
+on CPUs without AVX. A value you set yourself in the environment, such as
+`WEBKIT_DISABLE_DMABUF_RENDERER=1` or `FONTCONFIG_FILE=/etc/fonts/fonts.conf`,
+always wins, so those are the first things to try if the window is blank or the
+map flickers. See
 [Linux desktop troubleshooting](../getting-started.md#linux-desktop-troubleshooting).
 
 ## Plugins do not appear to activate

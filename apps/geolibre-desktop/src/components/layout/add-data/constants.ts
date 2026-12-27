@@ -2,6 +2,7 @@
  * Constants and default values shared across the Add Data dialog sources.
  */
 
+import { zarrIndexSelector, type ZarrLayerSelector } from "@geolibre/core";
 import type { ArcGISLayerType } from "@geolibre/plugins";
 import type { AddDataKind, DelimitedTextDelimiter } from "./types";
 
@@ -19,10 +20,13 @@ export type KindI18nKey =
   | "wfs"
   | "wmts"
   | "ogcFeatures"
+  | "ogcCoverages"
   | "ogcVectorTiles"
   | "gpx"
+  | "geopdf"
   | "landxml"
   | "indoorgml"
+  | "cityjson"
   | "georss"
   | "geoBoundaries"
   | "delimitedText"
@@ -35,6 +39,8 @@ export type KindI18nKey =
   | "postgres"
   | "mssql"
   | "iceberg"
+  | "warehouse"
+  | "streaming"
   | "deckglViz"
   | "video"
   | "cesiumIon"
@@ -57,10 +63,13 @@ export const KIND_I18N_KEY: Record<
   wfs: "wfs",
   wmts: "wmts",
   "ogc-features": "ogcFeatures",
+  "ogc-coverages": "ogcCoverages",
   "ogc-vector-tiles": "ogcVectorTiles",
   gpx: "gpx",
+  geopdf: "geopdf",
   landxml: "landxml",
   indoorgml: "indoorgml",
+  cityjson: "cityjson",
   georss: "georss",
   geoboundaries: "geoBoundaries",
   "delimited-text": "delimitedText",
@@ -73,6 +82,8 @@ export const KIND_I18N_KEY: Record<
   postgres: "postgres",
   mssql: "mssql",
   iceberg: "iceberg",
+  warehouse: "warehouse",
+  streaming: "streaming",
   "deckgl-viz": "deckglViz",
   video: "video",
   "cesium-ion": "cesiumIon",
@@ -112,6 +123,10 @@ export const DEFAULT_WFS_TYPE_NAME = "topp:states";
 // OpenTopoMap samples, so it doesn't collapse to blank tiles at ordinary zooms.
 export const DEFAULT_WMTS_URL =
   "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg";
+export const SWISSTOPO_WMTS_3857_CAPABILITIES_URL =
+  "https://wmts.geo.admin.ch/EPSG/3857/1.0.0/WMTSCapabilities.xml";
+export const SWISSTOPO_WMTS_2056_CAPABILITIES_URL =
+  "https://wmts.geo.admin.ch/EPSG/2056/1.0.0/WMTSCapabilities.xml";
 // EOX Sentinel-2 cloudless is CC BY 4.0, so its imagery must credit the source
 // in the map's attribution control. `attributionForTileUrl` (helpers) attaches
 // this to any EOX tile layer, however it was added.
@@ -208,6 +223,8 @@ export const DEFAULT_ARCGIS_URLS: Record<ArcGISLayerType, string> = {
 };
 // Keep in sync with GPX_PROXY_PATH in vite.config.ts (the dev proxy binds it there).
 export const GPX_PROXY_PATH = "/__geolibre_gpx_proxy";
+// Keep in sync with the dedicated content-negotiating route in vite.config.ts.
+export const OGC_COVERAGE_PROXY_PATH = "/__geolibre_coverage_proxy";
 // Keep in sync with WMS_PROXY_PATH in vite.config.ts (the dev proxy binds it
 // there). Used to fetch a WMS GetCapabilities document without tripping CORS.
 export const WMS_PROXY_PATH = "/__geolibre_wms_proxy";
@@ -217,6 +234,9 @@ export const CSW_PROXY_PATH = "/__geolibre_csw_proxy";
 // Keep in sync with WFS_PROXY_PATH in vite.config.ts. Used to fetch a WFS
 // GetCapabilities document (and GetFeature responses) without tripping CORS.
 export const WFS_PROXY_PATH = "/__geolibre_wfs_proxy";
+// Keep in sync with WMTS_PROXY_PATH in vite-dev-proxy.ts. Used to fetch a WMTS
+// GetCapabilities document without tripping CORS.
+export const WMTS_PROXY_PATH = "/__geolibre_wmts_proxy";
 // PostgreSQL connection persistence constants moved to
 // lib/saved-postgres-connections.ts alongside the helpers that use them.
 // Cross-project catalog of reusable web-service layer definitions (see
@@ -319,8 +339,8 @@ export interface ZarrSample {
   clim: [number, number];
   /** A GeoLibre ramp name (see `VECTOR_COLOR_RAMPS`). */
   colormap: string;
-  /** Array indices for the non-spatial dimensions, as the Time Slider writes them. */
-  selector?: Record<string, number>;
+  /** Slice of each non-spatial dimension, as the Time Slider writes it. */
+  selector?: ZarrLayerSelector;
 }
 
 // Samples for the Add Zarr Layer form on the 3D globe (opengeos/GeoLibre#2261).
@@ -347,7 +367,7 @@ export const ZARR_GLOBE_SAMPLES: readonly ZarrSample[] = [
     clim: [-20, 30],
     colormap: "coolwarm",
     // band 0 is `tavg` (band 1 is `prec`); month 0 is January.
-    selector: { band: 0, month: 0 },
+    selector: zarrIndexSelector({ band: 0, month: 0 }),
   },
   {
     label: "Precipitation, July climatology (CarbonPlan)",
@@ -355,7 +375,7 @@ export const ZARR_GLOBE_SAMPLES: readonly ZarrSample[] = [
     variable: "climate",
     clim: [0, 300],
     colormap: "blues",
-    selector: { band: 1, month: 6 },
+    selector: zarrIndexSelector({ band: 1, month: 6 }),
   },
   {
     label: "Ocean temperature at the surface, yearly (NOC NEMO eORCA025)",
@@ -363,7 +383,7 @@ export const ZARR_GLOBE_SAMPLES: readonly ZarrSample[] = [
     variable: "thetao_con",
     clim: [0, 30],
     colormap: "plasma",
-    selector: { deptht: 0, time: 0 },
+    selector: zarrIndexSelector({ deptht: 0, time: 0 }),
   },
   {
     label: "Sea surface salinity, daily (NOC NEMO eORCA1)",

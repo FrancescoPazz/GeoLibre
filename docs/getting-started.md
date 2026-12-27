@@ -53,6 +53,7 @@ The Linux app runs in WebKitGTK. At startup it picks the WebKitGTK renderer sett
 | NVIDIA GPU, WebKitGTK 2.52 or newer | `WEBKIT_DISABLE_DMABUF_RENDERER=0` and `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` (a shared-memory fallback that avoids the blank window without the slow legacy renderer) |
 | Anything else | Nothing; WebKitGTK's default DMA-BUF renderer is used |
 | x86-64 CPU without AVX | `JSC_useWasmOSR=false` and `JSC_useBBQTierUpChecks=false` (WebAssembly tier-up crashes the renderer on these CPUs; WebAssembly-heavy work runs slower; see [CPUs without AVX](#linux-desktop-a-blank-window-on-a-cpu-without-avx)) |
+| Linux fontconfig isolation | `FONTCONFIG_FILE=$XDG_CACHE_HOME/geolibre/fontconfig/fonts.conf` (an isolated copy of the system `fonts.conf` with a private cache and `.woff`/`.woff2` exclusion so poisoned font caches or family-less fonts do not hang WebKitGTK; see [fontconfig hangs](#linux-desktop-a-blank-window-from-fontconfig-caches-or-woff-fonts)) |
 
 The app treats the GPU as NVIDIA when the boot display is driven by the `nvidia` driver, when `__NV_PRIME_RENDER_OFFLOAD` is set to anything but `0`, or when `__GLX_VENDOR_LIBRARY_NAME=nvidia`. It also sets `GTK_USE_PORTAL=1` so file dialogs go through the desktop portal.
 
@@ -133,7 +134,7 @@ This section is for contributors and developers who want to clone GeoLibre and r
 
 ### Prerequisites
 
-- Node.js 22 or newer
+- Node.js 22.19 or newer
 - Rust toolchain for desktop builds
 - Linux desktop build dependencies from the Tauri v2 prerequisites
 
@@ -222,6 +223,12 @@ image). Mount your files there:
 ```bash
 docker run --rm -p 8080:80 -v "$PWD/data:/data" ghcr.io/opengeos/geolibre:latest
 ```
+
+The bundled sidecar drops privileges to the unprivileged `geolibre` user
+(uid/gid `1000`, overridable via `GEOLIBRE_SIDECAR_USER`), so host directories
+bind-mounted at `/data` for conversion outputs must be writable by uid/gid
+`1000` (for example `chown -R 1000:1000 ./data` on an existing root-owned
+directory). Read-only mounts still work for read-only inputs.
 
 The sidecar's PostGIS endpoints are gated the same way: they refuse every
 destination until `GEOLIBRE_POSTGIS_HOSTS` lists the allowed databases, so that
@@ -1232,3 +1239,49 @@ JSC_useBBQJIT=false geolibre-desktop
 The check is a runtime CPU feature test, not a model or release-date list, so
 machines that do have AVX are untouched, as are arm64 machines, which never
 reach that code.
+
+## Linux desktop: a blank window from fontconfig caches or WOFF fonts
+
+On Linux systems running WebKitGTK 2.52 or newer (including Ubuntu 24.04 and
+Zorin OS 18), `WebKitWebProcess` can hang at 100% CPU before painting the first
+frame, leaving a blank white window unaffected by `WEBKIT_DISABLE_DMABUF_RENDERER=1`
+and printing `ERROR: WebProcess didn't exit as expected after the UI process
+connection was closed` on exit
+([issue 3911](https://github.com/opengeos/GeoLibre/issues/3911)).
+
+Two fontconfig states trigger this hang inside WebKitGTK's Skia font manager
+(`SkFontMgr_fontconfig::GetFamilyNames()`):
+
+1. Cross-version cache files or symlinks (such as `*.cache-9 -> *.cache-12`)
+   written into `~/.cache/fontconfig` by browsers or Electron apps bundling a
+   newer fontconfig runtime on distributions that ship an older system
+   `libfontconfig` (such as 2.15).
+2. Desktop-installed `.woff` or `.woff2` files (such as `fonts-opendyslexic`
+   under `/usr/share/fonts/woff`) or malformed font files whose fontconfig
+   pattern has no `family` property, which causes Skia's family loop to spin on
+   `FcResultNoMatch`.
+
+To avoid this automatically, GeoLibre Desktop clones the system `fonts.conf`
+into `$XDG_CACHE_HOME/geolibre/fontconfig/fonts.conf` (or
+`~/.cache/geolibre/fontconfig/fonts.conf`) before WebKitGTK initializes,
+pointing fontconfig at a private cache directory, rejecting desktop `.woff` and
+`.woff2` files (web `@font-face` fonts are unaffected), and assigning a fallback
+family to any remaining scanned font that lacks one. All system font
+directories, aliases, hinting, and `~/.config/fontconfig` rules remain active.
+The first launch populates GeoLibre's private font cache (which may add a brief
+one-time startup delay on systems with thousands of fonts); subsequent launches
+reuse the cache at normal speed.
+
+Setting `FONTCONFIG_FILE` in the environment always wins and opts out of this
+isolation:
+
+```bash
+FONTCONFIG_FILE=/etc/fonts/fonts.conf geolibre-desktop
+```
+
+If other WebKitGTK applications on the same machine show the same blank window,
+clearing and rebuilding the user fontconfig cache usually fixes them as well:
+
+```bash
+rm -rf ~/.cache/fontconfig && fc-cache -f
+```

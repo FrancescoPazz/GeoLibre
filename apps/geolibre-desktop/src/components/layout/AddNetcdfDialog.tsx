@@ -1,12 +1,16 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
+import { addCloudNetcdfLayer } from "@geolibre/plugins/component-helpers";
 import {
-  addCloudNetcdfLayer,
   composeRgbImage,
   crossesAntimeridian,
+  openLocalNetcdf,
+} from "@geolibre/plugins/local-netcdf";
+import {
   listKerchunkVariables,
   loadKerchunkReference,
-  openLocalNetcdf,
+} from "@geolibre/plugins/kerchunk-reference-store";
+import {
   type GeoLibreAppAPI,
   type KerchunkRefs,
   type KerchunkVariable,
@@ -15,7 +19,8 @@ import {
   type LocalNetcdfGrid,
   type LocalNetcdfProfile,
 } from "@geolibre/plugins";
-import { useAppStore } from "@geolibre/core";
+import { MERCATOR_ROWS_METADATA_KEY, useAppStore, zarrIndexSelector } from "@geolibre/core";
+import { resolveMapCrs } from "@geolibre/map";
 import {
   Button,
   ColorRampSelect,
@@ -143,26 +148,64 @@ function datasetGrid(
     : dataset.file.readGrid(variable, selector);
 }
 
+/**
+ * Whether a slice's image rows must follow Web Mercator on the map it is added to.
+ *
+ * A map stretches an image evenly in its own CRS. Web Mercator rows suit any
+ * Mercator CRS, and rows evenly spaced in latitude a plate carrée map. In other
+ * CRSs neither is exact, so a slice there is only roughly placed.
+ */
+async function needsMercatorRows(appApi: GeoLibreAppAPI): Promise<boolean> {
+  const mapCrs = appApi.getMapCrs?.();
+  if (!mapCrs) return true;
+  const crs = await resolveMapCrs(mapCrs.id);
+  return /\+proj=merc\b/.test(crs?.definition ?? "");
+}
+
+/** The readers, file picker and layer helper the dialog drives; tests substitute their own. */
+export interface AddNetcdfServices {
+  addCloudNetcdfLayer: typeof addCloudNetcdfLayer;
+  openRemoteNetcdfFile: typeof openRemoteNetcdfFile;
+  openLocalNetcdf: typeof openLocalNetcdf;
+  openLocalDataFile: typeof openLocalDataFileWithFallback;
+}
+
+const DEFAULT_NETCDF_SERVICES: AddNetcdfServices = {
+  addCloudNetcdfLayer,
+  openRemoteNetcdfFile,
+  openLocalNetcdf,
+  openLocalDataFile: openLocalDataFileWithFallback,
+};
+
 interface AddNetcdfDialogProps {
   open: boolean;
   appApi: GeoLibreAppAPI;
   onOpenChange: (open: boolean) => void;
+  /** Replaces the NetCDF readers, file picker and Zarr layer helper; tests only. */
+  services?: AddNetcdfServices;
 }
 
 /**
  * Dialog for adding a NetCDF/HDF5 layer, from any of three sources:
  *
  * - a local HDF5/NetCDF-4 or NetCDF-3 file, decoded in-browser;
- * - a direct NetCDF/HDF **URL**, read in place by HTTP range request in a
- *   worker, so a cube far larger than the slice wanted is not downloaded whole;
+ * - a direct NetCDF/HDF **URL**, read in a worker: in place by HTTP range
+ *   request, so a cube far larger than the slice wanted is not downloaded
+ *   whole, or downloaded whole for a classic NetCDF-3 file, which has no
+ *   partial reader;
  * - a kerchunk reference URL, streamed by the shared Zarr control.
  *
  * The first two share one code path once opened (see {@link OpenDataset}): the
  * user picks a variable and any leading-dimension index, and the grid is
  * colormapped here rather than by a shader.
  */
-export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogProps) {
-  const { t } = useTranslation();
+export function AddNetcdfDialog({
+  open,
+  appApi,
+  onOpenChange,
+  services = DEFAULT_NETCDF_SERVICES,
+}: AddNetcdfDialogProps) {
+  const { t, i18n } = useTranslation();
   const addImageOverlayLayer = useAppStore((state) => state.addImageOverlayLayer);
   // The same catalogue the Style panel's Raster symbology offers, so the choice
   // made here and the choice made after the fact are drawn from one list.
@@ -204,6 +247,10 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
   // Holds the currently-open local file so it can be closed synchronously on
   // reset even if the latest setLocalFile has not flushed to state yet.
   const openFileRef = useRef<OpenDataset | null>(null);
+  // Gives up on a remote file that is still opening, so there is no file to
+  // close yet. Its worker would otherwise go on reading, or downloading a
+  // classic file whole, after the dialog closed or moved on to another source.
+  const pendingOpenRef = useRef<AbortController | null>(null);
   // A file handed to a layer for spectral profiles outlives this dialog, so
   // reset must not close it; the layer registry owns it from then on.
   const retainedFileRef = useRef<LocalNetcdfFile | RemoteNetcdfFile | null>(null);
@@ -244,10 +291,28 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
   const useImagePath = dataset !== null && !rgbMode && (!hasTimeAxis || dataset.kind === "remote");
 
   const closeOpenFile = () => {
+    pendingOpenRef.current?.abort();
+    pendingOpenRef.current = null;
     const open = openFileRef.current;
     if (open && open.file !== retainedFileRef.current) open.file.close();
     openFileRef.current = null;
   };
+
+  // The dialog can unmount without a reset (a layout switch across the mobile
+  // breakpoint remounts it), so give up on a pending open and release the open
+  // file then too, and stop any in-flight handler from writing back. Reads only
+  // refs, so the cleanup from the first render stays correct.
+  useEffect(
+    () => () => {
+      opGen.current += 1;
+      pendingOpenRef.current?.abort();
+      pendingOpenRef.current = null;
+      const open = openFileRef.current;
+      if (open && open.file !== retainedFileRef.current) open.file.close();
+      openFileRef.current = null;
+    },
+    [],
+  );
 
   const reset = () => {
     opGen.current += 1;
@@ -349,7 +414,38 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
         closeOpenFile();
         setDataset(null);
         setStatus(t("addData.netcdf.readingRemote"));
-        const remote = await openRemoteNetcdfFile(target);
+        const pendingOpen = new AbortController();
+        pendingOpenRef.current = pendingOpen;
+        let remote: RemoteNetcdfFile;
+        try {
+          // A classic file downloads whole before its metadata can be read, so
+          // show how much has arrived rather than one still status line.
+          const megabytes = new Intl.NumberFormat(i18n.resolvedLanguage, {
+            minimumFractionDigits: 1,
+            maximumFractionDigits: 1,
+          });
+          // Decimal megabytes, as file managers and servers report sizes.
+          const inMegabytes = (bytes: number) => megabytes.format(bytes / 1_000_000);
+          remote = await services.openRemoteNetcdfFile(target, {
+            signal: pendingOpen.signal,
+            onProgress: (received, total) => {
+              if (gen !== opGen.current) return;
+              setStatus(
+                total === null
+                  ? t("addData.netcdf.downloadingRemoteUnknownSize", {
+                      received: inMegabytes(received),
+                    })
+                  : t("addData.netcdf.downloadingRemote", {
+                      received: inMegabytes(received),
+                      size: inMegabytes(total),
+                    }),
+              );
+            },
+          });
+        } finally {
+          // Settled either way; a later open may already have replaced it.
+          if (pendingOpenRef.current === pendingOpen) pendingOpenRef.current = null;
+        }
         if (gen !== opGen.current) {
           remote.close();
           return;
@@ -387,7 +483,7 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
     setStatus(null);
     let selected: { data?: ArrayBuffer; path: string } | null;
     try {
-      selected = await openLocalDataFileWithFallback({
+      selected = await services.openLocalDataFile({
         filters: [{ name: "NetCDF / HDF5", extensions: LOCAL_EXTENSIONS }],
         accept: LOCAL_EXTENSIONS.map((ext) => `.${ext}`).join(","),
         readBinary: true,
@@ -407,7 +503,7 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
     // corrupt dataset) still closes the WASM file handle in the catch.
     let file: LocalNetcdfFile | null = null;
     try {
-      file = await openLocalNetcdf(selected.data);
+      file = await services.openLocalNetcdf(selected.data);
       const vars = file.listVariables();
       if (gen !== opGen.current) {
         file.close(); // dialog was closed/reopened while decoding
@@ -473,6 +569,10 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
               datasetGrid(dataset, variable, { ...selector, [rgbAxis.name]: index }),
             ),
           );
+          const mercatorRows = await needsMercatorRows(appApi);
+          // Closed or unmounted while reading: the file may be closed already,
+          // and a layer must not be registered on it.
+          if (gen !== opGen.current) return;
           const image = composeRgbImage({
             ny: channels[0].ny,
             nx: channels[0].nx,
@@ -482,6 +582,7 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
             fillValue: channels[0].fillValue,
             scaleFactor: channels[0].scaleFactor,
             addOffset: channels[0].addOffset,
+            mercatorRows,
           });
           const layerId = addImageOverlayLayer(
             `${baseName} - ${variable} (RGB)`,
@@ -496,7 +597,11 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
               sourceKind: NETCDF_IMAGE_SOURCE_KIND,
               // Identify reads cell values, not features, exactly as the
               // single-band path does; a composite reports all three channels.
-              metadata: { variable, pixelIdentify: true },
+              metadata: {
+                variable,
+                pixelIdentify: true,
+                [MERCATOR_ROWS_METADATA_KEY]: mercatorRows,
+              },
             },
           );
           // A composite is by definition built on a band axis, so the file
@@ -530,7 +635,7 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
           // whole world), so such a cube is baked as an image of the selected
           // step, like a remote one.
           if (built && !crossesAntimeridian(built.bounds)) {
-            await addCloudNetcdfLayer(appApi, {
+            await services.addCloudNetcdfLayer(appApi, {
               // Encoded so a name with URL-special chars (#, ?, %) survives
               // layerNameFromUrl's new URL(...) parse; that helper decodes it
               // again for the display name.
@@ -540,7 +645,7 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
               // Names the kept time axis, or nothing at all; never the
               // per-dimension indices of the dialog, most of which the store
               // no longer has.
-              selector: built.selector,
+              selector: zarrIndexSelector(built.selector),
               // The renderer's stock 0-300 limits paint most real grids as a
               // flat wash, so fall back to the slice's own robust range when
               // the user left the fields blank.
@@ -550,16 +655,16 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
             });
             appApi.fitBounds?.(built.bounds);
           } else {
-            await addSingleBandImage(dataset, baseName, selector, clim);
+            await addSingleBandImage(dataset, baseName, selector, clim, gen);
           }
         }
       } else {
         // No opened dataset: a kerchunk manifest, streamed by the Zarr renderer.
-        await addCloudNetcdfLayer(appApi, {
+        await services.addCloudNetcdfLayer(appApi, {
           url: url.trim(),
           refs: loadedRefs ?? undefined,
           variable,
-          selector: leadingDims.length > 0 ? selector : undefined,
+          selector: leadingDims.length > 0 ? zarrIndexSelector(selector) : undefined,
           clim,
           colormap,
         });
@@ -582,12 +687,15 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
    * @param baseName - The file name the layer is named after.
    * @param selector - The index fixed on every leading dimension.
    * @param clim - The user's color limits, if they entered any.
+   * @param gen - The `opGen` the submission started in; the layer is not added
+   *   once the dialog has moved on, since reset or unmount may have closed the file.
    */
   const addSingleBandImage = async (
     dataset: OpenDataset,
     baseName: string,
     selector: Record<string, number>,
     clim: [number, number] | undefined,
+    gen: number,
   ): Promise<void> => {
     // The grid itself, not just its pixels, so the Style panel can
     // re-colormap the layer without re-reading the file.
@@ -601,7 +709,9 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
     // ramps the catalogue is still sampling; baking before one resolves
     // would silently paint viridis under the chosen name.
     await warmNetcdfColormap(colormap);
-    const image = bakeNetcdfImage(grid, symbology);
+    const mercatorRows = await needsMercatorRows(appApi);
+    if (gen !== opGen.current) return;
+    const image = bakeNetcdfImage(grid, symbology, mercatorRows);
     const layerId = addImageOverlayLayer(
       `${baseName} - ${variable}`,
       {
@@ -618,6 +728,8 @@ export function AddNetcdfDialog({ open, appApi, onOpenChange }: AddNetcdfDialogP
           // tooltip should say so — the same marker COG-backed Time
           // Slider sources use.
           pixelIdentify: true,
+          // How the baked rows are spaced, so the 3-D globe places them so.
+          [MERCATOR_ROWS_METADATA_KEY]: mercatorRows,
         },
       },
     );

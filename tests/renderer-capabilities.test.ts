@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { rendererAppliesOpacity, type MapRendererKind } from "@geolibre/core";
+import {
+  ARCGIS_VALUE_ARROW_MAX_LENGTH,
+  rendererAppliesOpacity,
+  type MapRendererKind,
+} from "@geolibre/core";
 import { ARCGIS_CAPABILITIES, ARCGIS_DECK_CAPABILITIES } from "../packages/map/src/arcgis-engine";
 import { CESIUM_CAPABILITIES, CESIUM_PANE_CAPABILITIES } from "../packages/map/src/cesium-engine";
 import { MAPBOX_CAPABILITIES } from "../packages/map/src/mapbox-engine";
@@ -50,7 +54,7 @@ const REPLACED_CHECKS: Array<{
   {
     flag: "measureTool",
     read: (c) => c.measureTool,
-    old: (r) => r !== "arcgis",
+    old: () => true,
   },
   {
     flag: "controlLayerPanels",
@@ -127,7 +131,14 @@ describe("rendererCapabilities", () => {
     const keys = Object.keys(MAPLIBRE_CAPABILITIES).sort();
     for (const renderer of RENDERERS) {
       for (const capabilities of variants(renderer)) {
-        assert.deepEqual(Object.keys(capabilities).sort(), keys, renderer);
+        // A limit rather than a flag, so an engine without one leaves it out.
+        const { maxValueArrowLength, ...flags } = capabilities;
+        assert.equal(
+          maxValueArrowLength,
+          renderer === "arcgis" ? ARCGIS_VALUE_ARROW_MAX_LENGTH : undefined,
+          renderer,
+        );
+        assert.deepEqual(Object.keys(flags).sort(), keys, renderer);
         for (const key of keys) {
           // The one table among the flags (see tests/layer-support-matrix.test.ts).
           if (key === "supportedLayerKinds") {
@@ -140,6 +151,40 @@ describe("rendererCapabilities", () => {
             `${renderer}.${key}`,
           );
         }
+      }
+    }
+  });
+});
+
+describe("edgeLengthLabels", () => {
+  it("is offered on the 2D engines, which draw the labels as a symbol layer", () => {
+    for (const renderer of RENDERERS) {
+      for (const capabilities of variants(renderer)) {
+        assert.equal(
+          capabilities.edgeLengthLabels,
+          renderer === "maplibre" || renderer === "mapbox",
+          renderer,
+        );
+      }
+    }
+  });
+});
+
+describe("featureCompare", () => {
+  it("is offered on the engines whose hover tooltip draws the comparison", () => {
+    for (const renderer of RENDERERS) {
+      for (const capabilities of variants(renderer)) {
+        assert.equal(capabilities.featureCompare, renderer !== "cesium", renderer);
+      }
+    }
+  });
+});
+
+describe("geometryGenerators", () => {
+  it("is offered on the engines that draw a style's derived shapes", () => {
+    for (const renderer of RENDERERS) {
+      for (const capabilities of variants(renderer)) {
+        assert.equal(capabilities.geometryGenerators, renderer !== "cesium", renderer);
       }
     }
   });

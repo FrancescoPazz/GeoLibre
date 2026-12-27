@@ -1,3 +1,6 @@
+import { GEOLENS_PLUGIN_ID } from "../plugin-ids";
+export { GEOLENS_PLUGIN_ID } from "../plugin-ids";
+import { defineBuiltInPlugin, builtInPluginMetadata } from "../builtin-plugin-metadata";
 /**
  * GeoLens catalog browser plugin.
  *
@@ -36,6 +39,12 @@ import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import { isTauriRuntime } from "./earth-engine-auth";
 import { getControlMap } from "./style-map";
 import {
+  clearActiveGeoLensClients,
+  geoLensEditSessions,
+  getGeoLensSaveHandler,
+  setActiveGeoLensClient,
+} from "./geolens-edit-bridge";
+import {
   applyFeatureEdits,
   captureFeatureBaseline,
   datasetPageUrl,
@@ -44,6 +53,7 @@ import {
   fetchCapabilities,
   fetchDatasetFeatures,
   fetchDatasetFields,
+  fetchPublishCapabilities,
   GEOLENS_API_KEY_HEADER,
   geometryKind,
   isEditPlanEmpty,
@@ -64,10 +74,28 @@ import {
   type GeoLensEditPlan,
   type GeoLensFeatureBaseline,
   type GeoLensFetch,
+  type GeoLensPublishCapabilities,
 } from "./geolens-api";
-import { setGeoLensProjectState, snapshotGeoLensProjectState } from "./geolens-project-state";
-
-export const GEOLENS_PLUGIN_ID = "maplibre-gl-geolens";
+import {
+  getGeoLensProjectState,
+  normalizeGeoLensProjectState,
+  setGeoLensProjectState,
+  snapshotGeoLensProjectState,
+} from "./geolens-project-state";
+import {
+  planGeoLensPublish,
+  publicationIntent,
+  publishedEntries,
+  publishWarningId,
+  geoLensDatasetTitle,
+  GeoLensPublishUnknownOutcomeError,
+  runGeoLensPublish,
+  type GeoLensPublishPlan,
+  type GeoLensPublishResult,
+  type GeoLensPublishStatus,
+  type GeoLensPublishVisibility,
+  type GeoLensPublishWarning,
+} from "./geolens-publish";
 
 /**
  * Metadata `sourceKind` of a layer loaded from GeoLens as editable GeoJSON —
@@ -177,6 +205,92 @@ export interface GeoLensLabels {
   refreshSavePrompt: (pending: number) => string;
   refreshDiscardPrompt: (pending: number) => string;
   revertConfirm: (added: number, changed: number, deleted: number) => string;
+  publishHeading: string;
+  publishOpen: string;
+  publishOpenTitle: string;
+  publishClose: string;
+  publishCloseTitle: string;
+  publishHint: string;
+  publishAgainHint: string;
+  publishNeedsKey: string;
+  publishUnsupported: string;
+  publishNoPermission: string;
+  publishMapName: string;
+  publishDescription: string;
+  publishTags: string;
+  publishDetailsHint: string;
+  publishTagTooLong: (limit: number) => string;
+  publishVisibility: string;
+  publishVisibilityKeep: string;
+  publishVisibilityPrivate: string;
+  publishVisibilityInternal: string;
+  publishVisibilityPublic: string;
+  publishGroups: string;
+  publishGroupsKeep: string;
+  publishGroupsChoose: string;
+  publishGroupsNone: string;
+  publishGroupsHint: string;
+  publishGroupsRequired: string;
+  publishGroupsTooMany: (limit: number) => string;
+  publishLayersHeading: (published: number, total: number) => string;
+  publishNoLayers: string;
+  publishStatusPublishable: string;
+  publishStatusLossy: string;
+  publishStatusUnsupported: string;
+  publishStatusExternal: string;
+  publishStatusUnchecked: string;
+  publishHidden: string;
+  publishHiddenPublic: (count: number) => string;
+  publishUncheckedKept: string;
+  publishListChanged: string;
+  publishBasemap: (detail: string) => string;
+  publishDryRun: string;
+  publishDryRunTitle: string;
+  publishRun: string;
+  publishRunTitle: string;
+  publishCancel: string;
+  publishUploading: (done: number, total: number) => string;
+  publishApplying: string;
+  publishProcessing: (done: number, total: number) => string;
+  publishSavingMap: string;
+  publishDryRunDone: string;
+  publishDone: string;
+  publishDonePartly: string;
+  publishMapFailed: string;
+  publishError: (message: string) => string;
+  publishDatasetAction: (name: string, action: string, dryRun: boolean) => string;
+  publishMapAction: (action: string, dryRun: boolean) => string;
+  publishMessage: (
+    code: string,
+    name: string | null,
+    message: string,
+    fix: string | null,
+  ) => string;
+  publishWarningsHeading: (count: number) => string;
+  publishWarningTheMap: string;
+  publishWarningAlsoFor: (names: string) => string;
+  publishWarningsStopped: string;
+  publishWarningsBeforeMap: string;
+  publishLateWarnings: (count: number) => string;
+  publishAcceptWarnings: string;
+  publishAcceptWarningsTitle: string;
+  publishLayerFailed: (name: string, reason: string) => string;
+  publishLayerKeepsGroups: (name: string) => string;
+  publishUnchangedKeepGroups: string;
+  publishLayerTagsNotAdded: (name: string) => string;
+  publishUnchangedKeepTags: string;
+  publishLayerPending: (name: string) => string;
+  publishNothing: string;
+  publishPartial: (message: string) => string;
+  publishProjectChanged: string;
+  publishConnectionChanged: string;
+  publishCapabilitiesError: (message: string) => string;
+  publishUnknownOutcome: (message: string) => string;
+  publishDatasetPending: (name: string) => string;
+  publishCancelledInFlight: string;
+  publishImportedFrom: (host: string) => string;
+  publishOpenMap: string;
+  publishCancelled: string;
 }
 
 export const DEFAULT_GEOLENS_LABELS: GeoLensLabels = {
@@ -267,6 +381,150 @@ export const DEFAULT_GEOLENS_LABELS: GeoLensLabels = {
     ]
       .filter(Boolean)
       .join(", ")}) and reload it from GeoLens?`,
+  publishHeading: "Publish map",
+  publishOpen: "Publish…",
+  publishOpenTitle: "Publish this project's layers and map to the connected GeoLens server",
+  publishClose: "Close",
+  publishCloseTitle: "Close the publish section. Its fields keep what you entered.",
+  publishHint:
+    "Uploads each checked layer as a GeoLens dataset and saves a GeoLens map with the " +
+    "layer order, visibility, opacity, view, folders and styling GeoLens can represent.",
+  publishAgainHint:
+    "This project was published to this server before; publishing again updates the same " +
+    "datasets and map.",
+  publishNeedsKey: "Connect with an API key that can upload to this server to publish.",
+  publishUnsupported:
+    "This GeoLens server is too old to accept published maps (it needs publish contract 2).",
+  publishNoPermission: "This API key's account isn't allowed to upload datasets.",
+  publishMapName: "Map name",
+  publishDescription: "Description (optional)",
+  publishTags: "Tags (optional, separated by commas)",
+  publishDetailsHint:
+    "The description goes on the map. The tags are added to the datasets this publish uploads. " +
+    "Leave a field empty to keep what GeoLens has.",
+  publishTagTooLong: (limit) => `A tag can have at most ${limit} characters.`,
+  publishVisibility: "Visibility",
+  publishVisibilityKeep: "Keep current (new items start private)",
+  publishVisibilityPrivate: "Private (GeoLens admins may have access)",
+  publishVisibilityInternal: "Internal (signed-in users)",
+  publishVisibilityPublic: "Public (anyone)",
+  publishGroups: "Groups",
+  publishGroupsKeep: "Keep current (new items have none)",
+  publishGroupsChoose: "Only the groups I choose",
+  publishGroupsNone: "No groups",
+  publishGroupsHint:
+    "Every other group is removed from the map and the layers uploaded with it, even one not " +
+    "listed here. Only Private limits access to the chosen groups, the owner and admins: with " +
+    "Internal or Public, everyone at that level still has it.",
+  publishGroupsRequired: "Choose at least one group, or pick another Groups setting.",
+  publishGroupsTooMany: (limit) => `Choose at most ${limit} groups.`,
+  publishLayersHeading: (published, total) => `Layers: ${published} of ${total} will be published`,
+  publishNoLayers: "The project has no layers to publish.",
+  publishStatusPublishable: "publishes",
+  publishStatusLossy: "with losses",
+  publishStatusUnsupported: "not publishable",
+  publishStatusExternal: "external",
+  publishStatusUnchecked: "left out",
+  publishHidden: "hidden",
+  publishHiddenPublic: (count) =>
+    count === 1
+      ? "1 hidden layer will become public. Uncheck it to leave it out."
+      : `${count} hidden layers will become public. Uncheck them to leave them out.`,
+  publishUncheckedKept:
+    "Publishing takes this layer off the map. Its dataset and sharing in GeoLens stay as they are.",
+  publishListChanged:
+    "The layers or settings changed, so nothing was sent. Check them, then try again.",
+  publishBasemap: (detail) => `Basemap: ${detail}`,
+  publishDryRun: "Analyze",
+  publishDryRunTitle: "Ask the server what publishing would do, without changing anything",
+  publishRun: "Publish",
+  publishRunTitle: "Upload the publishable layers and save the map on the GeoLens server",
+  publishCancel: "Cancel",
+  publishUploading: (done, total) => `Uploading layer ${Math.min(done + 1, total)} of ${total}…`,
+  publishApplying: "Sending the map to GeoLens…",
+  publishProcessing: (done, total) => `GeoLens is processing datasets (${done} of ${total} done)…`,
+  publishSavingMap: "Saving the map…",
+  publishDryRunDone: "Analysis complete. Nothing was published or changed.",
+  publishDone: "Published.",
+  publishDonePartly: "The map was saved, but not everything was published; see below.",
+  publishMapFailed: "The datasets were published, but the map wasn't saved.",
+  publishError: (message) => `Could not publish: ${message}`,
+  publishDatasetAction: (name, action, dryRun) =>
+    `${name}: ${
+      (dryRun
+        ? {
+            create: "would create a dataset",
+            update: "would update its dataset",
+            skip: "would keep its dataset",
+            blocked: "would be held for review on the server",
+            error: "would fail",
+          }
+        : {
+            create: "dataset created",
+            update: "dataset updated",
+            skip: "unchanged",
+            blocked: "held for review on the server",
+            error: "failed",
+          })[action] ?? action
+    }`,
+  publishMapAction: (action, dryRun) =>
+    `Map: ${
+      (dryRun
+        ? {
+            create: "would be created",
+            update: "would be updated",
+            skip: "would stay unchanged",
+            error: "would have errors",
+          }
+        : { create: "created", update: "updated", skip: "unchanged", error: "has errors" })[
+        action
+      ] ?? action
+    }`,
+  publishMessage: (code, name, message, fix) =>
+    `${code}: ${name ? `${name}: ` : ""}${message}${fix ? ` ${fix}` : ""}`,
+  publishWarningTheMap: "the map",
+  publishWarningAlsoFor: (names) => `The same applies to: ${names}.`,
+  publishWarningsHeading: (count) =>
+    `${count} warning${count === 1 ? "" : "s"} from GeoLens to review`,
+  publishWarningsStopped: "Nothing was published yet. Review the warnings below.",
+  publishWarningsBeforeMap:
+    "The datasets were published, but the map wasn't saved yet. Review the warnings below.",
+  publishLateWarnings: (count) =>
+    `GeoLens sent ${count} warning${count === 1 ? "" : "s"} about the layers; see below.`,
+  publishAcceptWarnings: "Accept warnings and publish",
+  publishAcceptWarningsTitle:
+    "Publish with the warnings listed here. Any other warning stops the publish again.",
+  publishLayerFailed: (name, reason) => `${name}: not published (${reason})`,
+  publishLayerKeepsGroups: (name) =>
+    `${name}: if its dataset is in GeoLens, it keeps the groups it had`,
+  publishUnchangedKeepGroups:
+    "The groups of unchanged layers stay as they are in GeoLens. They were last published with " +
+    "the same Groups choice; if someone changed their sharing in GeoLens since, change it there.",
+  publishLayerTagsNotAdded: (name) =>
+    `${name}: if its dataset is in GeoLens, the tags weren't added to it`,
+  publishUnchangedKeepTags:
+    "The tags of unchanged layers stay as they are in GeoLens. They were last published with " +
+    "the same tags; if someone removed one in GeoLens since, add it there.",
+  publishLayerPending: (name) =>
+    `${name}: GeoLens is still processing it; publish again later to add it to the map`,
+  publishNothing: "Nothing was published.",
+  publishPartial: (message) =>
+    `Publishing stopped partway (${message}). What was already published is remembered, so publishing again continues it.`,
+  publishProjectChanged:
+    "Another project was opened while publishing, so the publish keys were not saved to it.",
+  publishConnectionChanged:
+    "The connection changed while publishing; reconnect and publish again to see the current state.",
+  publishCapabilitiesError: (message) =>
+    `Could not read this server's publishing settings (${message}). Reconnect to try again.`,
+  publishUnknownOutcome: (message) =>
+    `The server didn't answer (${message}), so the publish may or may not have gone through. Publish again: it updates whatever was created instead of copying it.`,
+  publishCancelledInFlight:
+    "Publishing was cancelled while the server was handling it, so it may have gone through. Publish again to update whatever was created.",
+  publishImportedFrom: (host) => `GeoLens will fetch this raster from ${host}`,
+  publishDatasetPending: (name) =>
+    `${name}: still processing on the server; publish again later to put it on the map`,
+  publishOpenMap: "Open map in GeoLens",
+  publishCancelled: "Publishing was cancelled.",
 };
 
 let labels: GeoLensLabels = { ...DEFAULT_GEOLENS_LABELS };
@@ -1148,11 +1406,6 @@ async function addFeaturesLayer(
 // Feature editing: change tracking and write-back.
 // ---------------------------------------------------------------------------
 
-/** What a layer's features looked like on the server, per store layer id. */
-interface GeoLensEditSession {
-  baseline: GeoLensFeatureBaseline;
-}
-
 /**
  * Per-layer baselines for the GeoLens datasets loaded this session.
  *
@@ -1162,7 +1415,8 @@ interface GeoLensEditSession {
  * means the diff is against what the dataset holds *now* rather than what it
  * held whenever the project was last saved.
  */
-const editSessions = new Map<string, GeoLensEditSession>();
+// Shared with the host's offline edit outbox through the edit bridge.
+const editSessions = geoLensEditSessions;
 
 /** A GeoLens GeoJSON layer in the store that can be written back. */
 interface GeoLensEditableLayer {
@@ -1566,6 +1820,956 @@ interface PanelState {
   busyLayerIds: Set<string>;
 }
 
+// ---------------------------------------------------------------------------
+// Publish map (issue #3106). The conversion and the upload/apply flow live in
+// the DOM-free `./geolens-publish`; this section only collects the options,
+// shows the plan and reports the outcome.
+// ---------------------------------------------------------------------------
+
+declare const __GEOLIBRE_VERSION__: string | undefined;
+
+/** The host app version sent as the manifest's client version. */
+function clientVersion(): string {
+  // `typeof` doesn't throw for an identifier the build didn't define.
+  return typeof __GEOLIBRE_VERSION__ === "string" && __GEOLIBRE_VERSION__
+    ? __GEOLIBRE_VERSION__
+    : "dev";
+}
+
+const projectRestoreListeners = new Set<() => void>();
+// The `projectLoadCount` of a project that was published while it had no plugin
+// settings, else null. Its keys can't be written to the store (a null plugin
+// snapshot asks the host to choose default activations), so when a style reload
+// restores that project with nothing stored, `applyProjectState` keeps them.
+let publishedWithoutSettings: number | null = null;
+
+interface PublishSection {
+  element: HTMLElement;
+  /** Show the section for a live connection, or hide it (null). */
+  setConnection: (
+    client: GeoLensClientOptions | null,
+    capabilities: GeoLensPublishCapabilities | null,
+    capabilitiesError?: string | null,
+  ) => void;
+  /** Repaint the open plan (an edit save changed what it reports). */
+  refresh: () => void;
+  /** The connection the section publishes with, or null. */
+  client: () => GeoLensClientOptions | null;
+  dispose: () => void;
+}
+
+/** The most groups GeoLens accepts on one dataset or map (`MAX_MANIFEST_GROUPS` on the server). */
+const MAX_PUBLISH_GROUPS = 100;
+const MAX_PUBLISH_TAG_LENGTH = 100;
+
+const PUBLISH_STATUS_COLORS: Record<GeoLensPublishStatus, string> = {
+  publishable: "background:hsl(142 70% 40% / 0.18);color:hsl(var(--foreground));",
+  lossy: "background:hsl(38 92% 50% / 0.22);color:hsl(var(--foreground));",
+  unsupported: "background:hsl(var(--destructive) / 0.18);color:hsl(var(--foreground));",
+  external: "background:hsl(var(--accent));color:hsl(var(--accent-foreground));",
+};
+
+function buildPublishSection(app: GeoLibreAppAPI | null, fetchImpl: GeoLensFetch): PublishSection {
+  let client: GeoLensClientOptions | null = null;
+  let capabilities: GeoLensPublishCapabilities | null = null;
+  let capabilitiesError: string | null = null;
+  let open = false;
+  let busy: AbortController | null = null;
+
+  const section = el("div", CSS.edits);
+  section.style.display = "none";
+  const headerRow = el("div", "display:flex;align-items:center;gap:6px;");
+  const heading = el("div", `${CSS.editsHeading}flex:1 1 auto;`, labels.publishHeading);
+  const toggle = button(labels.publishOpen, CSS.action, labels.publishOpenTitle);
+  toggle.setAttribute("aria-expanded", "false");
+  headerRow.append(heading, toggle);
+
+  const body = el("div", "display:none;flex-direction:column;gap:6px;");
+  const hint = el("div", CSS.hint, labels.publishHint);
+  const againHint = el("div", CSS.hint, labels.publishAgainHint);
+  const blocker = el("div", CSS.error, "");
+
+  const nameLabel = el("label", "font-size:11px;font-weight:600;", labels.publishMapName);
+  const nameInput = el("input", `${CSS.input}display:block;margin-top:3px;`) as HTMLInputElement;
+  nameInput.maxLength = 255;
+  nameLabel.append(nameInput);
+
+  // The project doesn't store these two, so they start empty, and empty fields aren't sent.
+  const descriptionLabel = el(
+    "label",
+    "font-size:11px;font-weight:600;",
+    labels.publishDescription,
+  );
+  const descriptionInput = el(
+    "textarea",
+    `${CSS.input}display:block;margin-top:3px;resize:vertical;`,
+  );
+  descriptionInput.rows = 3;
+  descriptionInput.maxLength = 2000;
+  descriptionLabel.append(descriptionInput);
+  const tagsLabel = el("label", "font-size:11px;font-weight:600;", labels.publishTags);
+  const tagsInput = el("input", `${CSS.input}display:block;margin-top:3px;`);
+  tagsLabel.append(tagsInput);
+  const detailsHint = el("div", CSS.hint, labels.publishDetailsHint);
+  const chosenTags = (): string[] => [
+    ...new Set(
+      tagsInput.value
+        .split(",")
+        .map((tag) => tag.trim())
+        .filter(Boolean),
+    ),
+  ];
+
+  /** What is wrong with the tags, or "" when they can be sent. */
+  const tagsError = (): string =>
+    chosenTags().some((tag) => tag.length > MAX_PUBLISH_TAG_LENGTH)
+      ? labels.publishTagTooLong(MAX_PUBLISH_TAG_LENGTH)
+      : "";
+  /** The tags error as it was shown: the labels may change language meanwhile. */
+  let shownTagsError = "";
+  tagsInput.addEventListener("input", () => {
+    if (!shownTagsError || tagsError()) return;
+    // Another error stays: changing the tags doesn't answer it.
+    if (errorLine.textContent === shownTagsError) errorLine.textContent = "";
+    shownTagsError = "";
+  });
+
+  let nameServer = "";
+  let nameKey: string | null = null;
+  let nameEdited = false;
+  nameInput.addEventListener("input", () => {
+    nameEdited = true;
+  });
+  const syncName = (plan: GeoLensPublishPlan): void => {
+    // Unsaved plans get a new key on every redraw.
+    const savedKey = plan.previous?.mapKey ?? null;
+    if (nameServer !== plan.serverUrl || nameKey !== savedKey) nameEdited = false;
+    nameServer = plan.serverUrl;
+    nameKey = savedKey;
+    nameInput.required = savedKey !== null;
+    if (!nameEdited) {
+      nameInput.value = savedKey ? "" : useAppStore.getState().projectName;
+    }
+  };
+
+  const visibilityLabel = el("label", "font-size:11px;font-weight:600;", labels.publishVisibility);
+  const visibilitySelect = el(
+    "select",
+    `${CSS.input}display:block;margin-top:3px;`,
+  ) as HTMLSelectElement;
+  // "Keep current" sends no visibility, so GeoLens keeps the level of what
+  // was published before (and creates new datasets and maps private) instead
+  // of a republish quietly moving everything back to private.
+  for (const [value, text] of [
+    ["", labels.publishVisibilityKeep],
+    ["private", labels.publishVisibilityPrivate],
+    ["internal", labels.publishVisibilityInternal],
+    ["public", labels.publishVisibilityPublic],
+  ] as const) {
+    const option = el("option", "", text);
+    option.value = value;
+    visibilitySelect.append(option);
+  }
+  visibilitySelect.value = "";
+  visibilityLabel.append(visibilitySelect);
+
+  const hiddenPublic = el("div", CSS.error, "");
+  hiddenPublic.setAttribute("role", "status");
+  const choices = new Map<string, boolean>();
+  // The server doesn't say which groups an item has, so the choice is between
+  // leaving them alone and replacing them. It goes back to "keep" after a
+  // publish, or the next one would undo sharing changed in GeoLens meanwhile.
+  const groupsBox = el("div", "display:none;flex-direction:column;gap:4px;");
+  const groupsLabel = el("label", "font-size:11px;font-weight:600;", labels.publishGroups);
+  const groupsSelect = el(
+    "select",
+    `${CSS.input}display:block;margin-top:3px;`,
+  ) as HTMLSelectElement;
+  for (const [value, text] of [
+    ["", labels.publishGroupsKeep],
+    ["choose", labels.publishGroupsChoose],
+    ["none", labels.publishGroupsNone],
+  ] as const) {
+    const option = el("option", "", text);
+    option.value = value;
+    groupsSelect.append(option);
+  }
+  groupsLabel.append(groupsSelect);
+  const groupsList = el(
+    "fieldset",
+    "display:none;margin:0;padding:4px 6px;max-height:120px;overflow-y:auto;" +
+      "border:1px solid hsl(var(--border));border-radius:6px;",
+  );
+  groupsList.setAttribute("aria-label", labels.publishGroupsChoose);
+  const groupsHint = el("div", CSS.hint, labels.publishGroupsHint);
+  groupsBox.append(groupsLabel, groupsList, groupsHint);
+  const groupInputs = (): HTMLInputElement[] => [...groupsList.querySelectorAll("input")];
+  const showGroupList = (): void => {
+    groupsList.style.display = groupsSelect.value === "choose" ? "block" : "none";
+    groupsHint.style.display = groupsSelect.value ? "" : "none";
+  };
+  const keepGroups = (): void => {
+    groupsSelect.value = "";
+    for (const input of groupInputs()) input.checked = false;
+    showGroupList();
+    clearGroupsError();
+  };
+  const offerGroups = (groups: GeoLensPublishCapabilities["groups"]): void => {
+    const offered = new Map(groupInputs().map((input) => [input.value, input.checked]));
+    // Reconnecting to the same account keeps what was picked. A renamed group
+    // may also have moved in the list.
+    const sameGroups =
+      offered.size === groups.length && groups.every((group) => offered.has(group.id));
+    groupsList.replaceChildren(
+      ...groups.map((group) => {
+        const label = el("label", "display:flex;gap:6px;align-items:baseline;font-size:11px;");
+        const input = el("input", "") as HTMLInputElement;
+        input.type = "checkbox";
+        input.value = group.id;
+        input.checked = sameGroups && offered.get(group.id) === true;
+        label.append(input, el("span", "word-break:break-word;", group.name));
+        return label;
+      }),
+    );
+    groupsBox.style.display = groups.length ? "flex" : "none";
+    if (!sameGroups) keepGroups();
+  };
+  /** The groups to send: undefined keeps the current ones. */
+  const chosenGroups = (): string[] | undefined =>
+    groupsSelect.value === "choose"
+      ? groupInputs()
+          .filter((input) => input.checked)
+          .map((input) => input.value)
+      : groupsSelect.value === "none"
+        ? []
+        : undefined;
+  /** What is wrong with the choice, or "" when it can be sent. */
+  const groupsError = (): string => {
+    if (groupsSelect.value !== "choose") return "";
+    const count = chosenGroups()?.length ?? 0;
+    if (count === 0) return labels.publishGroupsRequired;
+    return count > MAX_PUBLISH_GROUPS ? labels.publishGroupsTooMany(MAX_PUBLISH_GROUPS) : "";
+  };
+  /** The groups error as it was shown: the labels may change language meanwhile. */
+  let shownGroupsError = "";
+  const clearGroupsError = (): void => {
+    if (!shownGroupsError || groupsError()) return;
+    // Another error stays: changing the groups doesn't answer it.
+    if (errorLine.textContent === shownGroupsError) errorLine.textContent = "";
+    shownGroupsError = "";
+  };
+  groupsSelect.addEventListener("change", showGroupList);
+  groupsBox.addEventListener("change", () => {
+    clearGroupsError();
+    renderPlan();
+  });
+  showGroupList();
+
+  const layersHeading = el("div", CSS.editsHeading, "");
+  const layerList = el("div", "display:flex;flex-direction:column;gap:4px;");
+  const basemapLine = el("div", CSS.hint, "");
+
+  const actions = el("div", CSS.actions);
+  const dryRunButton = button(labels.publishDryRun, CSS.action, labels.publishDryRunTitle);
+  const publishButton = button(labels.publishRun, CSS.primaryButton, labels.publishRunTitle);
+  const cancelButton = button(labels.publishCancel, CSS.action);
+  cancelButton.style.display = "none";
+  actions.append(dryRunButton, publishButton, cancelButton);
+
+  const status = el("div", CSS.status, "");
+  status.setAttribute("role", "status");
+  status.tabIndex = -1;
+  const errorLine = el("div", CSS.error, "");
+  errorLine.setAttribute("role", "alert");
+  const results = el("div", "display:flex;flex-direction:column;gap:3px;");
+
+  body.append(
+    hint,
+    againHint,
+    blocker,
+    nameLabel,
+    descriptionLabel,
+    tagsLabel,
+    detailsHint,
+    visibilityLabel,
+    groupsBox,
+    layersHeading,
+    layerList,
+    basemapLine,
+    hiddenPublic,
+    actions,
+    status,
+    errorLine,
+    results,
+  );
+  section.append(headerRow, body);
+
+  // The host applies plugin settings after the map is ready. While it loads,
+  // the open panel must already target the incoming project's keys.
+  let incomingState: ReturnType<typeof getGeoLensProjectState> | null = null;
+  const projectState = () => incomingState ?? getGeoLensProjectState();
+  const currentPlan = (): GeoLensPublishPlan | null => {
+    if (!client) return null;
+    const store = useAppStore.getState();
+    // Built on first use, once per plan.
+    let editable: Map<string, GeoLensEditableLayer> | undefined;
+    return planGeoLensPublish({
+      serverUrl: client.baseUrl,
+      layers: store.layers,
+      layerGroups: store.layerGroups,
+      mapView: store.mapView,
+      basemapStyleUrl: store.basemapStyleUrl,
+      basemapVisible: store.basemapVisible,
+      serverBasemaps: capabilities?.basemaps ?? [],
+      state: projectState(),
+      choices,
+      hasPendingEdits: (layer) => {
+        editable ??= new Map(editableLayersForServer(client!.baseUrl).map((l) => [l.id, l]));
+        const entry = editable.get(layer.id);
+        const counts = entry ? pendingCountsFor(entry) : null;
+        return counts !== null && counts.added + counts.changed + counts.deleted > 0;
+      },
+    });
+  };
+
+  /** Why publishing is unavailable on this connection, or "". */
+  const blockedReason = (): string => {
+    if (!client?.apiKey) return labels.publishNeedsKey;
+    if (capabilitiesError) return labels.publishCapabilitiesError(capabilitiesError);
+    if (!capabilities || capabilities.publishContract < 2) return labels.publishUnsupported;
+    if (!capabilities.canUpload) return labels.publishNoPermission;
+    return "";
+  };
+
+  const statusLabel = (value: GeoLensPublishStatus): string =>
+    ({
+      publishable: labels.publishStatusPublishable,
+      lossy: labels.publishStatusLossy,
+      unsupported: labels.publishStatusUnsupported,
+      external: labels.publishStatusExternal,
+    })[value];
+
+  /** What the user judges before publishing: the settings and the layers with their folders. */
+  const listed = (plan: GeoLensPublishPlan | null): string =>
+    JSON.stringify([
+      visibilitySelect.value,
+      groupsSelect.value,
+      chosenGroups(),
+      plan?.entries.map((entry) => {
+        const builder = entry.mapLayer?.style_config?.builder as
+          | Record<string, unknown>
+          | undefined;
+        return [
+          entry.layerId,
+          entry.name,
+          entry.selected,
+          entry.hidden,
+          entry.losses,
+          entry.source?.kind === "url" ? entry.source.url : null,
+          builder?.folder_group_id,
+          builder?.folder_group_name,
+        ];
+      }),
+    ]);
+  let drawn = "";
+  /** The list as it was for the run whose warnings are shown, or as the user changed it since. */
+  let warnedList = "";
+  /** That run's map name, description and tags, or the ones the user was last asked to check. */
+  let warnedDetails = "";
+
+  const renderPlan = (): void => {
+    const plan = currentPlan();
+    drawn = listed(plan);
+    const reason = blockedReason();
+    blocker.textContent = reason;
+    blocker.style.display = reason ? "" : "none";
+    againHint.style.display = plan?.previous?.mapKey ? "" : "none";
+    // The rows are rebuilt, so a focused checkbox needs its focus back.
+    const focused = [...layerList.querySelectorAll("input")].find(
+      (input) => input === document.activeElement,
+    )?.value;
+    layerList.replaceChildren();
+    if (!plan) return;
+    syncName(plan);
+    const published = publishedEntries(plan).length;
+    layersHeading.textContent = plan.entries.length
+      ? labels.publishLayersHeading(published, plan.entries.length)
+      : labels.publishNoLayers;
+    const hiddenCount =
+      visibilitySelect.value === "public"
+        ? publishedEntries(plan).filter((entry) => entry.hidden).length
+        : 0;
+    const hiddenText = hiddenCount ? labels.publishHiddenPublic(hiddenCount) : "";
+    // Setting the same text again would have a screen reader repeat it.
+    if (hiddenPublic.textContent !== hiddenText) hiddenPublic.textContent = hiddenText;
+    for (const entry of plan.entries) {
+      const row = el("div", CSS.editRow);
+      const titleRow = el(entry.mapLayer ? "label" : "div", CSS.titleRow);
+      if (entry.mapLayer) {
+        const checkbox = el("input", "flex:0 0 auto;margin:0;") as HTMLInputElement;
+        checkbox.type = "checkbox";
+        checkbox.value = entry.layerId;
+        checkbox.checked = entry.selected;
+        checkbox.disabled = busy !== null;
+        checkbox.addEventListener("change", () => {
+          // Changing a checkbox doesn't call for another look at the list, unless
+          // it already differed from the one the warnings were given for. A layer
+          // added since the last redraw hasn't been seen yet.
+          const seen = warnedList === drawn && listed(currentPlan()) === drawn;
+          choices.set(entry.layerId, checkbox.checked);
+          renderPlan();
+          if (seen) warnedList = drawn;
+        });
+        titleRow.append(checkbox);
+      }
+      titleRow.append(el("span", `${CSS.editName}flex:1 1 auto;`, entry.name));
+      if (entry.hidden) titleRow.append(el("span", CSS.badge, labels.publishHidden));
+      titleRow.append(
+        entry.selected || !entry.mapLayer
+          ? el(
+              "span",
+              `${CSS.badge}${PUBLISH_STATUS_COLORS[entry.status]}`,
+              statusLabel(entry.status),
+            )
+          : el("span", CSS.badge, labels.publishStatusUnchecked),
+      );
+      row.append(titleRow);
+      if (!entry.selected && entry.mapLayer) {
+        if (entry.publishedBefore) row.append(el("div", CSS.hint, labels.publishUncheckedKept));
+        layerList.append(row);
+        continue;
+      }
+      // The GeoLens server fetches a URL source itself, so say from where.
+      if (entry.source?.kind === "url") {
+        let host = entry.source.url;
+        try {
+          host = new URL(entry.source.url).host;
+        } catch {
+          // Keep the raw URL.
+        }
+        row.append(el("div", CSS.hint, labels.publishImportedFrom(host)));
+      }
+      for (const loss of entry.losses) row.append(el("div", CSS.hint, loss.detail));
+      layerList.append(row);
+    }
+    if (focused !== undefined) {
+      [...layerList.querySelectorAll("input")].find((input) => input.value === focused)?.focus();
+    }
+    const basemapLoss = plan.mapLosses.find((loss) => loss.kind === "basemap");
+    basemapLine.textContent = basemapLoss ? labels.publishBasemap(basemapLoss.detail) : "";
+    basemapLine.style.display = basemapLoss ? "" : "none";
+    const idle = busy === null;
+    dryRunButton.disabled = !idle || !!reason || published === 0;
+    publishButton.disabled = !idle || !!reason || published === 0;
+  };
+
+  // Enter held down would press the button again as soon as the run ends.
+  actions.addEventListener("keydown", (event) => {
+    if (event.repeat && event.key === "Enter") event.preventDefault();
+  });
+  let started = publishButton;
+  const setBusy = (controller: AbortController | null): void => {
+    // The button in use is about to be disabled or hidden, which would drop
+    // the keyboard focus to the page.
+    const active = document.activeElement;
+    const pressed = [dryRunButton, publishButton].find((b) => b === active);
+    if (controller) started = pressed ?? publishButton;
+    const leaving = !controller && (active === status || active === cancelButton);
+    busy = controller;
+    cancelButton.style.display = controller ? "" : "none";
+    // Not Cancel: a second Enter would stop the run.
+    if (controller && pressed) status.focus();
+    nameInput.disabled = !!controller;
+    descriptionInput.disabled = !!controller;
+    tagsInput.disabled = !!controller;
+    visibilitySelect.disabled = !!controller;
+    groupsSelect.disabled = !!controller;
+    groupsList.disabled = !!controller;
+    renderPlan();
+    if (leaving) (started.disabled ? toggle : started).focus();
+  };
+
+  /**
+   * List the warnings to accept, with the button that publishes with them. A
+   * warning that differs only in the item it quotes is shown once, for all of them.
+   */
+  const warningsToAccept = (
+    warnings: readonly GeoLensPublishWarning[],
+    mapName: string,
+  ): HTMLElement => {
+    const alike = new Map<string, GeoLensPublishWarning[]>();
+    for (const warning of warnings) {
+      const item =
+        warning.name === null ? `The map '${mapName}'` : `'${geoLensDatasetTitle(warning.name)}'`;
+      const id = JSON.stringify([warning.code, warning.message.replace(item, ""), warning.fix]);
+      alike.set(id, [...(alike.get(id) ?? []), warning]);
+    }
+    const heading = labels.publishWarningsHeading(alike.size);
+    const box = el("div", CSS.card);
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-label", heading);
+    box.tabIndex = -1;
+    const list = el("ul", "margin:0;padding-inline-start:16px;");
+    for (const same of alike.values()) {
+      // The message quotes the first item only, so the others are named after it.
+      const [{ code, name, message, fix }, ...others] = same;
+      const names = others.map((other) => other.name ?? labels.publishWarningTheMap).join(", ");
+      const text = labels.publishMessage(code, name, message, fix);
+      list.append(
+        el("li", CSS.hint, names ? `${text} ${labels.publishWarningAlsoFor(names)}` : text),
+      );
+    }
+    const accept = button(
+      labels.publishAcceptWarnings,
+      CSS.primaryButton,
+      labels.publishAcceptWarningsTitle,
+    );
+    accept.style.alignSelf = "flex-start";
+    accept.addEventListener("click", () => {
+      // This button goes away when the run starts, so keep the focus nearby.
+      status.focus();
+      void run(false, new Set(warnings.map(publishWarningId)));
+    });
+    box.append(el("div", CSS.editsHeading, heading), list, accept);
+    return box;
+  };
+
+  const showResult = (
+    plan: GeoLensPublishPlan,
+    result: GeoLensPublishResult,
+    toAccept: readonly GeoLensPublishWarning[],
+    sent: { mapName: string; groups?: readonly string[]; tags?: readonly string[] },
+  ): void => {
+    results.replaceChildren();
+    if (toAccept.length) results.append(warningsToAccept(toAccept, sent.mapName));
+    // A publish that stopped first only has the answers of its check.
+    const planned = result.dryRun || result.stopped === "before-publish";
+    const listedIds = new Set(toAccept.map(publishWarningId));
+    const nameByDatasetKey = new Map(
+      plan.entries.filter((e) => e.datasetKey).map((e) => [e.datasetKey!, e.name]),
+    );
+    const entryByLayerKey = new Map(
+      plan.entries.filter((e) => e.mapLayer).map((e) => [e.mapLayer!.key, e]),
+    );
+    const line = (text: string, error = false) =>
+      results.append(el("div", error ? CSS.error : CSS.hint, text));
+    // One final outcome per dataset: a failed or still-running ingest
+    // overrides the action the first apply reported.
+    // Matched by layer id: two layers may share a name.
+    const layerByDatasetKey = new Map(
+      plan.entries.filter((e) => e.datasetKey).map((e) => [e.datasetKey!, e.layerId]),
+    );
+    const failedIds = new Set(result.failed.map((f) => f.layerId));
+    const pendingIds = new Set(result.pending.map((p) => p.layerId));
+    let late = 0;
+    let unchanged = false;
+    for (const dataset of result.datasets) {
+      const name = nameByDatasetKey.get(dataset.datasetKey) ?? dataset.datasetKey;
+      const layerId = layerByDatasetKey.get(dataset.datasetKey);
+      // A failed layer is listed below with its reason, so only its warnings go here.
+      const failed = !planned && !!layerId && failedIds.has(layerId);
+      const waiting = !planned && !!layerId && pendingIds.has(layerId);
+      if (dataset.action === "skip" && !failed && !waiting) unchanged = true;
+      if (waiting) line(labels.publishDatasetPending(name));
+      else if (!failed) {
+        line(
+          labels.publishDatasetAction(name, dataset.action, planned),
+          dataset.action === "error",
+        );
+      }
+      for (const message of dataset.messages) {
+        const { code, severity, message: text, fix = null } = message;
+        if (severity === "info" || (severity === "error" && (failed || waiting))) continue;
+        if (
+          planned &&
+          listedIds.has(publishWarningId({ code, layerId: layerId ?? null, message: text }))
+        )
+          continue;
+        if (!planned && severity === "warning") late++;
+        line(labels.publishMessage(code, name, text, fix), severity === "error");
+      }
+      if (planned) for (const error of dataset.errors) line(`${name}: ${error}`, true);
+    }
+    // GeoLens skips an entry that repeats the last publish, groups and tags included, without
+    // comparing them with what the dataset has now: a group added there since still has access,
+    // and a tag removed there isn't added again.
+    if (sent.groups && unchanged) line(labels.publishUnchangedKeepGroups);
+    if (sent.tags?.length && unchanged) line(labels.publishUnchangedKeepTags);
+    for (const failure of result.failed) {
+      line(labels.publishLayerFailed(failure.name, failure.reason), true);
+      // GeoLens sets a dataset's groups and tags when it imports the upload, so this one has the
+      // ones it had before.
+      if (planned || !plan.previous?.layerKeys[failure.layerId]) continue;
+      if (sent.groups) line(labels.publishLayerKeepsGroups(failure.name), true);
+      if (sent.tags?.length) line(labels.publishLayerTagsNotAdded(failure.name), true);
+    }
+    for (const waiting of result.pending) {
+      if (!result.datasets.some((d) => layerByDatasetKey.get(d.datasetKey) === waiting.layerId)) {
+        line(labels.publishLayerPending(waiting.name));
+      }
+    }
+    if (result.map) {
+      line(labels.publishMapAction(result.map.action, planned), result.map.action === "error");
+      for (const message of result.map.messages) {
+        // A052 only means "wait for the job", which the run already did.
+        if (!planned && message.code === "A052" && result.map.action !== "error") continue;
+        const entry = message.layer ? entryByLayerKey.get(message.layer) : undefined;
+        const { code, message: text, fix = null } = message;
+        if (
+          listedIds.has(publishWarningId({ code, layerId: entry?.layerId ?? null, message: text }))
+        ) {
+          continue;
+        }
+        line(
+          labels.publishMessage(code, entry?.name ?? null, text, fix),
+          message.severity === "error",
+        );
+      }
+      const viewer = result.map.viewerUrl;
+      if (!planned && viewer && result.map.action !== "error") {
+        const link = button(labels.publishOpenMap, CSS.action);
+        link.style.alignSelf = "flex-start";
+        link.addEventListener("click", () => {
+          if (app?.openExternalUrl) app.openExternalUrl(viewer);
+          else window.open(viewer, "_blank", "noopener,noreferrer");
+        });
+        results.append(link);
+      }
+    }
+    // The status line is what a screen reader announces.
+    if (late)
+      status.textContent = `${status.textContent} ${labels.publishLateWarnings(late)}`.trim();
+  };
+
+  const run = async (dryRun: boolean, acceptedWarnings?: ReadonlySet<string>): Promise<void> => {
+    if (!client || busy || blockedReason()) return;
+    const plan = currentPlan();
+    // A project renamed since the last redraw changes the name that is sent.
+    if (plan) syncName(plan);
+    const mapName = nameInput.value.trim();
+    const description = descriptionInput.value.trim();
+    const tags = chosenTags();
+    const details = JSON.stringify([mapName, description, tags]);
+    // The list redraws a moment after a change, and later while changes keep
+    // coming. A layer added, shown or renamed since must be seen before it is sent.
+    // Warnings are accepted for the layers and settings they were given for.
+    if (
+      listed(plan) !== drawn ||
+      (acceptedWarnings && (drawn !== warnedList || details !== warnedDetails))
+    ) {
+      renderPlan();
+      warnedList = drawn;
+      warnedDetails = details;
+      errorLine.textContent = "";
+      status.textContent = labels.publishListChanged;
+      return;
+    }
+    if (!plan || publishedEntries(plan).length === 0) return;
+    if (plan.previous?.mapKey && !mapName) {
+      // The outcome of an earlier run would read as this one's.
+      status.textContent = "";
+      errorLine.textContent = "";
+      nameInput.value = "";
+      nameInput.reportValidity();
+      return;
+    }
+    const tagsProblem = tagsError();
+    if (tagsProblem) {
+      status.textContent = "";
+      errorLine.textContent = tagsProblem;
+      shownTagsError = tagsProblem;
+      tagsInput.focus();
+      return;
+    }
+    const groups = chosenGroups();
+    const groupsProblem = groupsError();
+    if (groupsProblem) {
+      status.textContent = "";
+      errorLine.textContent = groupsProblem;
+      shownGroupsError = groupsProblem;
+      groupInputs()[0]?.focus();
+      return;
+    }
+    warnedList = drawn;
+    warnedDetails = details;
+    let review: HTMLElement | null = null;
+    const controller = new AbortController();
+    setBusy(controller);
+    errorLine.textContent = "";
+    results.replaceChildren();
+    status.textContent = labels.publishApplying;
+    const store = useAppStore.getState();
+    // The keys belong to the project and connection that started the run.
+    const runClient = client;
+    const projectLoad = store.projectLoadCount;
+    const sentName = mapName || store.projectName;
+    const original = projectState();
+    const targetChanged = (): boolean => {
+      const current = projectState();
+      return (
+        useAppStore.getState().projectLoadCount !== projectLoad ||
+        current.serverUrl !== original.serverUrl ||
+        current.mapKey !== original.mapKey
+      );
+    };
+    const rememberKeys = (state: GeoLensPublishResult["state"]): void => {
+      incomingState = null;
+      setGeoLensProjectState(state);
+      const saved = getGeoLensProjectState();
+      const current = useAppStore.getState();
+      const plugins = current.projectPlugins;
+      const changed = JSON.stringify(original) !== JSON.stringify(saved);
+      publishedWithoutSettings = plugins ? null : projectLoad;
+      if (plugins) {
+        // Style reloads restore this snapshot again. Merge into the latest
+        // settings so other plugins' edits during the request survive.
+        current.setProjectPlugins(
+          { ...plugins, settings: { ...plugins.settings, [GEOLENS_PLUGIN_ID]: saved } },
+          changed,
+        );
+      } else if (changed) {
+        useAppStore.setState({ isDirty: true });
+      }
+    };
+    const sent = { mapName: sentName, groups, tags };
+    const keepFirstName = (key: string | null): void => {
+      if (client !== runClient || plan.previous?.mapKey || key !== plan.mapKey) return;
+      nameKey = key;
+      nameInput.value = sentName;
+      nameEdited = true;
+    };
+    try {
+      const result = await runGeoLensPublish(runClient, plan, {
+        visibility: (visibilitySelect.value || undefined) as GeoLensPublishVisibility | undefined,
+        ...sent,
+        description,
+        intent: publicationIntent(
+          capabilities?.statusOrder ?? [],
+          capabilities?.requireMetadataForPublish ?? false,
+        ),
+        dryRun,
+        acceptedWarnings,
+        clientVersion: clientVersion(),
+        maxFileSizeBytes: capabilities?.maxFileSizeBytes,
+        fetchImpl,
+        signal: controller.signal,
+        layers: new Map(useAppStore.getState().layers.map((l) => [l.id, l])),
+        onProgress: (progress) => {
+          status.textContent =
+            progress.phase === "upload"
+              ? labels.publishUploading(progress.done, progress.total)
+              : progress.phase === "process"
+                ? labels.publishProcessing(progress.done, progress.total)
+                : progress.phase === "map"
+                  ? labels.publishSavingMap
+                  : labels.publishApplying;
+        },
+      });
+      const projectChanged = targetChanged();
+      const mapOutcomeUnknown =
+        result.error !== null && result.map === null && result.state.mapKey === plan.mapKey;
+      if (!dryRun && !projectChanged) {
+        const hasIdentity =
+          result.state.mapKey !== null || Object.keys(result.state.layerKeys).length > 0;
+        // A run on another server that left nothing there must not wipe the
+        // keys of the server this project was published to before.
+        if (result.state.serverUrl === original.serverUrl || hasIdentity) {
+          rememberKeys(result.state);
+          if (
+            mapOutcomeUnknown ||
+            (result.map?.mapKey === plan.mapKey &&
+              (result.map.action === "create" || result.map.action === "update"))
+          ) {
+            keepFirstName(result.state.mapKey);
+          }
+        }
+      }
+      if (projectChanged && !dryRun) {
+        status.textContent = labels.publishProjectChanged;
+        return;
+      }
+      if (client !== runClient) {
+        status.textContent = labels.publishConnectionChanged;
+        return;
+      }
+      if (mapOutcomeUnknown && result.error !== null) {
+        status.textContent = "";
+        errorLine.textContent = result.cancelled
+          ? labels.publishCancelledInFlight
+          : labels.publishUnknownOutcome(result.error);
+        showResult(plan, result, [], sent);
+        return;
+      }
+      if (result.stopped) {
+        status.textContent =
+          result.stopped === "before-map"
+            ? labels.publishWarningsBeforeMap
+            : labels.publishWarningsStopped;
+        showResult(plan, result, result.warnings, sent);
+        review = results.firstElementChild as HTMLElement;
+        return;
+      }
+      // A dataset counts as published once this run changed it: not when it was
+      // unchanged, failed or still pending.
+      const unsettled = new Set([
+        ...result.failed.map((f) => f.layerId),
+        ...result.pending.map((p) => p.layerId),
+      ]);
+      const changedKeys = new Set(
+        result.datasets
+          .filter((d) => !["skip", "error", "blocked"].includes(d.action))
+          .map((d) => d.datasetKey),
+      );
+      const anyDataset = plan.entries.some(
+        (e) => e.datasetKey && changedKeys.has(e.datasetKey) && !unsettled.has(e.layerId),
+      );
+      const mapSaved = result.map !== null && result.map.action !== "error";
+      if (!dryRun && mapSaved && !result.error && unsettled.size === 0) keepGroups();
+      status.textContent = dryRun
+        ? labels.publishDryRunDone
+        : mapSaved && (result.error !== null || unsettled.size > 0)
+          ? labels.publishDonePartly
+          : mapSaved
+            ? labels.publishDone
+            : anyDataset
+              ? labels.publishMapFailed
+              : labels.publishNothing;
+      if (result.error) {
+        errorLine.textContent = result.cancelled
+          ? labels.publishCancelled
+          : mapSaved || anyDataset
+            ? labels.publishPartial(result.error)
+            : labels.publishError(result.error);
+      }
+      // Warnings about a project that was closed meanwhile can't be accepted here.
+      showResult(plan, result, projectChanged ? [] : result.warnings, sent);
+    } catch (error) {
+      status.textContent = "";
+      if (error instanceof GeoLensPublishUnknownOutcomeError && !targetChanged()) {
+        // The server may have created what was sent; keep the planned keys so
+        // the retry updates it.
+        rememberKeys(error.state);
+        keepFirstName(error.state.mapKey);
+        errorLine.textContent = error.cancelled
+          ? labels.publishCancelledInFlight
+          : labels.publishUnknownOutcome(error.message);
+        return;
+      }
+      errorLine.textContent = isAbort(error)
+        ? labels.publishCancelled
+        : labels.publishError(messageOf(error));
+    } finally {
+      setBusy(null);
+      // Bring keyboard and screen reader users to the question, unless they
+      // have moved on to another part of the app.
+      const active = document.activeElement;
+      if (review && (!active || active === document.body || section.contains(active))) {
+        // The accept button ends the list, so a long list would leave it out of view.
+        review.focus({ preventScroll: true });
+        review.querySelector("button")?.scrollIntoView({ block: "nearest" });
+      }
+    }
+  };
+
+  toggle.addEventListener("click", () => {
+    open = !open;
+    body.style.display = open ? "flex" : "none";
+    toggle.setAttribute("aria-expanded", String(open));
+    // An open section has its own Publish button below.
+    toggle.textContent = open ? labels.publishClose : labels.publishOpen;
+    toggle.title = open ? labels.publishCloseTitle : labels.publishOpenTitle;
+    if (open) renderPlan();
+  });
+  visibilitySelect.addEventListener("change", renderPlan);
+  dryRunButton.addEventListener("click", () => void run(true));
+  publishButton.addEventListener("click", () => void run(false));
+  cancelButton.addEventListener("click", () => busy?.abort());
+
+  // Moving the view doesn't affect the layer list or the map name.
+  let lastLayers: unknown = null;
+  let lastGroups: unknown = null;
+  let lastBasemap: unknown = null;
+  let lastBasemapVisible: unknown = null;
+  // A style slider changes `layers` on every tick, and a plan compiles every
+  // layer's style, so repaint once the changes settle.
+  let renderTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleRender = (): void => {
+    if (renderTimer) clearTimeout(renderTimer);
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      if (open && client && busy === null) renderPlan();
+    }, 250);
+  };
+  const onProjectRestore = (): void => {
+    incomingState = null;
+    if (open && client) renderPlan();
+  };
+  projectRestoreListeners.add(onProjectRestore);
+  const unsubscribe = useAppStore.subscribe((store, previous) => {
+    if (store.projectLoadCount !== previous.projectLoadCount) {
+      incomingState = normalizeGeoLensProjectState(
+        store.projectPlugins?.settings?.[GEOLENS_PLUGIN_ID],
+      );
+      choices.clear();
+      visibilitySelect.value = "";
+      keepGroups();
+      nameEdited = false;
+      nameInput.value = "";
+      descriptionInput.value = "";
+      tagsInput.value = "";
+      if (!busy) {
+        results.replaceChildren();
+        status.textContent = "";
+        errorLine.textContent = "";
+      }
+      if (open && client) renderPlan();
+      return;
+    }
+    if (
+      (nameEdited || store.projectName === previous.projectName) &&
+      store.layers === lastLayers &&
+      store.layerGroups === lastGroups &&
+      store.basemapStyleUrl === lastBasemap &&
+      store.basemapVisible === lastBasemapVisible
+    ) {
+      return;
+    }
+    lastLayers = store.layers;
+    lastGroups = store.layerGroups;
+    lastBasemap = store.basemapStyleUrl;
+    lastBasemapVisible = store.basemapVisible;
+    scheduleRender();
+  });
+
+  return {
+    element: section,
+    setConnection: (nextClient, nextCapabilities, nextError = null) => {
+      if (nextClient?.baseUrl !== client?.baseUrl) {
+        // Checking a hidden layer was meant for the server it was checked for.
+        for (const [id, checked] of choices) if (checked) choices.delete(id);
+        busy?.abort();
+        results.replaceChildren();
+        status.textContent = "";
+        errorLine.textContent = "";
+      }
+      client = nextClient;
+      capabilities = nextCapabilities;
+      capabilitiesError = nextError;
+      offerGroups(nextCapabilities?.groups ?? []);
+      section.style.display = client ? "flex" : "none";
+      if (open) renderPlan();
+    },
+    refresh: scheduleRender,
+    client: () => client,
+    dispose: () => {
+      unsubscribe();
+      projectRestoreListeners.delete(onProjectRestore);
+      if (renderTimer) clearTimeout(renderTimer);
+      busy?.abort();
+    },
+  };
+}
+
 /**
  * Build the panel DOM and return a teardown. `fetchImpl` is injectable for the
  * same reason the API module's is — the panel logic can be exercised without a
@@ -1682,6 +2886,7 @@ function buildPanel(
   errorLine.style.display = "none";
   const edits = el("div", CSS.edits);
   edits.style.display = "none";
+  const publish = buildPublishSection(app, fetchImpl);
   const list = el("div", CSS.list);
 
   panel.append(
@@ -1695,6 +2900,7 @@ function buildPanel(
     status,
     errorLine,
     edits,
+    publish.element,
     list,
   );
   container.replaceChildren(panel);
@@ -1784,6 +2990,8 @@ function buildPanel(
    */
   const renderEdits = (): void => {
     rowStatusNodes.clear();
+    // A save can clear the unsaved-edits warning the publish plan shows.
+    publish.refresh();
     const client = state.client;
     const layers = client ? editableLayersForServer(client.baseUrl) : [];
     if (!client || layers.length === 0) {
@@ -1863,6 +3071,35 @@ function buildPanel(
       // Re-read from the store: the row was built from a snapshot that may be a
       // few edits old by the time the button is pressed.
       const fresh = currentEditableLayer(layer.id) ?? layer;
+      const handler = getGeoLensSaveHandler();
+      if (handler) {
+        // The host queues the save in its offline edit outbox and syncs it,
+        // with conflict detection against the dataset's current rows.
+        const baseline = await ensureBaseline(client, fresh, state.featureLimit, fetchImpl);
+        const pending = diffFeatures(fresh.geojson, baseline);
+        if (
+          pending.deletes.length > 0 &&
+          !window.confirm(labels.confirmDeletes(pending.deletes.length))
+        ) {
+          return;
+        }
+        const result = await handler({
+          layerId: fresh.id,
+          layerName: fresh.name,
+          datasetId: fresh.datasetId,
+          client,
+          baseline,
+          featureLimit: fresh.featureLimit ?? state.featureLimit,
+        });
+        if (result.errors.length > 0) {
+          showError(labels.savePartial(result.errors.length, result.errors[0]));
+        }
+        status.textContent = result.message ?? labels.savedEdits(result.written);
+        if (result.written > 0) {
+          await refreshVectorTilesForDataset(client, fresh.datasetId, fetchImpl);
+        }
+        return;
+      }
       const outcome = await saveLayerEdits(
         client,
         fresh,
@@ -2105,6 +3342,10 @@ function buildPanel(
     apiKeyInput.value = "";
   };
 
+  // Each connect bumps this; an older attempt that resumes after a newer one
+  // started must not touch the publish section.
+  let connectAttempt = 0;
+
   const capabilitiesFor = async (client: GeoLensClientOptions): Promise<boolean> => {
     const { datasetEditing } = await fetchCapabilities(client, fetchImpl);
     return datasetEditing;
@@ -2113,7 +3354,18 @@ function buildPanel(
   const connect = async (): Promise<void> => {
     const baseUrl = normalizeBaseUrl(baseUrlInput.value);
     if (!baseUrl) return;
-    state.client = { baseUrl, apiKey: apiKeyInput.value.trim() || undefined };
+    const attempt = ++connectAttempt;
+    // Until this attempt's capabilities arrive, Publish must not target the
+    // server the panel was connected to before. Reconnecting to the same
+    // server with the same key leaves a publish in progress alone.
+    const publishing = publish.client();
+    const apiKey = apiKeyInput.value.trim() || undefined;
+    if (publishing?.baseUrl === baseUrl && publishing.apiKey === apiKey) {
+      state.client = publishing;
+    } else {
+      publish.setConnection(null, null);
+      state.client = { baseUrl, apiKey };
+    }
     // Drop the outgoing server's catalog before the new one is queried. Those
     // cards belong to a server this panel is no longer pointed at: their Add
     // buttons would build source paths for the old base URL, and if the new
@@ -2131,11 +3383,33 @@ function buildPanel(
     // display to "" would wipe the inline `display:flex` and collapse to block.
     if (!connected) state.client = null;
     else writeSavedGeoLensServerUrl(baseUrl);
+    // Let queued outbox edits for this server sync with this connection.
+    setActiveGeoLensClient(baseUrl, state.client ? { client: state.client, fetchImpl } : null);
     searchRow.style.display = connected ? "flex" : "none";
     // Ask the server whether it allows dataset editing at all. Public endpoint,
     // and a failure resolves to "no editing", so this never blocks connecting.
     state.editingEnabled = connected && state.client ? await capabilitiesFor(state.client) : false;
     renderEdits();
+    // Publishing reads its own capabilities document; a server too old to have
+    // one leaves the section explaining why it can't publish.
+    // A newer connect owns the publish section; only its publish update is
+    // skipped, the raster-key registration below still runs as before.
+    const publishClient = connected && attempt === connectAttempt ? state.client : null;
+    let publishCapabilities: GeoLensPublishCapabilities | null = null;
+    let capabilitiesError: string | null = null;
+    if (publishClient) {
+      try {
+        publishCapabilities = await fetchPublishCapabilities(publishClient, fetchImpl);
+      } catch (error) {
+        // 404 means the server predates publishing; anything else is a
+        // failure worth showing as such.
+        const status = /HTTP (\d+)/.exec(messageOf(error))?.[1];
+        capabilitiesError = status === "404" ? null : messageOf(error);
+      }
+    }
+    if (attempt === connectAttempt) {
+      publish.setConnection(publishClient, publishCapabilities, capabilitiesError);
+    }
     // Restored private rasters (project reopen, plugin reactivation) are in the
     // store but hold no registered key — and their Add button is disabled, so
     // re-adding is not a path back. The key entered here is the one credential
@@ -2219,6 +3493,7 @@ function buildPanel(
 
   return () => {
     unsubscribe();
+    publish.dispose();
     state.controller?.abort();
   };
 }
@@ -2264,7 +3539,16 @@ function createGeoLensPlugin(config: GeoLensPluginConfig): GeoLibrePlugin {
     clearsStateOnProjectLoad: true,
     getProjectState: snapshotGeoLensProjectState,
     applyProjectState: (_app: GeoLibreAppAPI, value: unknown) => {
-      setGeoLensProjectState(value);
+      const store = useAppStore.getState();
+      if (
+        value !== undefined ||
+        store.projectPlugins !== null ||
+        publishedWithoutSettings !== store.projectLoadCount
+      ) {
+        publishedWithoutSettings = null;
+        setGeoLensProjectState(value);
+      }
+      for (const listener of projectRestoreListeners) listener();
     },
     activate: (app: GeoLibreAppAPI) => {
       appRef = app;
@@ -2299,15 +3583,21 @@ function createGeoLensPlugin(config: GeoLensPluginConfig): GeoLibrePlugin {
       // Baselines are the plugin's own bookkeeping and hold a full copy of each
       // loaded dataset; on reactivation they are read back from the server.
       clearEditSessions();
+      // Queued outbox edits then wait for the panel to be connected again
+      // instead of syncing with a key the user turned off.
+      clearActiveGeoLensClients();
       appRef = null;
     },
   };
 }
 
-export const maplibreGeoLensPlugin: GeoLibrePlugin = createGeoLensPlugin({
-  id: GEOLENS_PLUGIN_ID,
-  name: "GeoLens",
-});
+export const maplibreGeoLensPlugin: GeoLibrePlugin = defineBuiltInPlugin(
+  "maplibre-gl-geolens",
+  createGeoLensPlugin({
+    id: GEOLENS_PLUGIN_ID,
+    name: builtInPluginMetadata("maplibre-gl-geolens").name,
+  }),
+);
 
 /** Exposed for unit tests: build a plugin over an injected transport. */
 export { createGeoLensPlugin };

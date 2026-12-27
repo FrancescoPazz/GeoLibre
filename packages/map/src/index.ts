@@ -2,14 +2,24 @@
 // headless entry leaves this out and tiles inline).
 import "./geojson-vt-worker-factory";
 
-export { MapboxCanvas, type MapboxCanvasProps } from "./MapboxCanvas";
-export { ArcgisCanvas, type ArcgisCanvasProps } from "./ArcgisCanvas";
+export { boundsCenter, focusSearchResult, searchBounds } from "./search-focus";
+// The Mapbox, ArcGIS and Cesium canvases load when a map uses them. A value
+// export of a canvas or its engine here would put that engine's code into the
+// app's first view.
+export const loadMapboxCanvas = () => import("./MapboxCanvas");
+export const loadArcgisCanvas = () => import("./ArcgisCanvas");
+export const loadCesiumCanvas = () => import("./CesiumCanvas");
+export type { MapboxCanvasProps } from "./MapboxCanvas";
+export type { ArcgisCanvasProps } from "./ArcgisCanvas";
+export type { ArcgisEngine, ArcgisEngineMessages } from "./arcgis-engine";
 export {
-  ArcgisEngine,
   ARCGIS_CAPABILITIES,
   ARCGIS_DECK_CAPABILITIES,
-  type ArcgisEngineMessages,
-} from "./arcgis-engine";
+  CESIUM_CAPABILITIES,
+  CESIUM_PANE_CAPABILITIES,
+  MAPBOX_CAPABILITIES,
+} from "./engine-capabilities";
+export { arcgisSceneMode } from "./arcgis-scene-mode";
 export {
   arcgisRasterEffect,
   arcgisUnsupportedStyleSettings,
@@ -23,10 +33,18 @@ export {
   planArcgisBasemap,
 } from "./arcgis-basemap";
 export { ARCGIS_SDK_CDN, ARCGIS_SDK_HOST, ARCGIS_SDK_VERSION } from "./arcgis-sdk";
-export { MapboxEngine, MAPBOX_CAPABILITIES } from "./mapbox-engine";
+export type { MapboxEngine } from "./mapbox-engine";
 export { rendererCapabilities } from "./renderer-capabilities";
 export { resolveMapCrs, type ResolvedMapCrs } from "./map-crs";
 export { requestInitialMapCrsFrame } from "./active-map-crs";
+export {
+  WMTS_PROXY_PATH,
+  WMTS_TILE_PROTOCOL,
+  ensureWmtsTileProtocol,
+  fetchWmtsTileBytes,
+  setWmtsTileFetcher,
+  type WmtsTileFetcher,
+} from "./wmts-tile-protocol";
 export {
   isMapboxSupportedLayer,
   mapboxUnsupportedStyleSettings,
@@ -50,6 +68,7 @@ export {
   type MapCanvasRasterIdentifyResult,
 } from "./MapCanvas";
 export type { MapDiagnosticEvent } from "./map-diagnostic";
+export type { PopupRankLabels } from "./feature-popup";
 export {
   FEATURE_SELECTION_EVENT,
   featuresIntersectingPolygon,
@@ -58,10 +77,39 @@ export {
   type FeatureSelectionRequest,
   type FeatureSelectionShape,
 } from "./feature-selection";
+export {
+  cancelActiveFeatureSelection,
+  FEATURE_SELECTION_CANCEL_EVENT,
+  FEATURE_SELECTION_FINISH_EVENT,
+  FEATURE_SELECTION_UNDO_EVENT,
+  finishFeatureSelection,
+  getFeatureSelectionUiState,
+  subscribeFeatureSelectionUiState,
+  undoFeatureSelectionVertex,
+  type FeatureSelectionUiState,
+} from "./map-feature-selection";
+export { MAX_MOBILE_PIXEL_RATIO, resolveMapPixelRatio } from "./mobile-pixel-ratio";
+export {
+  buildIdentifyQueryGeometry,
+  isTouchIdentifyActive,
+  queryIdentifyFeatures,
+  sortIdentifyFeaturesByGeometryPriority,
+  TOUCH_IDENTIFY_HIT_RADIUS_PX,
+  type GeometryTypedFeature,
+  type IdentifyQueryGeometry,
+  type IdentifyScreenPoint,
+} from "./touch-identify";
 export { PANEL_RESIZE_END_EVENT, PANEL_RESIZE_START_EVENT } from "./map-resize";
-export { SecondaryMapCanvas, type SecondaryMapCanvasProps } from "./SecondaryMapCanvas";
-export { CesiumCanvas, type CesiumCanvasProps } from "./CesiumCanvas";
-export { getPrimaryCesiumControlHost } from "./cesium-control-host";
+export {
+  SecondaryMapCanvas,
+  type PaneLayerMirror,
+  type SecondaryMapCanvasProps,
+} from "./SecondaryMapCanvas";
+export type { CesiumCanvasProps } from "./CesiumCanvas";
+export {
+  getPrimaryCesiumControlHost,
+  resetPrimaryCesiumBuiltInControlState,
+} from "./cesium-primary-state";
 export {
   allowsCredentials,
   layerRequestHeaders,
@@ -79,7 +127,18 @@ export {
 // a value export here would drag the widget chrome onto the 2D boot path that
 // `CesiumCanvas`'s dynamic import exists to keep it off.
 export type { CesiumWidgetControlLabels } from "./cesium-widget-controls";
-export { isCesiumSupportedLayerType } from "./cesium-layer-sync";
+export { isCesiumSupportedLayerType } from "./cesium-layer-records";
+export type {
+  CesiumPointCloudBridge,
+  CesiumPointCloudSnapshot,
+  CesiumPointCloudSummary,
+} from "./cesium-layer-sync";
+export type {
+  PointCloudClassStyle,
+  PointCloudClassStyleMap,
+  PointCloudColorScheme,
+} from "./cesium-point-cloud";
+export type { PointCloudNodeRange } from "./cesium-point-cloud-stream";
 export {
   classifyLayer,
   type LayerKind,
@@ -87,14 +146,7 @@ export {
   type SupportedLayerKinds,
 } from "./layer-kind";
 export { arcgisVectorStyle } from "./vector-style";
-export {
-  CESIUM_CAPABILITIES,
-  CESIUM_PANE_CAPABILITIES,
-  CesiumEngine,
-  type CesiumEngineOptions,
-  type CesiumSceneHandle,
-  resetPrimaryCesiumBuiltInControlState,
-} from "./cesium-engine";
+export type { CesiumEngine, CesiumEngineOptions, CesiumSceneHandle } from "./cesium-engine";
 export {
   applyMapViewToCamera,
   cameraFovy,
@@ -116,6 +168,7 @@ export {
   MAPLIBRE_CAPABILITIES,
   type BuiltInMapControl,
   type CameraIdleEvent,
+  type FitBoundsOptions,
   type FlyToCamera,
   type IdentifiedFeature,
   type ManualPlacementOptions,
@@ -159,8 +212,10 @@ export {
 export {
   buildGeneratedGeometry,
   buildInvertedMask,
+  generatedGeometryForStyle,
   generatedGeometryKinds,
   lineDecorationColorValue,
+  loadGeometryBuffer,
 } from "./derived-geometry";
 export { ResetBearingControl } from "./reset-bearing-control";
 export { MapboxGlobeControl, type MapboxGlobeControlOptions } from "./mapbox-globe-control";
@@ -182,6 +237,7 @@ export { isPlaceholderLayer, placeholderMessage } from "./placeholders";
 export {
   buildProtomapsBasemapStyle,
   registerOfflineBasemapStyle,
+  registerPersistentOfflineBasemapStyle,
   evictOfflineBasemapStyle,
   isOfflineBasemapSentinel,
   OFFLINE_BASEMAP_SENTINEL_PREFIX,
@@ -202,9 +258,15 @@ export {
   ensureRemotePMTilesArchive,
   hasPMTilesArchive,
   registerPMTilesArchive,
+  registerPMTilesRangeSource,
   unregisterPMTilesArchive,
+  unregisterPMTilesSource,
 } from "./pmtiles-archive";
-export { setExternalDeckLayerOrderHandler } from "./layer-sync";
+export {
+  nextSourceReloadRevision,
+  normalizeSourceReloadRevision,
+  setExternalDeckLayerOrderHandler,
+} from "./layer-sync";
 export {
   createPMTilesStoreLayer,
   pmtilesNativeLayerIds,
@@ -213,34 +275,13 @@ export {
   type PMTilesArchiveInfo,
   type PMTilesStoreLayerOptions,
 } from "./pmtiles-layer";
-export {
-  buildMapboxStyle,
-  mapboxStyleToJson,
-  type ExportableLayer,
-  type MapboxStyleExportOptions,
-  type MapboxStyleExportResult,
-} from "./mapbox-style-export";
-export { buildGeoLibreQueryStyle, geoLibreStyleSourceName } from "./query-param-style";
+export { OGC_SCALE_DENOMINATOR_AT_ZOOM_0 } from "./scale-denominator";
+export { geoLibreStyleSourceName } from "./query-style-source-name";
 export {
   applyMapboxStyleImport,
   parseMapboxStyle,
   type MapboxStyleImportResult,
 } from "./mapbox-style-import";
-export {
-  buildSld,
-  OGC_SCALE_DENOMINATOR_AT_ZOOM_0,
-  type SldExportableLayer,
-  type SldExportOptions,
-  type SldExportResult,
-} from "./sld-export";
-export { applySldImport, parseSld, type SldImportResult } from "./sld-import";
-export {
-  buildQml,
-  type QmlExportableLayer,
-  type QmlExportOptions,
-  type QmlExportResult,
-} from "./qml-export";
-export { applyQmlImport, parseQml, type QmlImportResult } from "./qml-import";
 export { loadMarkerSvgImage, markerIconSizeValue, renderMarkerCanvas } from "./markers";
 export {
   isArcGISImageServiceLayer,
@@ -250,3 +291,89 @@ export {
   type WmsIdentifyProjection,
   type WmsIdentifyProjectionResolver,
 } from "./identify-sources";
+export {
+  StreamingLayerController,
+  type StreamingConnectionStatus,
+  type StreamingLayerControllerCallbacks,
+  type StreamingSubscriptionHandle,
+  type StreamingTransportAdapters,
+} from "./streaming-controller";
+export {
+  createCachedCogRangeClient,
+  getByteRangeCache,
+  hasSensitiveAuthHeaders,
+  MAX_CACHED_BYTE_RANGE_BYTES,
+  parseHttpByteRangeHeader,
+  setByteRangeCache,
+  type ByteRangeCache,
+  type ByteRangeCacheEntry,
+  type ByteRangeCacheMeta,
+  type CogClientResponseLike,
+  type CogRangeClientLike,
+} from "./range-cache";
+export {
+  buildGeoArrowBinaryData,
+  buildGeoArrowDeckLayerDescriptor,
+  buildGeoArrowDeckOptionsFromLayer,
+  canRenderLayerWithGeoArrowDeck,
+  evaluateGeoArrowBrushMask,
+  getGeoArrowDeckOverlayHost,
+  onGeoArrowDeckOverlayHostChange,
+  parseCssColorRgba,
+  releaseSharedGeoArrowDeckLayers,
+  resolveGeoArrowPickedFeature,
+  setGeoArrowDeckOverlayHost,
+  syncSharedGeoArrowDeckLayers,
+  triangulatePolygonRingsInto,
+  type DeckBinaryAttribute,
+  type DeckBinaryLinesSection,
+  type DeckBinaryPointsSection,
+  type DeckBinaryPolygonsSection,
+  type GeoArrowBinaryData,
+  type GeoArrowBinaryPaths,
+  type GeoArrowBinaryPoints,
+  type GeoArrowBinaryPolygons,
+  type GeoArrowBrushPredicate,
+  type GeoArrowDeckLayerDescriptor,
+  type GeoArrowDeckOptions,
+  type GeoArrowDeckOverlayHost,
+  type RgbaTuple,
+} from "./geoarrow-deck-layer";
+export {
+  buildColorRampLut,
+  compileRasterGlslShader,
+  compileRasterWgslShader,
+  detectRasterGpuBackend,
+  detectRasterGpuBackendAsync,
+  evaluateRasterShaderCpu,
+  packRasterShaderUniforms,
+  parseBandMathExpression,
+  spectralIndexFormula,
+  type BandMathNode,
+  type ContrastStretchMode,
+  type RasterGpuBackend,
+  type RasterShaderSpec,
+  type SpectralIndexPreset,
+} from "./raster-shader-pipeline";
+export {
+  disposeSharedRasterShaderHost,
+  getSharedRasterShaderHost,
+  packBandsToRgbaSlices,
+  RasterShaderRuntimeHost,
+  type RasterShaderHostCacheStats,
+  type RasterShaderHostOptions,
+  type RasterShaderRenderResult,
+  type WebGl2ContextLike,
+  type WebGpuBufferLike,
+  type WebGpuCommandEncoderLike,
+  type WebGpuDeviceLike,
+  type WebGpuRenderPassEncoderLike,
+  type WebGpuTextureLike,
+} from "./raster-shader-host";
+export {
+  isValidPersistedShaderSpec,
+  referencedBandsForShaderSpec,
+  renderCogTileWithShader,
+  resolveCogShaderSpec,
+  unpackRgbaTileToBands,
+} from "./cog-imagery";

@@ -12,7 +12,8 @@ import {
   type LabelStyle,
 } from "@geolibre/core";
 import { Button } from "@geolibre/ui";
-import { SKETCHES_SOURCE_KIND, TIME_SLIDER_SOURCE_KIND } from "@geolibre/plugins";
+import { SKETCHES_SOURCE_KIND } from "@geolibre/plugins/geo-editor-state";
+import { TIME_SLIDER_SOURCE_KIND } from "@geolibre/plugins/time-slider-state";
 import {
   arcgisRasterEffect,
   arcgisUnsupportedStyleSettings,
@@ -58,7 +59,7 @@ import { ZoomRangeControls } from "./style-panel/ZoomRangeControls";
 
 interface StylePanelProps {
   mapControllerRef: RefObject<MapEngine | null>;
-  /** Bumped when the map (re)initializes; see {@link useQuickFilterProfiles}. */
+  /** Bumped when the map (re)initializes; see `useQuickFilterProfiles`. */
   mapReadyGeneration?: number;
   onResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
   /** Incremented when another part of the UI explicitly requests this panel. */
@@ -278,6 +279,7 @@ export function StylePanel({
     !isPluginPaintedLayer &&
     !isServiceStyledLayer &&
     (layer.type === "geojson" ||
+      layer.type === "streaming" ||
       layer.type === "vector-tiles" ||
       layer.type === "mbtiles" ||
       hasExternalNativeLayers(layer) ||
@@ -292,7 +294,8 @@ export function StylePanel({
   const hasRasterPaintControls =
     !isPluginPaintedLayer &&
     (isRasterPaintLayer(layer.type) || isRasterTileLayer || isDeckRasterLayer);
-  const hasTextMarkerControls = layer.type === "geojson" && hasTextMarkerFeatures(layer);
+  const hasTextMarkerControls =
+    (layer.type === "geojson" || layer.type === "streaming") && hasTextMarkerFeatures(layer);
   // Quick filters compile to the per-feature MapLibre filter layer sync already
   // applies, so they are offered exactly where that filter reaches: the layer
   // types `withFeatureFilters` covers, plus any layer whose control registered
@@ -311,6 +314,7 @@ export function StylePanel({
     !hasExternalDeckLayer(layer) &&
     !isNativeDocumentScene &&
     (layer.type === "geojson" ||
+      layer.type === "streaming" ||
       layer.type === "vector-tiles" ||
       layer.type === "mbtiles" ||
       hasExternalNativeLayers(layer));

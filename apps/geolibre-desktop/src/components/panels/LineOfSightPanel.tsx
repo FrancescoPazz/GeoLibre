@@ -8,7 +8,7 @@ import {
   subscribeLineOfSight,
   type LineOfSightState,
   type LngLatAlt,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/rer-3d-tools";
 import { Button, Input, Label } from "@geolibre/ui";
 import { Check, Eraser, Eye, TriangleAlert, X } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useState, useSyncExternalStore } from "react";

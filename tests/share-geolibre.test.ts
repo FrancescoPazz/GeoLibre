@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createEmptyProject, serializeProject, type LayerStyle } from "@geolibre/core";
+import {
+  createEmptyProject,
+  parseProject,
+  serializeProject,
+  type LayerStyle,
+} from "@geolibre/core";
 import {
   DEFAULT_PROJECT_TITLE,
   DEFAULT_SHARE_BASE_URL,
@@ -13,6 +18,7 @@ import {
   resolveShareBaseUrl,
   resolveShareHost,
   revokeShare,
+  sanitizeSharedProjectContent,
   SHARE_URL_ENV,
   sharedProjectContentMatches,
   shareHostLabel,
@@ -21,6 +27,8 @@ import {
   uploadProjectToShare,
   verifySharePassword,
 } from "../apps/geolibre-desktop/src/lib/share-geolibre";
+import { EMBEDDED_RASTER_KEY } from "../packages/plugins/src/plugins/raster-project-data";
+import { geojsonLayer } from "./helpers/layer-fixtures";
 
 const PROJECT_DTO = {
   username: "giswqs",
@@ -30,6 +38,22 @@ const PROJECT_DTO = {
   rawJsonUrl: "https://share.geolibre.app/giswqs/my-map.geolibre.json",
 };
 const BASE = "https://share.geolibre.app";
+
+it("removes embedded GeoTIFFs from shared projects and remote-save comparisons", () => {
+  const project = createEmptyProject("Local raster");
+  project.layers = [
+    geojsonLayer({
+      type: "cog",
+      source: { type: "raster" },
+      geojson: undefined,
+      metadata: { rasterSource: "file", [EMBEDDED_RASTER_KEY]: "SUkqAA==" },
+    }),
+  ];
+  const local = serializeProject(project);
+  const shared = sanitizeSharedProjectContent(local);
+  assert.equal(parseProject(shared).layers[0].metadata[EMBEDDED_RASTER_KEY], undefined);
+  assert.equal(sharedProjectContentMatches(shared, local), true);
+});
 
 function fakeFetch(
   status: number,
@@ -603,6 +627,52 @@ describe("fetchProjectShares", () => {
     assert.equal(
       shares[0].viewerUrl,
       "https://share.geolibre.app/viewer?url=https%3A%2F%2Fexample.com%2Fp%3Fa%3D1%26b%3D2%23frag",
+    );
+  });
+
+  it("paginates across multiple pages when total exceeds the page limit", async () => {
+    const urls: string[] = [];
+    const fn: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      urls.push(url);
+      if (urls.length === 1) {
+        return new Response(
+          JSON.stringify({
+            shares: [
+              { id: "s1", slug: "alpha", title: "Alpha" },
+              { id: "s2", slug: "beta", title: "Beta" },
+            ],
+            total: 3,
+            limit: 2,
+            offset: 0,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          shares: [{ id: "s3", slug: "gamma", title: "Gamma" }],
+          total: 3,
+          limit: 2,
+          offset: 2,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const shares = await fetchProjectShares({
+      token: "glb_secrettoken",
+      baseUrl: "https://share.geolibre.app",
+      fetchImpl: fn,
+    });
+
+    assert.deepEqual(urls, [
+      "https://share.geolibre.app/api/shares",
+      "https://share.geolibre.app/api/shares?limit=2&offset=2",
+    ]);
+    assert.deepEqual(
+      shares.map((s) => s.id),
+      ["s1", "s2", "s3"],
     );
   });
 });

@@ -1,4 +1,9 @@
-import { normalizeModelGraph, useAppStore } from "@geolibre/core";
+import {
+  contiguousGeometryBounds,
+  materializeLayerGeoJson,
+  normalizeModelGraph,
+  useAppStore,
+} from "@geolibre/core";
 import {
   ALGORITHMS,
   VECTOR_TOOLS,
@@ -18,13 +23,19 @@ import {
   type WhiteboxLayerInput,
   type WhiteboxTool,
 } from "@geolibre/processing";
-import { SKETCHES_SOURCE_KIND, addRasterToMap } from "@geolibre/plugins";
-import type { Feature, FeatureCollection } from "geojson";
+import { SKETCHES_SOURCE_KIND } from "@geolibre/plugins/geo-editor-state";
+import { addRasterToMap } from "@geolibre/plugins/maplibre-raster";
+import type { Feature, FeatureCollection, Point, Polygon } from "geojson";
 import type { RefObject } from "react";
-import type { MapEngine } from "@geolibre/map";
+import {
+  boundsCenter,
+  focusSearchResult,
+  imageBlobToDataUrl,
+  searchBounds,
+  type MapEngine,
+} from "@geolibre/map";
 import { isTiff } from "./binary-output";
 import { beginProcessingRun } from "../processing-history";
-import { imageBlobToDataUrl } from "@geolibre/map";
 import { styleParamPatch } from "./style-params";
 import {
   base64ToBytes,
@@ -33,20 +44,15 @@ import {
   tileOptionsFromParams,
 } from "./raster-params";
 import { parameterKind } from "../whitebox-param-kind";
+import { wasmByteLimitForKind } from "@geolibre/processing/wasm-input-limits";
 import { canUseLayerForParameter, fetchLayerBytes } from "../whitebox-layer-inputs";
 import { createAppAPI } from "../../hooks/usePlugins";
 import { buildModelToolCatalog } from "../model-tool-catalog";
-import {
-  SCRIPT_MAP_CONTROL_EVENT,
-  SCRIPTABLE_MAP_CONTROLS,
-  SCRIPTABLE_PANELS,
-  getScriptIdentify,
-  isScriptableMapControl,
-  isScriptablePanel,
-  recordScriptMapControl,
-  setScriptIdentify,
-  type ScriptMapControlDetail,
-} from "./ui-controls";
+import { buildProjectSnapshot } from "../build-project-snapshot";
+import { withIdentifyTarget } from "../lightweight-html-export";
+import { buildSelfContainedLayers } from "../self-contained-layers";
+import { setControlVisible } from "./set-control-visible";
+import { getScriptIdentify, setScriptIdentify } from "./ui-controls";
 
 // The scripting command surface, shared by every programmatic entry point: the
 // Jupyter widget's postMessage bridge (useCommandBridge) and the in-app Python
@@ -102,7 +108,9 @@ function addWhiteboxRasterOutput(
   fileName: string,
 ): Promise<string> {
   const file = new File([bytes as BlobPart], fileName, { type: "image/tiff" });
-  return addRasterToMap(createAppAPI(controllerRefFrom(getController)), file, { name });
+  return addRasterToMap(createAppAPI(controllerRefFrom(getController)), file, {
+    name,
+  });
 }
 
 function whiteboxToolName(tool: WhiteboxTool): string {
@@ -149,6 +157,73 @@ function requireLayerId(params: Record<string, unknown>): string {
   return id;
 }
 
+function extractFocusGeometry(raw: unknown): Point | Polygon | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
+    return obj.features.length > 0 ? extractFocusGeometry(obj.features[0]) : null;
+  }
+  if (obj.type === "Feature") {
+    return extractFocusGeometry(obj.geometry);
+  }
+  if (
+    obj.type === "Point" &&
+    Array.isArray(obj.coordinates) &&
+    obj.coordinates.length >= 2 &&
+    Number.isFinite(obj.coordinates[0]) &&
+    Number.isFinite(obj.coordinates[1])
+  ) {
+    return {
+      type: "Point",
+      coordinates: [Number(obj.coordinates[0]), Number(obj.coordinates[1])],
+    };
+  }
+  if (obj.type === "Polygon" && Array.isArray(obj.coordinates) && obj.coordinates.length > 0) {
+    for (const ring of obj.coordinates) {
+      if (
+        !Array.isArray(ring) ||
+        ring.length < 4 ||
+        !ring.every(
+          (pt) =>
+            Array.isArray(pt) &&
+            Number.isFinite(pt[0]) &&
+            Number.isFinite(pt[1]) &&
+            Math.abs(pt[0]) <= 180 &&
+            Math.abs(pt[1]) <= 90,
+        )
+      )
+        return null;
+      const last = ring.at(-1) as unknown[];
+      if (ring[0][0] !== last[0] || ring[0][1] !== last[1]) return null;
+    }
+    return obj as unknown as Polygon;
+  }
+  if (obj.type === "MultiPolygon" && Array.isArray(obj.coordinates) && obj.coordinates.length > 0) {
+    const firstPoly = obj.coordinates[0];
+    if (Array.isArray(firstPoly) && firstPoly.length > 0) {
+      return extractFocusGeometry({ type: "Polygon", coordinates: firstPoly });
+    }
+  }
+  return null;
+}
+
+function polygonBbox(polygon: Polygon): [number, number, number, number] | null {
+  const bounds = contiguousGeometryBounds(polygon);
+  if (bounds.invalid || bounds.count === 0) return null;
+  const east =
+    bounds.maxLon > 180 && bounds.maxLon - bounds.minLon < 360
+      ? bounds.maxLon - 360
+      : bounds.maxLon;
+  return searchBounds([bounds.minLon, bounds.minLat, east, bounds.maxLat]);
+}
+
+/**
+ * Shared focus-highlight disposer per live map engine so transports
+ * (command bridge, notebook bridge, Jupyter relay, Python console) replace
+ * and clear each other's highlight consistently without leaking across engines.
+ */
+const activeFocusDisposers = new WeakMap<MapEngine, () => void>();
+
 /**
  * Build the scripting command handlers over the live store + map controller.
  *
@@ -157,6 +232,16 @@ function requireLayerId(params: Record<string, unknown>): string {
  */
 export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers {
   const { getController } = deps;
+  let ownedFocusDispose: (() => void) | null = null;
+  const clearFocusHighlight = (engine: MapEngine | null): void => {
+    const active = engine ? activeFocusDisposers.get(engine) : undefined;
+    if (engine) activeFocusDisposers.delete(engine);
+    active?.();
+    if (ownedFocusDispose && ownedFocusDispose !== active) {
+      ownedFocusDispose();
+    }
+    ownedFocusDispose = null;
+  };
 
   const handlers: ScriptingHandlers = {
     // -- view / camera ------------------------------------------------------
@@ -177,6 +262,62 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         .setMapView(params as Parameters<ReturnType<typeof useAppStore.getState>["setMapView"]>[0]);
       return null;
     },
+    focusLocation: (params) => {
+      if (params.clear === true) {
+        clearFocusHighlight(getController());
+        return { cleared: true };
+      }
+
+      const engine = getController();
+      let lat = typeof params.lat === "number" && Number.isFinite(params.lat) ? params.lat : null;
+      let lon = typeof params.lon === "number" && Number.isFinite(params.lon) ? params.lon : null;
+      let bbox = searchBounds(params.bbox);
+      const geometry = extractFocusGeometry(params.geojson);
+      const label = typeof params.label === "string" ? params.label : undefined;
+
+      if (geometry?.type === "Polygon") {
+        const extent = polygonBbox(geometry);
+        if (!extent) throw new Error("Invalid focusLocation polygon");
+        bbox ??= extent;
+      }
+      if (geometry?.type === "Point") {
+        [lon, lat] = geometry.coordinates;
+      } else if (bbox && (lat === null || lon === null)) {
+        const [cx, cy] = boundsCenter(bbox);
+        lon ??= cx;
+        lat ??= cy;
+      }
+      if (lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+        throw new Error("focusLocation requires valid coordinates, bbox, or geojson");
+      }
+      clearFocusHighlight(engine);
+      const rawDispose = focusSearchResult(
+        engine,
+        [lon, lat],
+        bbox,
+        geometry?.type === "Polygon" ? geometry : undefined,
+        typeof params.zoom === "number" ? params.zoom : undefined,
+        13,
+        typeof params.pitch === "number" ? params.pitch : undefined,
+      );
+      let disposed = false;
+      const nextDispose = rawDispose
+        ? () => {
+            if (disposed) return;
+            disposed = true;
+            rawDispose();
+          }
+        : null;
+      ownedFocusDispose = nextDispose;
+      if (engine && nextDispose) activeFocusDisposers.set(engine, nextDispose);
+
+      return {
+        focused: true,
+        ...(label ? { label } : {}),
+        center: [lon, lat] as [number, number],
+        ...(bbox ? { bbox } : {}),
+      };
+    },
 
     // -- queries ------------------------------------------------------------
     identify: (params) => {
@@ -188,7 +329,7 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       const layerId = requireLayerId(params);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
       if (!layer) throw new Error(`No layer with id "${layerId}"`);
-      return layer.geojson?.features ?? [];
+      return materializeLayerGeoJson(layer)?.features ?? [];
     },
     getSelectedFeatures: () => {
       // Selection is a single layer+feature pair in the store; return it as a
@@ -198,7 +339,7 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       const { selectedLayerId, selectedFeatureId } = state;
       if (!selectedLayerId || !selectedFeatureId) return [];
       const layer = state.layers.find((item) => item.id === selectedLayerId);
-      const features = layer?.geojson?.features ?? [];
+      const features = materializeLayerGeoJson(layer)?.features ?? [];
       // Mirror the controller's id convention (String(feature.id ?? index)) so a
       // selectedFeatureId derived from an index still resolves.
       const match = features.find(
@@ -304,6 +445,83 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         .setLayerStyle(requireLayerId(params), params.style as Record<string, unknown>);
       return null;
     },
+    setLabels: (params) => {
+      const layerId = requireLayerId(params);
+      const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
+      if (!layer) throw new Error(`No layer with id "${layerId}"`);
+      const patch = params.labels;
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+        throw new Error("setLabels: labels must be an object");
+      }
+      const merged = {
+        ...layer.style.labels,
+        ...(patch as Partial<typeof layer.style.labels>),
+      };
+      if (
+        typeof merged.minZoom === "number" &&
+        typeof merged.maxZoom === "number" &&
+        merged.minZoom > merged.maxZoom
+      ) {
+        throw new Error(
+          `setLabels: merged minZoom (${merged.minZoom}) must be <= maxZoom (${merged.maxZoom})`,
+        );
+      }
+      useAppStore.getState().setLayerStyle(layerId, { labels: merged });
+      return merged;
+    },
+    setFilter: (params) => {
+      const layerId = requireLayerId(params);
+      const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
+      if (!layer) throw new Error(`No layer with id "${layerId}"`);
+      let expression = params.expression;
+      if (typeof expression === "string") {
+        const trimmed = expression.trim();
+        if (!trimmed) {
+          expression = null;
+        } else {
+          try {
+            expression = JSON.parse(trimmed);
+          } catch {
+            throw new Error("setFilter: expression string is not valid JSON");
+          }
+        }
+      }
+      if (expression === undefined || expression === null) {
+        useAppStore.getState().setLayerFilterExpression(layerId, null);
+        return null;
+      }
+      if (!Array.isArray(expression)) {
+        throw new Error("setFilter: expression must be a MapLibre expression array or null");
+      }
+      if (expression.length === 0) {
+        useAppStore.getState().setLayerFilterExpression(layerId, null);
+        return null;
+      }
+      if (typeof expression[0] !== "string" || !expression[0].trim()) {
+        throw new Error("setFilter: expression must start with an operator string");
+      }
+      useAppStore.getState().setLayerFilterExpression(layerId, expression);
+      return expression;
+    },
+    setRenderer: (params) => {
+      const renderer = params.renderer;
+      /* eslint-disable local/no-renderer-kind-checks -- validating the setRenderer command argument itself */
+      if (
+        renderer !== "maplibre" &&
+        renderer !== "cesium" &&
+        renderer !== "mapbox" &&
+        renderer !== "arcgis"
+      ) {
+        /* eslint-enable local/no-renderer-kind-checks */
+        throw new Error(
+          `setRenderer: renderer must be "maplibre", "cesium", "mapbox", or "arcgis", got ${JSON.stringify(
+            renderer,
+          )}`,
+        );
+      }
+      useAppStore.getState().setPrimaryRenderer(renderer);
+      return renderer;
+    },
     setBasemap: (params) => {
       // Validate the scheme: reject undefined/non-string (would store the literal
       // "undefined") and non-http(s) schemes like javascript:/data: that would
@@ -318,65 +536,7 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
     // -- UI state (not saved in the project) ---------------------------------
     setIdentify: (params) => setScriptIdentify(params.layerId),
     getIdentify: () => getScriptIdentify(),
-    setControlVisible: (params) => {
-      const control = params.control;
-      const visible = Boolean(params.visible);
-      const options = params.options;
-      if (
-        options !== undefined &&
-        (options === null || typeof options !== "object" || Array.isArray(options))
-      ) {
-        throw new Error("setControlVisible: options must be an object");
-      }
-      if (isScriptablePanel(control)) {
-        // The shared helpers make opens idempotent. Always forward a close
-        // so it can cancel initialization before a panel becomes visible.
-        // Options (Measure's collapsed state and units, Minimap's size) are
-        // validated by the panel itself (GeoLibre#3241).
-        const app = createAppAPI(controllerRefFrom(getController));
-        if (!visible) app.closeControlPanel(control);
-        else if (options === undefined) app.openControlPanel(control);
-        else app.openControlPanel(control, options);
-        return visible;
-      }
-      if (options !== undefined) {
-        throw new Error("setControlVisible: options are only supported for measure and minimap");
-      }
-      if (isScriptableMapControl(control)) {
-        // Record before applying. The controller is created asynchronously, so a
-        // command flushed right after `geolibre:ready` can find none, and a
-        // renderer swap or project load drops what the old one had mounted.
-        // `useScriptControlRestore` replays this record onto each new
-        // controller, which is also what makes this work in `?maponly` embeds
-        // where no toolbar is mounted to re-apply anything.
-        recordScriptMapControl(control, visible);
-        // The boolean this returns is deliberately not gated on. It is not a
-        // clean success flag: on the MapLibre engine `addNavigationControl` and
-        // friends return false when the control is *already* mounted, so an
-        // idempotent `show_control` on a shown control -- normal for an API that
-        // sets absolute state rather than toggling -- would report failure.
-        // `toggleMapControl` can check it only because it always flips, so it
-        // never asks for a state that already holds. Telling a real refusal
-        // (Mapbox declines to hide attribution) from that benign case needs a
-        // visibility getter on MapEngine, which does not exist yet.
-        getController()?.setBuiltInControlVisible(control, visible);
-        // The toolbar, when mounted, owns the checkmark state and re-applies it
-        // on a renderer swap, so it has to hear about the change or it would
-        // undo it.
-        window.dispatchEvent(
-          new CustomEvent<ScriptMapControlDetail>(SCRIPT_MAP_CONTROL_EVENT, {
-            detail: { control, visible },
-          }),
-        );
-        return visible;
-      }
-      throw new Error(
-        `setControlVisible: unknown control ${JSON.stringify(control)}; expected one of ${[
-          ...SCRIPTABLE_PANELS,
-          ...SCRIPTABLE_MAP_CONTROLS,
-        ].join(", ")}`,
-      );
-    },
+    setControlVisible: (params) => setControlVisible(controllerRefFrom(getController), params),
     zoomToLayer: (params) => {
       const layerId = requireLayerId(params);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
@@ -502,12 +662,18 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
             );
           }
           if (kind === "vector_in") {
-            if (!layer.geojson) {
+            const materialized = materializeLayerGeoJson(layer);
+            if (!materialized) {
               throw new Error(`Layer "${layer.name}" has no in-memory GeoJSON for "${param.name}"`);
             }
-            inputs.push({ name: layer.name, kind, geojson: layer.geojson });
+            inputs.push({ name: layer.name, kind, geojson: materialized });
           } else {
-            const bytes = await fetchLayerBytes(layer);
+            const bytes = await fetchLayerBytes(layer, {
+              maxBytes: wasmByteLimitForKind(
+                kind === "raster_in" || kind === "lidar_in" ? kind : "file_in",
+              ),
+              inputName: param.name,
+            });
             if (!bytes) {
               throw new Error(`Layer "${layer.name}" is not fetchable for "${param.name}"`);
             }
@@ -745,7 +911,9 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         if (!descriptor || !node.provider || !node.toolId) {
           throw new Error(`Unknown Model Builder tool "${node.toolId ?? ""}"`);
         }
-        const toolParams: Record<string, unknown> = { ...(node.parameters ?? {}) };
+        const toolParams: Record<string, unknown> = {
+          ...(node.parameters ?? {}),
+        };
         for (const edge of incoming.get(node.id) ?? []) {
           const layerId = produced.get(edge.from)?.get(edge.fromPort);
           if (!layerId) throw new Error(`No result reached "${descriptor.name}"`);
@@ -753,7 +921,10 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         }
         const handler =
           node.provider === "whitebox" ? handlers.runWhiteboxTool : handlers.runAlgorithm;
-        const result = (await handler({ id: node.toolId, params: toolParams })) as {
+        const result = (await handler({
+          id: node.toolId,
+          params: toolParams,
+        })) as {
           resultLayerIds?: unknown;
         };
         const resultLayerIds = result?.resultLayerIds;
@@ -775,6 +946,37 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       const engine = getController();
       if (!engine) throw new Error("The map is not ready yet");
       return imageBlobToDataUrl(await engine.captureImage());
+    },
+    // The lightweight HTML page of the current project (Project > Export >
+    // Export as lightweight HTML), for Python's `to_html(mode="maplibre")`.
+    toLightweightHtml: async (params) => {
+      // Capture the generation before the first await so a project switch
+      // while the builder chunk loads is rejected, then read live layers
+      // afterwards so a layer added during the load is not missed.
+      const { projectGeneration } = useAppStore.getState();
+      const { buildProjectLightweightHtml } = await import("../lightweight-html-project");
+      if (useAppStore.getState().projectGeneration !== projectGeneration) {
+        throw new Error("The project changed while the page was being built; export again.");
+      }
+      // The same self-contained layers the menu exports: a plain snapshot
+      // leaves out fetched URL GeoJSON and desktop file references, as a save
+      // does, and the page would then skip layers the map shows.
+      const { layers: liveLayers } = useAppStore.getState();
+      const layers = await buildSelfContainedLayers(liveLayers);
+      // Loading the builder and a layer's data can take a while; a project opened meanwhile
+      // would mix its view and groups with the old project's layers.
+      if (useAppStore.getState().projectGeneration !== projectGeneration) {
+        throw new Error("The project changed while the page was being built; export again.");
+      }
+      // `setIdentify` is session state, which the snapshot does not carry, so
+      // the caller passes its Identify target for the page's click popups.
+      const project = withIdentifyTarget(
+        buildProjectSnapshot(controllerRefFrom(getController), { layers }),
+        params.identify,
+      );
+      const title =
+        typeof params.title === "string" && params.title.trim() ? params.title : project.name;
+      return buildProjectLightweightHtml(project, title, liveLayers);
     },
   };
   return handlers;

@@ -101,6 +101,9 @@ export const TILES_ALLOWED_UPSTREAM_HOSTS = new Set(
 
 export const TILES_MAX_REDIRECT_HOPS = 5;
 
+/** Default timeout applied when callers do not supply their own AbortSignal. */
+export const DEFAULT_TILES_UPSTREAM_TIMEOUT_MS = 30_000;
+
 /** HTTP statuses that carry a Location and should be followed manually. */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -119,6 +122,7 @@ export function isAllowedTilesUpstreamUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
     const candidate = `${parsed.origin}${parsed.pathname}`;
     return TILES_ALLOWED_URL_PREFIXES.some((prefix) =>
       prefix.endsWith("/") ? candidate.startsWith(prefix) : candidate === prefix,
@@ -143,21 +147,49 @@ export async function fetchAllowlistedUpstream(
   }
 
   let target = url;
-  for (let hop = 0; hop <= TILES_MAX_REDIRECT_HOPS; hop++) {
-    const response = await fetchImpl(target, { ...init, redirect: "manual" });
-    // Pass through non-redirect responses, including 304 Not Modified.
-    if (!REDIRECT_STATUSES.has(response.status)) {
-      return response;
+  // Scope the default timeout to the redirect loop and response headers wait,
+  // clearing it once the final response headers arrive so large streaming
+  // downloads (such as 32 MiB PMTiles ranges) are not cut off mid-body.
+  const defaultController = init.signal ? null : new AbortController();
+  const defaultTimeout = defaultController
+    ? setTimeout(() => defaultController.abort(), DEFAULT_TILES_UPSTREAM_TIMEOUT_MS)
+    : null;
+  const signal = init.signal ?? defaultController!.signal;
+
+  let currentInit: RequestInit = { ...init };
+  try {
+    for (let hop = 0; hop <= TILES_MAX_REDIRECT_HOPS; hop++) {
+      const response = await fetchImpl(target, { ...currentInit, signal, redirect: "manual" });
+      // Pass through non-redirect responses, including 304 Not Modified.
+      if (!REDIRECT_STATUSES.has(response.status)) {
+        return response;
+      }
+      const location = response.headers.get("location");
+      if (!location) {
+        return response;
+      }
+      await response.body?.cancel().catch(() => {});
+      const next = new URL(location, target).toString();
+      if (!isAllowedTilesUpstreamUrl(next)) {
+        throw new Error(`Refused redirect to non-allowlisted upstream: ${next}`);
+      }
+      // RFC 9110: 303 (and 301/302 for POST) switch the redirected request to
+      // GET without replaying the original request body or body headers.
+      const method = (currentInit.method ?? "GET").toUpperCase();
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) && method === "POST")
+      ) {
+        const nextHeaders = new Headers(currentInit.headers);
+        nextHeaders.delete("content-type");
+        nextHeaders.delete("content-length");
+        const { body: _droppedBody, ...rest } = currentInit;
+        currentInit = { ...rest, method: "GET", headers: nextHeaders };
+      }
+      target = next;
     }
-    const location = response.headers.get("location");
-    if (!location) {
-      return response;
-    }
-    const next = new URL(location, target).toString();
-    if (!isAllowedTilesUpstreamUrl(next)) {
-      throw new Error(`Refused redirect to non-allowlisted upstream: ${next}`);
-    }
-    target = next;
+    throw new Error("Too many upstream redirects");
+  } finally {
+    if (defaultTimeout !== null) clearTimeout(defaultTimeout);
   }
-  throw new Error("Too many upstream redirects");
 }

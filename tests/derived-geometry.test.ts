@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { FeatureCollection, Polygon } from "geojson";
-import { DEFAULT_LAYER_STYLE, setActiveEllipsoidId } from "@geolibre/core";
+import { DEFAULT_LAYER_STYLE, type GeoLibreLayer, setActiveEllipsoidId } from "@geolibre/core";
 import {
+  awaitsGeometryBuffer,
+  BufferResync,
   buildGeneratedGeometry,
   buildInvertedMask,
   generatedGeometryKinds,
   lineDecorationColorValue,
+  loadGeometryBuffer,
+  MAX_DERIVED_FEATURES,
 } from "../packages/map/src/derived-geometry";
 
 function square(
@@ -41,6 +45,114 @@ function collection(...features: GeoJSON.Feature[]): FeatureCollection {
 function pointAt(x: number, y: number): GeoJSON.Feature<GeoJSON.Point> {
   return { type: "Feature", properties: {}, geometry: { type: "Point", coordinates: [x, y] } };
 }
+
+const oneSquare = collection(square(0, 0, 1, 1));
+
+// Everything from here to `await loadGeometryBuffer()` reads how it is before the buffer code is
+// loaded. A module cannot be unloaded, so it is read here, once, and checked in the tests below.
+// Those all run with the code loaded, in any order.
+const beforeLoad = [1000, 0, Number.NaN].map((distance) => {
+  const style = {
+    ...DEFAULT_LAYER_STYLE,
+    geometryGenerator: "buffer",
+    geometryGeneratorBufferDistance: distance,
+  } as const;
+  return {
+    waits: awaitsGeometryBuffer(style),
+    derived: buildGeneratedGeometry(oneSquare, "buffer", distance)?.features.length,
+  };
+});
+const bufferStyle = {
+  ...DEFAULT_LAYER_STYLE,
+  geometryGenerator: "buffer",
+  geometryGeneratorBufferDistance: 1000,
+} as const;
+const waitsWithFeatures = [
+  oneSquare,
+  collection(),
+  collection({ type: "Feature", properties: {}, geometry: null } as never),
+].map((features) => awaitsGeometryBuffer(bufferStyle, features));
+const waitsByField = ["20", "0", "wide"].map((width) =>
+  awaitsGeometryBuffer(
+    {
+      ...bufferStyle,
+      geometryGeneratorBufferDistance: 0,
+      geometryGeneratorBufferProperty: "width",
+    },
+    collection(square(0, 0, 1, 1, { width })),
+  ),
+);
+let resyncs = 0;
+const resync = new BufferResync(() => {
+  resyncs += 1;
+  throw new Error("the sync failed");
+});
+const noFeatures = { id: "b", type: "geojson", style: bufferStyle, geojson: collection() };
+const tiles = { id: "c", type: "xyz", style: bufferStyle };
+void resync.afterSync([noFeatures, tiles] as GeoLibreLayer[]);
+const pendingWithoutFeatures = resync.pending;
+// A layer whose data is not in `geojson`, such as a GeoArrow one.
+const layersWaiting = [{ id: "a", type: "geojson", style: bufferStyle } as GeoLibreLayer];
+const failedLoad = { tries: 0, warnings: 0, pending: true };
+{
+  const failing = new BufferResync(
+    () => assert.fail("nothing was loaded"),
+    async () => {
+      failedLoad.tries += 1;
+      throw new Error("offline");
+    },
+  );
+  const warn = console.warn;
+  console.warn = () => {
+    failedLoad.warnings += 1;
+  };
+  await failing.afterSync(layersWaiting);
+  await failing.afterSync(layersWaiting);
+  console.warn = warn;
+  failedLoad.pending = failing.pending;
+}
+const resynced = [resync.afterSync(layersWaiting), resync.afterSync(layersWaiting)];
+const pendingBefore = resync.pending;
+void resync.afterSync([noFeatures] as GeoLibreLayer[]);
+const pendingWhenRemoved = resync.pending;
+const manySquares = collection(
+  ...Array.from({ length: MAX_DERIVED_FEATURES + 1 }, () => square(0, 0, 1, 1)),
+);
+void resync.afterSync([{ ...layersWaiting[0], geojson: manySquares }]);
+const pendingAboveLimit = resync.pending;
+await loadGeometryBuffer();
+
+describe("loadGeometryBuffer", () => {
+  it("derives no buffer before it, and does not keep that answer", () => {
+    assert.deepEqual(beforeLoad, [
+      { waits: true, derived: 0 },
+      { waits: false, derived: 0 },
+      { waits: false, derived: 0 },
+    ]);
+    assert.equal(buildGeneratedGeometry(oneSquare, "buffer", 1000)?.features.length, 1);
+  });
+
+  it("waits only for features that can get a buffer", () => {
+    assert.deepEqual(waitsWithFeatures, [true, false, false]);
+    assert.deepEqual(waitsByField, [true, false, false]);
+  });
+});
+
+describe("BufferResync", () => {
+  it("syncs once after the load, and is not left pending when that sync fails", async () => {
+    assert.equal(pendingWithoutFeatures, false, "nothing to buffer");
+    assert.equal(pendingBefore, true);
+    assert.equal(pendingWhenRemoved, false, "the buffers are no longer drawn");
+    assert.equal(pendingAboveLimit, true, "a filter can leave fewer features");
+    await Promise.all(resynced);
+    assert.equal(resyncs, 1);
+    assert.equal(resync.pending, false);
+  });
+
+  it("tries a failed load again on the next sync, and warns once", () => {
+    assert.deepEqual(failedLoad, { tries: 2, warnings: 1, pending: false });
+  });
+});
 
 describe("buildInvertedMask", () => {
   it("produces a world polygon with the features as holes", () => {
@@ -152,8 +264,8 @@ describe("buildGeneratedGeometry", () => {
         Math.max(
           ...(fcArg.features[0].geometry as Polygon).coordinates[0].map(([x]) => Math.abs(x)),
         );
-      // turf lays the buffer out in Earth degrees, so covering 100 km of
-      // Martian ground needs ~1.88x the angular radius (issue #1128).
+      // Mars has ~0.532x Earth's radius, so covering 100 km of Martian ground
+      // spans ~1.88x the angular radius on the ellipsoid (issue #1128).
       assert.ok(
         Math.abs(radius(mars) / radius(earth) - 1 / 0.532) < 0.02,
         `expected ~1.88x the angular radius, got ${radius(mars) / radius(earth)}`,
@@ -231,8 +343,8 @@ describe("buildGeneratedGeometry", () => {
     );
     const derived = buildGeneratedGeometry(fc, "buffer", 1000, "radius");
     assert.ok(derived);
-    // A zero-distance turf buffer returns the source geometry, which would
-    // draw the untouched feature as if it were its own buffer.
+    // A zero-distance buffer must skip the feature rather than drawing the
+    // untouched source geometry as if it were its own buffer.
     assert.equal(derived.features.length, 1);
   });
 

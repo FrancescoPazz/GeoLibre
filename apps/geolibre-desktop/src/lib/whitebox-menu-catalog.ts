@@ -31,7 +31,7 @@ export interface WhiteboxMenuCategory {
   subcategories: WhiteboxMenuSubcategory[];
 }
 
-/** 1068 tools across 9 categories. */
+/** 1069 tools across 9 categories. */
 export const WHITEBOX_MENU_CATALOG: WhiteboxMenuCategory[] = [
   {
     key: "conversion",
@@ -564,6 +564,7 @@ export const WHITEBOX_MENU_CATALOG: WhiteboxMenuCategory[] = [
           { id: "is_nodata", name: "Is Nodata" },
           { id: "kappa_index", name: "Kappa Index" },
           { id: "ks_normality_test", name: "Ks Normality Test" },
+          { id: "lee_sigma_filter", name: "Lee Sigma Filter" },
           { id: "less_than", name: "Less Than" },
           { id: "less_than_or_equal_to", name: "LessThanOrEqualTo" },
           { id: "list_unique_values_raster", name: "List Unique Values Raster" },
@@ -1229,6 +1230,7 @@ export const WHITEBOX_MENU_CATALOG: WhiteboxMenuCategory[] = [
           { id: "simplify_building", name: "Simplify Building" },
           { id: "simplify_by_circular_arcs", name: "Simplify By Circular Arcs" },
           { id: "simplify_by_tangent_segments", name: "Simplify By Tangent Segments" },
+          { id: "simplify_features", name: "Simplify Features" },
           { id: "simplify_shared_edges", name: "Simplify Shared Edges" },
           { id: "smooth_natural_features", name: "Smooth Natural Features" },
           { id: "smooth_shared_edges", name: "Smooth Shared Edges" },
@@ -1308,7 +1310,6 @@ export const WHITEBOX_MENU_CATALOG: WhiteboxMenuCategory[] = [
           { id: "minimum_convex_hull", name: "Minimum Convex Hull" },
           { id: "polygonize", name: "Polygonize" },
           { id: "representative_point_vector", name: "Representative Point Vector" },
-          { id: "simplify_features", name: "Simplify Features" },
           { id: "smooth_vectors", name: "Smooth Vectors" },
           { id: "snap_endnodes", name: "Snap Endnodes" },
           { id: "split_vector_lines", name: "Split Vector Lines" },

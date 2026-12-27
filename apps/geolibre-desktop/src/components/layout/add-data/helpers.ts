@@ -7,17 +7,23 @@
  */
 
 import {
+  createWmtsGetCapabilitiesUrl,
   localFileName,
   DEFAULT_LAYER_STYLE,
   type GeoLibreLayer,
   hasSimpleStyleProperties,
   initialLayerStyle,
+  parseWmtsCapabilities,
   type LayerStyle,
   useAppStore,
+  type WmtsCapabilities,
 } from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
 import type { TFunction } from "i18next";
+import { icebergLayerMetadata, type IcebergLayerConfig } from "../../../lib/iceberg";
+import type { IcebergLoadResult } from "../../../lib/iceberg-loader";
 import { classifyFetchFailure } from "../../../lib/fetch-error";
+import { readLimitedBody } from "../../../lib/bounded-response";
 import { isTauri } from "../../../lib/is-tauri";
 import { GEOGRAPHIC_WMS_CRS } from "../../../lib/wms-geographic";
 import { charsetFromContentType, decodeXmlBytes } from "../../../lib/xml-decode";
@@ -25,9 +31,9 @@ import {
   DELIMITED_TEXT_DELIMITERS,
   EOX_S2CLOUDLESS_ATTRIBUTION,
   GEBCO_ATTRIBUTION,
-  GPX_PROXY_PATH,
   WFS_PROXY_PATH,
   WMS_PROXY_PATH,
+  WMTS_PROXY_PATH,
 } from "./constants";
 import type { DelimitedTextDelimiter } from "./types";
 
@@ -139,6 +145,37 @@ export function createBaseLayer(
 }
 
 /**
+ * The layer an Iceberg load becomes: a GeoJSON snapshot tagged with the table
+ * definition, so Add Data → Iceberg and the plugin `addIcebergLayer` produce the
+ * same layer and it reloads, saves and restores identically from either.
+ *
+ * @param name Layer name.
+ * @param config The table definition the result was read with.
+ * @param result What `loadIcebergTable` returned for `config`.
+ */
+export function createIcebergGeoJsonLayer(
+  name: string,
+  config: IcebergLayerConfig,
+  result: IcebergLoadResult,
+): GeoLibreLayer {
+  return {
+    ...createBaseLayer(
+      name,
+      "geojson",
+      { type: "geojson", service: "iceberg" },
+      {
+        ...icebergLayerMetadata(config),
+        featureCount: result.featureCount,
+        icebergTotalRows: result.totalRows,
+        icebergTruncated: result.truncated,
+      },
+      { geojson: result.geojson },
+    ),
+    geojson: result.geojson,
+  };
+}
+
+/**
  * Attribution required for known keyless tile hosts whose license mandates a
  * credit (EOX Sentinel-2 cloudless under CC BY 4.0; GEBCO bathymetry). Returns
  * the attribution string for a recognized host so the tile layer credits its
@@ -200,7 +237,7 @@ export function normalizeWmsVersion(version: unknown): string {
 
 /**
  * Normalizes the CRS a WMS layer requests its tiles in, mirroring
- * `_normalize_wms_crs` in `python/src/geolibre/project.py`: EPSG:3857 (the
+ * `_normalize_wms_crs` in `python/src/geolibre/project/services.py`: EPSG:3857 (the
  * default), a geographic CRS of {@link GEOGRAPHIC_WMS_CRS} or any other
  * `EPSG:<code>`. The desktop tile protocol redraws the non-Web Mercator ones
  * into Web Mercator; the web build sends them as they are.
@@ -362,15 +399,7 @@ function isViteDevServer(): boolean {
   );
 }
 
-/**
- * Routes a feed request through the dev-server CORS proxy when running under
- * Vite (so a `fetch()` for a remote GPX/GeoRSS file is not blocked by the
- * feed host's missing CORS headers). In production builds the URL is returned
- * unchanged. The proxy is generic; the `GPX_PROXY_PATH` name is historical.
- */
-export function proxyFeedRequestUrl(url: string): string {
-  return isViteDevServer() ? `${GPX_PROXY_PATH}?url=${encodeURIComponent(url)}` : url;
-}
+export { proxyFeedRequestUrl } from "../../../lib/feed-request";
 
 /**
  * Fetches an OGC service capabilities document as text, working around the
@@ -461,44 +490,7 @@ export async function fetchCapabilitiesText(
   };
 }
 
-/**
- * Reads a response body, refusing one that runs past `maxBytes`. Mirrors the
- * native `read_limited_body` helper, message included, so a capped fetch fails
- * the same way in both builds: the advertised length is rejected before a byte
- * is read, and the stream is counted as it arrives rather than buffered whole
- * and measured afterwards.
- */
-export async function readLimitedBody(
-  response: Response,
-  maxBytes: number,
-): Promise<Uint8Array<ArrayBuffer>> {
-  const tooLarge = () => new Error(`Response exceeds the ${maxBytes}-byte download limit`);
-  if (Number(response.headers.get("content-length")) > maxBytes) throw tooLarge();
-  const reader = response.body?.getReader();
-  // A bodyless response (an empty 204, a stubbed fetch) has nothing to stream;
-  // `arrayBuffer` resolves it without reading past the ceiling.
-  if (!reader) return new Uint8Array(await response.arrayBuffer());
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) throw tooLarge();
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
+export { readLimitedBody };
 
 /**
  * A promise that never resolves and rejects when the signal aborts (with its
@@ -1011,12 +1003,48 @@ export async function fetchWfsFeatureTypes(
   return parseWfsCapabilitiesFeatureTypes(text);
 }
 
+const MAX_WMTS_CAPABILITIES_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Fetches and parses a WMTS 1.0.0 GetCapabilities document, returning its
+ * advertised layers, styles, formats, dimensions, endpoints, and
+ * TileMatrixSets. Works cross-origin in Tauri desktop and Vite dev server; in
+ * the hosted web build it relies on the service's own CORS headers.
+ */
+export async function fetchWmtsCapabilities(
+  endpoint: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<WmtsCapabilities> {
+  const requestUrl = createWmtsGetCapabilitiesUrl(endpoint.trim());
+  const { ok, status, text } = await fetchCapabilitiesText(
+    requestUrl,
+    WMTS_PROXY_PATH,
+    options.signal,
+    MAX_WMTS_CAPABILITIES_BYTES,
+  );
+  if (!ok) {
+    // Surface OGC ExceptionReport messages when present, but always reject
+    // non-2xx responses even if the body happens to contain capabilities XML.
+    if (/^\s*</.test(text) && /ExceptionReport|ServiceException/i.test(text)) {
+      parseWmtsCapabilities(text);
+    }
+    throw new Error(`Request failed with status ${status}`);
+  }
+  return parseWmtsCapabilities(text);
+}
+
 export function resolveDelimitedTextDelimiter(
   delimiter: DelimitedTextDelimiter,
   customDelimiter: string,
 ): string {
   if (delimiter !== "custom") return DELIMITED_TEXT_DELIMITERS[delimiter];
   return customDelimiter;
+}
+
+/** The form's option for a delimiter: {@link resolveDelimitedTextDelimiter} in reverse. */
+export function delimitedTextDelimiterOption(delimiter: string): DelimitedTextDelimiter {
+  const options = ["comma", "tab", "semicolon", "pipe"] as const;
+  return options.find((option) => DELIMITED_TEXT_DELIMITERS[option] === delimiter) ?? "custom";
 }
 
 /** Recursively finds the first `[lng, lat]` pair in a GeoJSON coordinate array. */

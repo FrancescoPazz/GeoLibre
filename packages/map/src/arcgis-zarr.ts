@@ -1,8 +1,13 @@
-import { interpolateRampColors, withDatumShift, type GeoLibreLayer } from "@geolibre/core";
+import {
+  interpolateRampColors,
+  withDatumShift,
+  zarrSelectorIndex,
+  type GeoLibreLayer,
+} from "@geolibre/core";
 import proj4 from "proj4";
 import type { ArcgisRasterLayer, ArcgisSdk } from "./arcgis-sdk";
 import { assertSecureRequestHeaders } from "./kerchunk-reference-store";
-import { getZarrStore, zarrRequestHeaders } from "./zarr-source";
+import { createZarrFetchStore, resolveZarrStore, zarrRequestHeaders } from "./zarr-source";
 import { cssToArcgisColor } from "./arcgis-layers";
 
 async function projectionFromWgs84(crs: string, signal: AbortSignal) {
@@ -33,28 +38,10 @@ export async function openArcgisZarrGrid(layer: GeoLibreLayer, signal: AbortSign
   if (!variable) throw new Error("A Zarr variable is required");
   const cache = new Map<string, Uint8Array | undefined>();
   let cacheBytes = 0;
-  const refs = source.kerchunkRefs;
   const headers = zarrRequestHeaders(layer);
-  const referenceStore = refs
-    ? new (await import("./kerchunk-reference-store")).KerchunkReferenceStore(
-        refs as import("./kerchunk-reference-store").KerchunkRefs,
-        {
-          headers,
-          sourceUrl: String(source.url),
-        },
-      )
-    : undefined;
-  if (!referenceStore && !getZarrStore(layer.id))
-    assertSecureRequestHeaders(String(source.url), headers);
-  const base =
-    getZarrStore(layer.id) ??
-    referenceStore ??
-    new zarr.FetchStore(String(source.url), {
-      overrides: {
-        headers,
-        ...(headers && Object.keys(headers).length ? { redirect: "error" } : {}),
-      },
-    });
+  const referenceStore = await resolveZarrStore(layer);
+  if (!referenceStore) assertSecureRequestHeaders(String(source.url), headers);
+  const base = referenceStore ?? createZarrFetchStore(zarr, String(source.url), headers);
   const store = zarr.withByteCaching(base, {
     cache: {
       has: (key) => cache.has(key),
@@ -165,13 +152,8 @@ export async function openArcgisZarrGrid(layer: GeoLibreLayer, signal: AbortSign
     const selection: (number | import("zarrita").Slice)[] = names!.map(() => 0);
     for (let i = 0; i < names!.length; i++) {
       if (i === xDim || i === yDim) continue;
-      const value = selector[names![i]] ?? 0;
-      if (
-        typeof value !== "number" ||
-        !Number.isInteger(value) ||
-        value < 0 ||
-        value >= array.shape[i]
-      )
+      const value = zarrSelectorIndex(selector[names![i]] ?? 0);
+      if (value === null || value >= array.shape[i])
         throw new Error(`Zarr selector ${names![i]} must be an in-range integer index`);
       selection[i] = value;
     }

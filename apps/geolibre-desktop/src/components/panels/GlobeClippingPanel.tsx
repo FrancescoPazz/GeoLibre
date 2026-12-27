@@ -4,7 +4,7 @@ import {
   setGlobeClippingLayer,
   subscribeGlobeClipping,
   type GlobeClippingState,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/rer-3d-tools";
 import { Button } from "@geolibre/ui";
 import { Eraser, Scissors, TriangleAlert, X } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useState, useSyncExternalStore } from "react";

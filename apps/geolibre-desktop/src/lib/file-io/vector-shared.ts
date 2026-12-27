@@ -1,6 +1,6 @@
 /** Helpers shared by the vector readers (archives, DuckDB, collections). */
 
-import { unzip } from "fflate";
+import { unzipBounded, type BoundedUnzipOptions } from "../bounded-unzip";
 import type { FeatureCollection } from "geojson";
 import type { DuckDbVectorLoadOptions } from "../duckdb-vector-guard";
 import type { DuckDbVectorFile } from "../duckdb-vector-loader";
@@ -24,17 +24,16 @@ export function mergeFeatureCollections(collections: FeatureCollection[]): Featu
   };
 }
 
-export function unzipArchive(data: ArrayBuffer | Uint8Array): Promise<Record<string, Uint8Array>> {
-  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-  return new Promise<Record<string, Uint8Array>>((resolve, reject) => {
-    unzip(bytes, (error, entries) => {
-      if (error) {
-        reject(error);
-        return;
-      }
-      resolve(entries);
-    });
-  });
+/**
+ * Unpack a vector archive (such as KMZ or zipped Shapefile) with bounded entry
+ * count (default 16,384), per-entry size (default 256 MB), and cumulative
+ * decompressed size (default 512 MB) caps to guard against zip bombs.
+ */
+export function unzipArchive(
+  data: ArrayBuffer | Uint8Array,
+  options?: BoundedUnzipOptions,
+): Promise<Record<string, Uint8Array>> {
+  return unzipBounded(data, options);
 }
 
 export function toDuckDbVectorData(data: Uint8Array): Uint8Array<ArrayBuffer> {
@@ -44,6 +43,14 @@ export function toDuckDbVectorData(data: Uint8Array): Uint8Array<ArrayBuffer> {
 export async function loadDuckDbVector(file: DuckDbVectorFile, options?: DuckDbVectorLoadOptions) {
   const { loadDuckDbVectorFile } = await import("../duckdb-vector-loader");
   return loadDuckDbVectorFile(file, options);
+}
+
+export async function loadDuckDbVectorWithDataset(
+  file: DuckDbVectorFile,
+  options?: DuckDbVectorLoadOptions,
+) {
+  const { loadDuckDbVectorFileWithDataset } = await import("../duckdb-vector-loader");
+  return loadDuckDbVectorFileWithDataset(file, options);
 }
 
 /**

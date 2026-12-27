@@ -8,6 +8,7 @@ import { getSharedGeoid } from "../lib/geoid";
  * from sea-level DEM tiles and the Open-Meteo service and need no shift.
  */
 export function useSeaLevelHeightsWanted(): boolean {
+  // eslint-disable-next-line local/no-renderer-kind-checks -- only the globe reports ellipsoidal heights
   const cesiumPrimary = useAppStore((s) => s.primaryRenderer === "cesium");
   const [wanted, setWanted] = useState(() => getElevationMeanSeaLevelDefault());
   useEffect(() => {

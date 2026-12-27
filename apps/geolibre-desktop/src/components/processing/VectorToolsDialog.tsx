@@ -1,7 +1,26 @@
-import { shouldZoomToNewLayers, useAppStore, useLayersWhen } from "@geolibre/core";
-import { detectGeometryProfile, type MapEngine } from "@geolibre/map";
+import { isProcessingParameterVisible } from "../../lib/processing-parameter-visibility";
+import {
+  buildToolDefaultParameters,
+  clearSeededLayerParams,
+  layerMatchesGeometryFilter,
+  primaryLayerParameter,
+} from "../../lib/processing-tool-defaults";
+import {
+  DEFAULT_LAYER_STYLE,
+  getGeoArrowColumnNames,
+  materializeLayerGeoJson,
+  resolveLayerGeoArrow,
+  resolveToolParametersWithBindings,
+  shouldZoomToNewLayers,
+  useAppStore,
+  useLayersWhen,
+  type CrsTransformMetadataRecord,
+  type LayerDerivation,
+} from "@geolibre/core";
+import type { MapEngine } from "@geolibre/map";
 import {
   VECTOR_TOOLS,
+  WORKER_VECTOR_TOOL_IDS,
   getVectorTool,
   resolveVectorRerun,
   runAlgorithmInBackground,
@@ -16,6 +35,8 @@ import {
   type VectorToolResult,
 } from "@geolibre/processing";
 import { rejectOnAbort } from "../../lib/abortable";
+import { confirmCrsTransformPlacement } from "../../hooks/useCrsTransformWarning";
+import { markLayerAsProcessingOutput } from "../../lib/processing-output";
 import { uniqueLayerName } from "../../lib/unique-layer-name";
 import { IS_MAS_BUILD } from "../../lib/build-flags";
 import { onPyodideProgress, runVectorToolInPyodide } from "../../lib/pyodide/pyodide-vector-loader";
@@ -72,6 +93,18 @@ function groupedTools(): { group: string; tools: ProcessingAlgorithm[] }[] {
   return groups;
 }
 
+const CLEARED_AOI_REPLAY_SENTINEL = "__geolibre_cleared_aoi__";
+
+function isGeoJsonAoiGeometry(
+  value: unknown,
+): value is import("geojson").Polygon | import("geojson").MultiPolygon {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const geom = value as { type?: unknown; coordinates?: unknown };
+  return (
+    (geom.type === "Polygon" || geom.type === "MultiPolygon") && Array.isArray(geom.coordinates)
+  );
+}
+
 export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps): ReactElement {
   const { t } = useTranslation();
   const openTool = useAppStore((s) => s.ui.vectorToolOpen);
@@ -80,12 +113,15 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
   // keep its form, log and in-flight run) without re-rendering on layer edits.
   const layers = useLayersWhen(openTool !== null);
   const addGeoJsonLayer = useAppStore((s) => s.addGeoJsonLayer);
+  const appParameters = useAppStore((s) => s.appParameters);
   const rerun = useAppStore((s) => s.ui.processingRerun);
   const setProcessingRerun = useAppStore((s) => s.setProcessingRerun);
 
   const open = openTool !== null;
   const [selectedId, setSelectedId] = useState<string>(openTool ?? VECTOR_TOOLS[0].id);
   const [params, setParams] = useState<Record<string, unknown>>({});
+  const [keepLinked, setKeepLinked] = useState(false);
+  const [paramBindings, setParamBindings] = useState<Record<string, string>>({});
   const [engine, setEngine] = useState<Engine>("client");
   const [log, setLog] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
@@ -98,25 +134,39 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
   // recorded in the Processing History; a worker-run Turf tool is also stopped
   // (its worker is terminated).
   const abortRef = useRef<AbortController | null>(null);
+  // Carries an explicitly seeded input layer (e.g. from Quick Analysis's
+  // "Open in Processing…") when the user switches tools in the same open
+  // session (#3975). Cleared when the dialog closes so normal Processing opens
+  // keep the layer dropdown blank.
+  const seededLayerIdRef = useRef<string | null>(null);
 
   const tool = useMemo(() => getVectorTool(selectedId) ?? VECTOR_TOOLS[0], [selectedId]);
 
   // One DuckDB capability per dialog instance; the H3 tools use it via ctx.
   const duckdb = useMemo(() => createDuckDbCapability(), []);
 
+  useEffect(() => {
+    if (open) return;
+    const seededId = seededLayerIdRef.current;
+    seededLayerIdRef.current = null;
+    if (seededId) {
+      // The dialog stays mounted when closed, so strip the Quick Analysis seed
+      // from retained form state too; otherwise reopening the same tool later
+      // from the Processing menu would still show the previous clicked point.
+      setParams((prev) => clearSeededLayerParams(prev, tool, seededId));
+    }
+  }, [open, tool]);
+
   // When the menu opens the dialog with a specific tool, preselect it.
   useEffect(() => {
     if (openTool) setSelectedId(openTool);
   }, [openTool]);
 
+  const engineRef = useRef<Engine>(engine);
+  engineRef.current = engine;
+
   // Reset parameters to the selected tool's defaults whenever it changes.
   useEffect(() => {
-    const defaults: Record<string, unknown> = {};
-    for (const param of tool.parameters) {
-      if (param.default !== undefined) defaults[param.id] = param.default;
-    }
-    setParams(defaults);
-    setLog([]);
     // Pick the engine that can actually run this tool: sidecar-only tools (e.g.
     // Reproject, whose client run just defers) default to "sidecar" so Run
     // produces a result without touching the selector; client-only tools force
@@ -124,13 +174,29 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
     // sets it without supportsSidecar (the JSDoc says it implies supportsSidecar).
     // The Mac App Store build has no sidecar, so those tools run on Pyodide
     // (the same Python, in-browser) instead.
-    if (tool.requiresSidecar) setEngine(IS_MAS_BUILD ? "pyodide" : "sidecar");
-    else if (!tool.supportsSidecar) setEngine("client");
+    const nextEngine: Engine = tool.requiresSidecar
+      ? IS_MAS_BUILD
+        ? "pyodide"
+        : "sidecar"
+      : !tool.supportsSidecar
+        ? "client"
+        : engineRef.current;
+    const supportsBatch = nextEngine !== "client" || WORKER_VECTOR_TOOL_IDS.has(tool.id);
+    setParams(
+      buildToolDefaultParameters(tool, {
+        carriedLayerId: seededLayerIdRef.current,
+        layers: useAppStore.getState().layers,
+        supportsBatchOnly: supportsBatch,
+      }),
+    );
+    setParamBindings({});
+    setLog([]);
+    if (nextEngine !== engineRef.current) setEngine(nextEngine);
   }, [tool]);
 
-  // Pre-fill from a pending History re-run once the requested tool is selected.
-  // Declared after the defaults-reset effect above so the recorded parameters
-  // win over the defaults when both effects fire in the same commit.
+  // Pre-fill from a pending History re-run or Quick Analysis launch once the
+  // requested tool is selected. Declared after the defaults-reset effect above
+  // so the supplied parameters win over defaults when both fire in one commit.
   useEffect(() => {
     if (!open || !rerun || rerun.kind !== "vector") return;
     // History may still carry pre-DGGS H3 tool ids — map them before lookup so
@@ -152,7 +218,24 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
       if (selectedId !== resolved.toolId) setSelectedId(resolved.toolId);
       return;
     }
-    setParams({ ...resolved.parameters });
+    const baseDefaults = buildToolDefaultParameters(tool);
+    const mergedParams = { ...baseDefaults, ...resolved.parameters };
+    const layerParam = primaryLayerParameter(tool);
+    const seededCandidate = layerParam ? mergedParams[layerParam.id] : undefined;
+    if (
+      rerun.carryLayerAcrossTools &&
+      typeof seededCandidate === "string" &&
+      useAppStore.getState().layers.some((layer) => layer.id === seededCandidate)
+    ) {
+      seededLayerIdRef.current = seededCandidate;
+    } else {
+      seededLayerIdRef.current = null;
+    }
+    setParams(mergedParams);
+    // Clear live parameter linking on Processing History replay so the replay
+    // uses the recorded parameters instead of live app control values.
+    setKeepLinked(false);
+    setParamBindings({});
     if (rerun.engine === "client" || rerun.engine === "sidecar" || rerun.engine === "pyodide") {
       // A history entry recorded on a sidecar run re-runs on Pyodide in the
       // Mac App Store build, where the sidecar engine does not exist.
@@ -223,20 +306,11 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
     setLog((prev) => [...prev, message]);
   }, []);
 
+  const supportsBatchOnlyLayers = engine !== "client" || WORKER_VECTOR_TOOL_IDS.has(tool.id);
   const layerOptions = useCallback(
     (filter?: GeometryFamily[]) =>
-      layers.filter((layer) => {
-        if (layer.type !== "geojson" || !layer.geojson) return false;
-        if (!filter?.length) return true;
-        const profile = detectGeometryProfile(layer.geojson);
-        return filter.some(
-          (family) =>
-            (family === "point" && profile.hasPoint) ||
-            (family === "line" && profile.hasLine) ||
-            (family === "polygon" && profile.hasPolygon),
-        );
-      }),
-    [layers],
+      layers.filter((layer) => layerMatchesGeometryFilter(layer, filter, supportsBatchOnlyLayers)),
+    [layers, supportsBatchOnlyLayers],
   );
 
   // Attribute-field names per layer, memoized on the layer set (and the dialog
@@ -248,7 +322,13 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
     const map = new Map<string, string[]>();
     if (!open) return map;
     for (const layer of layers) {
-      if (layer.type !== "geojson" || !layer.geojson) continue;
+      if (layer.type !== "geojson") continue;
+      const batch = resolveLayerGeoArrow(layer);
+      if (batch && !layer.geojson) {
+        map.set(layer.id, getGeoArrowColumnNames(batch));
+        continue;
+      }
+      if (!layer.geojson) continue;
       const keys = new Set<string>();
       for (const feature of layer.geojson.features.slice(0, FIELD_SCAN_SAMPLE)) {
         for (const key of Object.keys(feature.properties ?? {})) keys.add(key);
@@ -291,29 +371,84 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
   // Whether a parameter should be shown, given another parameter's value
   // (e.g. hide the Value field for is-empty/is-not-empty operators).
   const isParamVisible = useCallback(
-    (param: AlgorithmParameter): boolean => {
-      const vw = param.visibleWhen;
-      if (!vw) return true;
-      const current = params[vw.param] as string | undefined;
-      if ("in" in vw) return current != null && vw.in.includes(current);
-      return current == null || !vw.notIn.includes(current);
-    },
+    (param: AlgorithmParameter) => isProcessingParameterVisible(param, params),
     [params],
   );
+  const activeBindings = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(paramBindings)) {
+      if (v) out[k] = v;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }, [paramBindings]);
 
   const addResultLayer = useCallback(
-    (name: string, fc: FeatureCollection) => {
-      if (!fc.features.length) {
+    (
+      name: string,
+      fc: FeatureCollection,
+      crsTransform?: CrsTransformMetadataRecord | null,
+      crsTransformSourceExpression?: string,
+    ) => {
+      const isLinkedClientRun = keepLinked && engine === "client";
+      if (!fc.features.length && !isLinkedClientRun) {
         appendLog(`No features produced for "${name}"`);
         return;
       }
       const layerName = uniqueLayerName(name, useAppStore.getState().layers);
-      const layerId = addGeoJsonLayer(layerName, fc);
+      // Sanitize derivation.parameters so a History replay sentinel or raw
+      // AOI geometry left in form state never persists as a layer ID.
+      const cleanDerivationParams: Record<string, unknown> = { ...params };
+      if (isLinkedClientRun) {
+        for (const p of tool.parameters) {
+          if (p.type !== "layer") continue;
+          const v = cleanDerivationParams[p.id];
+          if (v === CLEARED_AOI_REPLAY_SENTINEL || isGeoJsonAoiGeometry(v)) {
+            delete cleanDerivationParams[p.id];
+          }
+        }
+      }
+      const derivation: LayerDerivation | undefined = isLinkedClientRun
+        ? {
+            kind: "vector-tool",
+            toolId: tool.id,
+            parameters: cleanDerivationParams,
+            ...(activeBindings ? { parameterBindings: activeBindings } : {}),
+            autoUpdate: true,
+          }
+        : undefined;
+      const metadata =
+        crsTransform || crsTransformSourceExpression
+          ? {
+              ...(crsTransform ? { crsTransform } : {}),
+              ...(crsTransformSourceExpression ? { crsTransformSourceExpression } : {}),
+            }
+          : undefined;
+      const extra =
+        derivation || metadata
+          ? {
+              ...(derivation ? { derivation } : {}),
+              ...(metadata ? { metadata } : {}),
+            }
+          : undefined;
+      const layerId = addGeoJsonLayer(layerName, fc, undefined, null, extra);
+      markLayerAsProcessingOutput(layerId);
       runTrackerRef.current?.addOutputLayer(layerName);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
-      if (layer && shouldZoomToNewLayers()) mapControllerRef.current?.fitLayer(layer);
+      if (layer && fc.features.length > 0 && shouldZoomToNewLayers()) {
+        mapControllerRef.current?.fitLayer(layer);
+      }
     },
-    [addGeoJsonLayer, appendLog, mapControllerRef],
+    [
+      addGeoJsonLayer,
+      appendLog,
+      mapControllerRef,
+      keepLinked,
+      engine,
+      tool.id,
+      tool.parameters,
+      params,
+      activeBindings,
+    ],
   );
 
   // Shared tail for the two Python engines (sidecar and Pyodide): both take the
@@ -331,14 +466,16 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
       const { appendLog, addResultLayer } = sink;
       const inputLayer = layers.find((l) => l.id === params.layer);
       const overlayLayer = layers.find((l) => l.id === params.overlay);
+      const inputGeoJson = materializeLayerGeoJson(inputLayer);
+      const overlayGeoJson = overlayLayer ? materializeLayerGeoJson(overlayLayer) : undefined;
       // A layer may have been removed from the project after the dialog opened;
       // bail out with a clear message instead of sending null GeoJSON.
-      if (!inputLayer?.geojson) {
+      if (!inputGeoJson) {
         const message = "input layer no longer exists in the project";
         appendLog(`Error: ${message}`);
         return message;
       }
-      if (params.overlay && !overlayLayer?.geojson) {
+      if (params.overlay && !overlayGeoJson) {
         const message = "overlay layer no longer exists in the project";
         appendLog(`Error: ${message}`);
         return message;
@@ -346,8 +483,8 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
       appendLog(`Running "${tool.name}" ${label}...`);
       const result = await invoke({
         tool_id: tool.id,
-        geojson: inputLayer.geojson,
-        overlay: overlayLayer?.geojson,
+        geojson: inputGeoJson,
+        overlay: overlayGeoJson,
         parameters: params,
       });
       for (const message of result.messages) appendLog(message);
@@ -371,10 +508,14 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
   const handleRun = useCallback(async () => {
     setLog([]);
     softErrorRef.current = null;
-    // Validate required parameters before doing any work.
+    // Validate required parameters before doing any work. Skip raw validation
+    // for parameters supplied by active linked app-control bindings or a
+    // Processing History cleared-AOI pass-through replay sentinel.
     for (const param of tool.parameters) {
       if (!param.required || !isParamVisible(param)) continue;
+      if (keepLinked && engine === "client" && activeBindings?.[param.id]) continue;
       const value = params[param.id];
+      if (param.type === "layer" && value === CLEARED_AOI_REPLAY_SENTINEL) continue;
       if (
         value === undefined ||
         value === "" ||
@@ -387,10 +528,112 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
       }
     }
 
+    const paramsById = new Map(appParameters.map((p) => [p.id, p] as const));
+    const resolvedRun =
+      engine === "client" && keepLinked && activeBindings
+        ? resolveToolParametersWithBindings(
+            {
+              kind: "vector-tool",
+              toolId: tool.id,
+              parameters: params,
+              parameterBindings: activeBindings,
+            },
+            paramsById,
+            undefined,
+            tool.parameters,
+          )
+        : { parameters: { ...params }, syntheticLayers: [] };
+
+    // Record the effective parameters in Processing History BEFORE swapping any
+    // replay AOI geometry for a transient synthetic layer ID, so replaying the
+    // new History entry still preserves the replayable AOI geometry or sentinel.
+    const historyParameters: Record<string, unknown> = { ...resolvedRun.parameters };
+    if (engine === "client" && keepLinked && activeBindings) {
+      for (const [toolParamKey, appParamId] of Object.entries(activeBindings)) {
+        const bound = paramsById.get(appParamId);
+        const paramDef = tool.parameters.find((p) => p.id === toolParamKey);
+        if (bound?.type === "aoi") {
+          if (bound.value) historyParameters[toolParamKey] = bound.value;
+          else if (paramDef?.type === "layer" && toolParamKey !== "layer") {
+            historyParameters[toolParamKey] = CLEARED_AOI_REPLAY_SENTINEL;
+          } else {
+            delete historyParameters[toolParamKey];
+          }
+        }
+      }
+    }
+
+    // Support replaying Processing History entries that stored an AOI Polygon
+    // or MultiPolygon geometry directly under a layer-typed parameter key.
+    if (engine === "client") {
+      for (const param of tool.parameters) {
+        if (param.type !== "layer") continue;
+        const val = resolvedRun.parameters[param.id];
+        if (isGeoJsonAoiGeometry(val)) {
+          const synId = `__geolibre_history_aoi_${param.id}`;
+          resolvedRun.syntheticLayers.push({
+            id: synId,
+            name: param.label,
+            geojson: {
+              type: "FeatureCollection",
+              features: [{ type: "Feature", properties: {}, geometry: val }],
+            },
+          });
+          resolvedRun.parameters[param.id] = synId;
+        }
+      }
+    }
+
+    // Snapshot input layer geojson references for linked client runs so a
+    // slow worker run cannot insert stale features if a source layer changed.
+    const capturedInputGeoJson = new Map<string, unknown>();
+    if (engine === "client" && keepLinked) {
+      for (const param of tool.parameters) {
+        if (param.type !== "layer" && param.type !== "layers") continue;
+        const val = resolvedRun.parameters[param.id];
+        const ids = typeof val === "string" ? [val] : Array.isArray(val) ? val : [];
+        for (const id of ids) {
+          if (typeof id !== "string") continue;
+          const found = layers.find((l) => l.id === id);
+          if (found)
+            capturedInputGeoJson.set(id, found.geojson ?? found.datasetId ?? found.geoarrow);
+        }
+      }
+    }
+
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     const { signal } = controller;
+
+    let reprojectCrsRecord: CrsTransformMetadataRecord | null = null;
+    let reprojectSourceExpression: string | undefined;
+    if (tool.id === "reproject") {
+      const sourceCrsParam = String(resolvedRun.parameters.source_crs ?? "").trim();
+      if (sourceCrsParam) {
+        const inputLayerId = resolvedRun.parameters.layer;
+        const inputLayerName =
+          typeof inputLayerId === "string"
+            ? (layers.find((l) => l.id === inputLayerId)?.name ?? tool.name)
+            : tool.name;
+        const crsCheck = await confirmCrsTransformPlacement(sourceCrsParam, {
+          layerName: inputLayerName,
+          signal,
+          allowContinueOnUnavailable: engine !== "client",
+        });
+        if (signal.aborted || abortRef.current !== controller) {
+          return;
+        }
+        if (!crsCheck.proceed) {
+          if (abortRef.current === controller) abortRef.current = null;
+          appendLog(t("crsTransform.warning.cancelledLog"));
+          return;
+        }
+        reprojectCrsRecord = crsCheck.record;
+        reprojectSourceExpression = sourceCrsParam;
+      }
+    }
+
     // Everything the run does to the app goes through these, so a cancelled
     // run's late callbacks (an inline tool that ignores the signal, a sidecar
     // response still in flight) are dropped instead of reaching the map.
@@ -399,7 +642,18 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
         if (!signal.aborted) appendLog(message);
       },
       addResultLayer: (name, fc) => {
-        if (!signal.aborted) addResultLayer(name, fc);
+        if (signal.aborted) return;
+        if (engine === "client" && keepLinked && capturedInputGeoJson.size > 0) {
+          const liveLayers = useAppStore.getState().layers;
+          for (const [id, geojsonAtStart] of capturedInputGeoJson.entries()) {
+            const live = liveLayers.find((l) => l.id === id);
+            if (!live || (live.geojson ?? live.datasetId ?? live.geoarrow) !== geojsonAtStart) {
+              appendLog(t("processing.vectorTools.linkedSourceChanged", { tool: tool.name }));
+              return;
+            }
+          }
+        }
+        addResultLayer(name, fc, reprojectCrsRecord, reprojectSourceExpression);
       },
     };
     const tracker = beginProcessingRun({
@@ -407,7 +661,7 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
       toolId: tool.id,
       toolName: tool.name,
       engine,
-      parameters: params,
+      parameters: historyParameters,
     });
     runTrackerRef.current = tracker;
     setRunning(true);
@@ -429,9 +683,69 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
             unsubscribe();
           }
         }
+        // Apply cleared-AOI pass-through consistently with reactive-executor
+        // when a secondary layer-typed overlay parameter is bound to a cleared
+        // AOI or replayed from a cleared-AOI Processing History entry.
+        const isClearedAoiReplay = tool.parameters.some(
+          (p) =>
+            p.type === "layer" &&
+            p.id !== "layer" &&
+            resolvedRun.parameters[p.id] === CLEARED_AOI_REPLAY_SENTINEL,
+        );
+        const hasClearedBoundAoi =
+          keepLinked &&
+          activeBindings &&
+          Object.entries(activeBindings).some(([toolParamKey, appParamId]) => {
+            const boundParam = paramsById.get(appParamId);
+            const paramDef = tool.parameters.find((p) => p.id === toolParamKey);
+            return (
+              boundParam?.type === "aoi" &&
+              boundParam.value === null &&
+              paramDef?.type === "layer" &&
+              toolParamKey !== "layer"
+            );
+          });
+        if (isClearedAoiReplay || hasClearedBoundAoi) {
+          const primaryLayerId = params.layer;
+          if (typeof primaryLayerId === "string") {
+            const primary = layers.find((l) => l.id === primaryLayerId);
+            const primaryGeoJson = materializeLayerGeoJson(primary);
+            if (primary && primaryGeoJson) {
+              sink.appendLog(
+                t("processing.vectorTools.aoiClearedPassthrough", {
+                  layer: primary.name,
+                  tool: tool.name,
+                }),
+              );
+              sink.addResultLayer(tool.name, {
+                type: "FeatureCollection",
+                features: primaryGeoJson.features.slice(),
+              });
+              return null;
+            }
+          }
+        }
+
+        const runLayers =
+          resolvedRun.syntheticLayers.length > 0
+            ? [
+                ...layers,
+                ...resolvedRun.syntheticLayers.map((s) => ({
+                  id: s.id,
+                  name: s.name,
+                  type: "geojson" as const,
+                  source: { type: "geojson" as const },
+                  visible: false,
+                  opacity: 1,
+                  style: { ...DEFAULT_LAYER_STYLE },
+                  metadata: {},
+                  geojson: s.geojson,
+                })),
+              ]
+            : layers;
         const ctx: ProcessingContext = {
-          layers,
-          parameters: params,
+          layers: runLayers,
+          parameters: resolvedRun.parameters,
           log: sink.appendLog,
           fitBounds: (bounds) => {
             if (!signal.aborted) mapControllerRef.current?.fitBounds(bounds);
@@ -479,6 +793,9 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
     mapControllerRef,
     isParamVisible,
     duckdb,
+    keepLinked,
+    activeBindings,
+    appParameters,
     t,
   ]);
 
@@ -594,6 +911,99 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
                 );
               })}
             </div>
+
+            {engine === "client" && (
+              <div className="space-y-2 rounded-md border bg-muted/30 p-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={keepLinked}
+                    onChange={(e) => setKeepLinked(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-primary"
+                  />
+                  <span>{t("processing.vectorTools.keepLinked")}</span>
+                </label>
+                {keepLinked && appParameters.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    {tool.parameters
+                      .filter(
+                        (p) =>
+                          isParamVisible(p) &&
+                          (p.type === "number" ||
+                            p.type === "select" ||
+                            p.type === "boolean" ||
+                            p.type === "string" ||
+                            (p.type === "layer" && p.id !== "layer")),
+                      )
+                      .map((p) => {
+                        const compatibleParams = appParameters.filter((ap) => {
+                          if (p.type === "layer") return ap.type === "aoi";
+                          if (p.type === "number") {
+                            if (ap.type === "number") return true;
+                            if (ap.type === "select") {
+                              return ap.options.every((opt) => {
+                                const trimmed = opt.value.trim();
+                                return trimmed !== "" && Number.isFinite(Number(trimmed));
+                              });
+                            }
+                            return false;
+                          }
+                          if (p.type === "boolean") {
+                            if (ap.type === "boolean") return true;
+                            if (ap.type === "select") {
+                              return ap.options.every((opt) =>
+                                ["true", "false", "1", "0"].includes(
+                                  opt.value.trim().toLowerCase(),
+                                ),
+                              );
+                            }
+                            return false;
+                          }
+                          if (p.type === "select") {
+                            if (ap.type !== "select") return false;
+                            const allowed = new Set((p.options ?? []).map((o) => o.value));
+                            return ap.options.every((opt) => allowed.has(opt.value));
+                          }
+                          return (
+                            ap.type === "select" || ap.type === "number" || ap.type === "boolean"
+                          );
+                        });
+                        if (compatibleParams.length === 0) return null;
+                        return (
+                          <div
+                            key={p.id}
+                            className="flex items-center justify-between gap-2 text-[11px]"
+                          >
+                            <span className="truncate text-muted-foreground">
+                              {t("processing.vectorTools.bindParameter", { name: p.label })}
+                            </span>
+                            <select
+                              value={paramBindings[p.id] ?? ""}
+                              onChange={(e) =>
+                                setParamBindings((prev) => ({
+                                  ...prev,
+                                  [p.id]: e.target.value,
+                                }))
+                              }
+                              aria-label={t("processing.vectorTools.bindParameter", {
+                                name: p.label,
+                              })}
+                              className="h-6 max-w-[11rem] rounded border bg-background px-1.5 text-[11px]"
+                            >
+                              <option value="">{t("processing.vectorTools.bindNone")}</option>
+                              {compatibleParams.map((ap) => (
+                                <option key={ap.id} value={ap.id}>
+                                  {ap.label} ({ap.id})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+            )}
 
             {tool.supportsSidecar || tool.requiresSidecar ? (
               <div className="flex flex-col gap-1">

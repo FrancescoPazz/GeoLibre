@@ -3,7 +3,6 @@ import {
   SAMPLING_STEP_DISABLED,
   SAMPLING_STEP_SERIES,
   addMeasure3dPath,
-  buildChartGeometry,
   clearMeasure3d,
   closeMeasure3dPanel,
   exportMeasure3dProfileCsv,
@@ -26,7 +25,8 @@ import {
   type DrawMode,
   type Measure3dState,
   type TerrainProfile,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/rer-3d-tools";
+import { buildChartGeometry } from "@geolibre/plugins/elevation-profile-chart";
 import { Button } from "@geolibre/ui";
 import {
   Circle,

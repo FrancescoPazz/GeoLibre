@@ -1,17 +1,4 @@
-export {
-  registerAssistantTool,
-  registerAssistantToolSpec,
-  registerAssistantGuidance,
-  listAssistantTools,
-  listAssistantToolEntries,
-  listAssistantGuidance,
-  getAssistantToolsVersion,
-  unregisterAssistantToolsByOwner,
-  MAX_ASSISTANT_GUIDANCE_LENGTH,
-  type AssistantGuidanceEntry,
-  type AssistantToolEntry,
-} from "./assistant-tool-registry";
-export * from "./types";
+export * from "./runtime";
 export {
   setI3sBuildingNodeVisible,
   visibleI3sBuildingSublayers,
@@ -19,95 +6,6 @@ export {
   type I3sBuildingState,
 } from "./plugins/i3s-building";
 export { openControlPanel, closeControlPanel, isControlPanelVisible } from "./control-panels";
-export { PluginManager } from "./plugin-manager";
-export {
-  registerRightPanel,
-  unregisterRightPanel,
-  openRightPanel,
-  collapseRightPanel,
-  closeRightPanel,
-  getActiveRightPanel,
-  setActiveRightPanelDock,
-  moveActiveRightPanelDock,
-  getActiveRightPanelDock,
-  RIGHT_PANEL_DOCKS,
-  isRightPanelCollapsed,
-  isRightPanelVisible,
-  getRightPanel,
-  listRightPanels,
-  getRightPanelSnapshot,
-  subscribeRightPanels,
-  type RightPanelSnapshot,
-  type RightPanelDock,
-} from "./right-panel-registry";
-export {
-  registerToolbarMenu,
-  unregisterToolbarMenu,
-  listToolbarMenus,
-  getToolbarMenusSnapshot,
-  subscribeToolbarMenus,
-  type ToolbarMenusSnapshot,
-  type ToolbarMenuEntry,
-} from "./toolbar-menu-registry";
-export {
-  registerMenuContribution,
-  unregisterMenuContribution,
-  listMenuContributions,
-  getMenuContributionsSnapshot,
-  subscribeMenuContributions,
-  isMenuContributionTarget,
-  type MenuContributionsSnapshot,
-  type MenuContributionEntry,
-} from "./menu-contribution-registry";
-export {
-  registerFileHandler,
-  unregisterFileHandler,
-  listFileHandlers,
-  findFileHandlerByDataType,
-  isFileHandlerDataType,
-  type FileHandlerEntry,
-} from "./file-handler-registry";
-export {
-  registerFloatingPanel,
-  unregisterFloatingPanel,
-  openFloatingPanel,
-  closeFloatingPanel,
-  focusFloatingPanel,
-  isFloatingPanelOpen,
-  getOpenFloatingPanels,
-  getFloatingPanel,
-  getFloatingPanelsSnapshot,
-  subscribeFloatingPanels,
-  type FloatingPanelsSnapshot,
-} from "./floating-panel-registry";
-// Public so hosts and plugins that ship their own panel-like registries can
-// reuse the title-resolve-or-fallback + per-id warning-dedup behavior instead
-// of re-implementing (and drifting from) it.
-export { PanelTitleResolver } from "./panel-title";
-// Same rationale as PanelTitleResolver: the toolbar-menu label resolver is the
-// one place that decides how a `string | (() => string)` label becomes display
-// text, so hosts rendering plugin menus share its fallback/dedup behavior.
-export {
-  isToolbarLabel,
-  resetToolbarLabelWarnings,
-  resolveToolbarLabel,
-  type GeoLibreToolbarLabel,
-} from "./toolbar-menu-label";
-// The translator plugins use to resolve `plugin.<id>.*` keys through the app
-// API with an interpolated English fallback (see docs/plugin-api.md).
-export {
-  createPluginTranslator,
-  interpolatePluginText,
-  pluginDisplayTitle,
-  type PluginTranslate,
-  type PluginTranslateParams,
-} from "./plugin-i18n";
-export {
-  LocalizedError,
-  localizedMessage,
-  setLocalizedErrorTranslator,
-  type LocalizedErrorTranslator,
-} from "./localized-error";
 export { LAYER_CONTROL_PLUGIN_ID, maplibreLayerControlPlugin } from "./plugins/layer-control";
 export { getStyleMap } from "./plugins/style-map";
 export {
@@ -139,6 +37,7 @@ export {
   ARCGIS_LAYER_TYPES,
   ARCGIS_MAP_SERVICE_SOURCE_KIND,
   ARCGIS_MAP_SERVICE_URL_ERROR,
+  arcgisLayerTypeFromUrl,
   parseArcGISLayerType,
   refreshArcGISFeatureLayer,
   reloadArcGISViewportLayer,
@@ -269,9 +168,11 @@ export {
   addZarrRasterLayer,
   restoreArcgisZarrLayers,
   restoreZarrLayers,
+  isNativeZarrRenderer,
   queryZarrLayer,
   setZarrLayerSelector,
   setZarrLocalStoreProvider,
+  ZARR_SOURCE_KIND,
   type ZarrRasterLayerOptions,
   type ZarrReadableStore,
   type ZarrTimeAttributesReader,
@@ -376,11 +277,7 @@ export {
   restorePlanetaryComputerLayers,
   searchPlanetaryComputerItems,
 } from "./plugins/maplibre-planetary-computer";
-export {
-  createPlanetaryComputerCustomActions,
-  setPlanetaryComputerLabels,
-  type PlanetaryComputerLabels,
-} from "./plugins/planetary-computer-actions";
+export { createPlanetaryComputerCustomActions } from "./plugins/planetary-computer-actions";
 export type {
   PlanetaryComputerAddResult,
   PlanetaryComputerPixelReading,
@@ -399,6 +296,7 @@ export {
   isEarthEngineAvailable,
 } from "./plugins/earth-engine-auth";
 export {
+  addThreeDTilesLayerFromUrl,
   closeThreeDTilesLayerPanel,
   openThreeDTilesLayerPanel,
   restoreThreeDTilesLayers,
@@ -420,11 +318,13 @@ export {
   setLocalRasterFileReader,
   setLocalRasterPicker,
   setNonTiledRasterHandler,
+  setOverviewlessRasterHandler,
   setRasterPixelInspect,
   setUnrestorableRasterHandler,
   type LocalRasterFileReader,
   type LocalRasterPicker,
   type NonTiledRasterRequest,
+  type OverviewlessRasterRequest,
   type PickedLocalRaster,
   type UnrestorableRasterHandler,
 } from "./plugins/maplibre-raster";
@@ -458,7 +358,9 @@ export { colormapColors, normalizeRampColor, warmColormapColors } from "./plugin
 export { setTerrainMeasureBodyNames, setTerrainMeasureLabels } from "./plugins/terrain-measure";
 export {
   addVectorLayerFromUrl,
+  addVectorFileLayersToMap,
   addVectorFileToMap,
+  type AddedVectorFileLayer,
   closeVectorLayerPanel,
   getVectorLayerPropertyValues,
   getVectorLayerGeoJSON,
@@ -539,11 +441,8 @@ export {
   SUN_SPEED_MAX,
   SUN_SPEED_MIN,
   type SunSettings,
-  subsolarPoint,
   subscribeSunPanel,
   subscribeSunSettings,
-  sunEquatorialPosition,
-  sunPositionAt,
 } from "./plugins/maplibre-sun";
 export { DECK_VIZ_PLUGIN_ID, maplibreDeckGlVizPlugin } from "./plugins/maplibre-deckgl-viz";
 export { restoreDeckViz } from "./plugins/deckgl-viz/overlay";
@@ -571,7 +470,6 @@ export {
   DECK_VIZ_SOURCE_KIND,
   isDeckVizLayer,
 } from "./plugins/deckgl-viz/store-layer";
-export { VIEWER_BLOCKED_PLUGIN_IDS, isViewerBlockedPlugin } from "./viewer-plugins";
 export {
   maplibreAnnotationsPlugin,
   ANNOTATIONS_PLUGIN_ID,
@@ -621,9 +519,13 @@ export {
   getGeoEditorFeatureCount,
   hasViewImportBaseline,
   loadViewFeaturesIntoEditor,
+  addFeatureToGeoEditor,
+  applyGeomanSnapTolerance,
   buildEditorSaveCollection,
 } from "./plugins/maplibre-geo-editor";
 export {
+  stripEditorProperties,
+  isInternalEditorProperty,
   listViewVectorLayers,
   resolveStoreLayerViewSource,
   queryViewLayerFeatures,
@@ -910,6 +812,7 @@ export {
   type ArcGisPortalAuth,
   type ArcGisPortalConnection,
 } from "./plugins/maplibre-arcgis-portal";
+export { fetchPortalUser, isTrustedPortalServiceUrl } from "./plugins/arcgis-portal-api";
 export {
   DEFAULT_TENNESSEE_GIS_LABELS,
   maplibreTennesseeGisPlugin,
@@ -1598,6 +1501,7 @@ export {
   parseCfTimeUnits,
   pickTimeDimension,
   resolveZarrTimeAxis,
+  zarrPointValue,
   type CfTimeUnits,
   type ZarrTimeAttributes,
   type ZarrTimeAxis,

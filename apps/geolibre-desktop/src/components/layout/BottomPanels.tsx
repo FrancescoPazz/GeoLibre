@@ -3,14 +3,13 @@ import type { MapEngine } from "@geolibre/map";
 import { Suspense, type ComponentProps, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { SectionErrorBoundary } from "../common/error-boundaries";
-import { AttributeTable } from "../panels/AttributeTable";
-import { RasterAttributeTable } from "../panels/RasterAttributeTable";
 import {
   AssistantPanel,
   DashboardPanel,
   PythonConsolePanel,
   SqlWorkspacePanel,
 } from "./desktopShellLazyPanels";
+import { AttributeTable, LazyDialogMount, RasterAttributeTable } from "./toolbar/LazyDialogs";
 
 interface BottomPanelsProps {
   /** Whether the attribute tables may mount (hidden in embeds and the viewer). */
@@ -18,6 +17,8 @@ interface BottomPanelsProps {
   mapControllerRef: RefObject<MapEngine | null>;
   /** The layer panel's refresh state, shared with the attribute table. */
   layerRefresh: ComponentProps<typeof AttributeTable>["refresh"];
+  /** Whether the phone mobile shell is active (propagated from DesktopShell). */
+  mobileShell?: boolean;
 }
 
 /**
@@ -38,8 +39,11 @@ export function BottomPanels({
   attributePanelVisible,
   mapControllerRef,
   layerRefresh,
+  mobileShell,
 }: BottomPanelsProps) {
   const { t } = useTranslation();
+  const attributeTableOpen = useAppStore((s) => s.ui.attributeTableOpen);
+  const rasterAttributeTableOpen = useAppStore((s) => s.ui.rasterAttributeTableOpen);
   const pythonConsoleOpen = useAppStore((s) => s.ui.pythonConsoleOpen);
   const setPythonConsoleOpen = useAppStore((s) => s.setPythonConsoleOpen);
   const sqlWorkspaceOpen = useAppStore((s) => s.ui.sqlWorkspaceOpen);
@@ -54,7 +58,13 @@ export function BottomPanels({
           label="Attribute table"
           displayName={t("shell.section.attributeTable")}
         >
-          <AttributeTable mapControllerRef={mapControllerRef} refresh={layerRefresh} />
+          <LazyDialogMount open={attributeTableOpen}>
+            <AttributeTable
+              mapControllerRef={mapControllerRef}
+              refresh={layerRefresh}
+              mobileShell={mobileShell}
+            />
+          </LazyDialogMount>
         </SectionErrorBoundary>
       ) : null}
       {attributePanelVisible ? (
@@ -62,13 +72,15 @@ export function BottomPanels({
           label="Raster attribute table"
           displayName={t("shell.section.rasterAttributeTable")}
         >
-          <RasterAttributeTable />
+          <LazyDialogMount open={rasterAttributeTableOpen}>
+            <RasterAttributeTable />
+          </LazyDialogMount>
         </SectionErrorBoundary>
       ) : null}
       {dashboardOpen ? (
         <SectionErrorBoundary label="Dashboard" displayName={t("shell.section.dashboard")}>
           <Suspense fallback={null}>
-            <DashboardPanel />
+            <DashboardPanel mapControllerRef={mapControllerRef} />
           </Suspense>
         </SectionErrorBoundary>
       ) : null}

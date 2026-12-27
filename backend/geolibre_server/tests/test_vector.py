@@ -1,10 +1,12 @@
+import stat
+import sys
 from typing import NoReturn
 
 import pytest
 from fastapi import HTTPException
 
 from geolibre_server import vector_ops
-from geolibre_server.app import conversion
+from geolibre_server.app import fs_sandbox
 from geolibre_server.app.vector import (
     VectorToolRequest,
     WriteVectorRequest,
@@ -265,6 +267,25 @@ def test_write_geojson_overwrites_in_place(tmp_path) -> None:
 
 
 @requires_geopandas
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o664])
+def test_write_geojson_preserves_file_mode(tmp_path, mode: int) -> None:
+    # The atomic write replaces the file with a freshly created temp file; the
+    # target's permission bits must carry over rather than reset to the
+    # umask default (a private 0600 layer must not come back world-readable).
+    import geopandas as gpd
+
+    src = tmp_path / "layer.geojson"
+    gpd.GeoDataFrame.from_features(_edited("original")["features"], crs="EPSG:4326").to_file(
+        src, driver="GeoJSON"
+    )
+    src.chmod(mode)
+
+    vector_write(WriteVectorRequest(path=str(src), geojson=_edited("edited")))
+    assert stat.S_IMODE(src.stat().st_mode) == mode
+
+
+@requires_geopandas
 def test_write_geopackage_single_layer_round_trips(tmp_path) -> None:
     import geopandas as gpd
 
@@ -452,7 +473,317 @@ def test_write_respects_conversion_allowlist(tmp_path, monkeypatch: pytest.Monke
         src, driver="GeoJSON"
     )
 
-    monkeypatch.setattr(conversion, "_CONVERSION_ROOTS", [str(allowed.resolve())])
+    monkeypatch.setattr(fs_sandbox, "ALLOWED_ROOTS", [str(allowed.resolve())])
     with pytest.raises(HTTPException) as exc:
         vector_write(WriteVectorRequest(path=str(src), geojson=_edited("b")))
     assert exc.value.status_code == 403
+
+
+def _points(rows: list[tuple[int | None, str, float]]) -> dict:
+    features = []
+    for fid, name, x in rows:
+        feature = {
+            "type": "Feature",
+            "properties": {"name": name},
+            "geometry": {"type": "Point", "coordinates": [x, 1.0]},
+        }
+        if fid is not None:
+            feature["id"] = fid
+        features.append(feature)
+    return {"type": "FeatureCollection", "features": features}
+
+
+def _gpkg_rows(path, table: str, fid_column: str = "fid") -> list[tuple]:
+    import sqlite3
+
+    with sqlite3.connect(path) as conn:
+        return conn.execute(f'SELECT "{fid_column}", name FROM "{table}" ORDER BY 1').fetchall()
+
+
+@requires_geopandas
+def test_write_geopackage_preserves_feature_ids_as_row_ids(tmp_path) -> None:
+    """The offline edit outbox keeps row identities across saves."""
+    import geopandas as gpd
+
+    src = tmp_path / "wells.gpkg"
+    gpd.GeoDataFrame.from_features(
+        _points([(None, "a", 0), (None, "b", 1), (None, "c", 2)])["features"], crs="EPSG:4326"
+    ).to_file(src, layer="wells", driver="GPKG", FID="ogc_fid")
+
+    # Row 2 deleted, row 3 renamed, a new row with a client-assigned id.
+    edited = _points([(1, "a", 0), (3, "c2", 2), (9, "new", 5)])
+    result = vector_write(WriteVectorRequest(path=str(src), geojson=edited, preserve_fids=True))
+    assert result["feature_count"] == 3
+    assert _gpkg_rows(src, "wells", "ogc_fid") == [(1, "a"), (3, "c2"), (9, "new")]
+
+
+@requires_geopandas
+def test_write_preserve_fids_needs_integer_ids_and_a_geopackage(tmp_path) -> None:
+    import geopandas as gpd
+
+    src = tmp_path / "wells.gpkg"
+    gpd.GeoDataFrame.from_features(_points([(None, "a", 0)])["features"], crs="EPSG:4326").to_file(
+        src, layer="wells", driver="GPKG"
+    )
+    for bad in ([(None, "a", 0)], [(1, "a", 0), (1, "b", 1)]):
+        with pytest.raises(HTTPException) as exc:
+            vector_write(
+                WriteVectorRequest(path=str(src), geojson=_points(bad), preserve_fids=True)
+            )
+        assert exc.value.status_code == 400
+    geojson_src = tmp_path / "wells.geojson"
+    geojson_src.write_text('{"type":"FeatureCollection","features":[]}')
+    with pytest.raises(HTTPException) as exc:
+        vector_write(
+            WriteVectorRequest(
+                path=str(geojson_src), geojson=_points([(1, "a", 0)]), preserve_fids=True
+            )
+        )
+    assert exc.value.status_code == 400
+
+
+@requires_geopandas
+def test_write_refuses_when_the_file_changed_since_it_was_read(tmp_path) -> None:
+    import hashlib
+
+    import geopandas as gpd
+
+    src = tmp_path / "wells.gpkg"
+    gpd.GeoDataFrame.from_features(_points([(None, "a", 0)])["features"], crs="EPSG:4326").to_file(
+        src, layer="wells", driver="GPKG"
+    )
+    read_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+    ok = vector_write(
+        WriteVectorRequest(
+            path=str(src), geojson=_points([(1, "mine", 0)]), expected_sha256=read_hash
+        )
+    )
+    assert ok["feature_count"] == 1
+    # The file now differs from what that client read: a second save with the
+    # stale hash must not overwrite it.
+    with pytest.raises(HTTPException) as exc:
+        vector_write(
+            WriteVectorRequest(
+                path=str(src), geojson=_points([(1, "stale", 0)]), expected_sha256=read_hash
+            )
+        )
+    assert exc.value.status_code == 409
+    assert _gpkg_rows(src, "wells") == [(1, "mine")]
+
+
+@requires_geopandas
+def test_preserve_fids_handles_uri_special_characters_in_the_file_name(tmp_path) -> None:
+    import geopandas as gpd
+
+    src = tmp_path / "wells?v2 %20#a.gpkg"
+    gpd.GeoDataFrame.from_features(
+        _points([(None, "a", 0), (None, "b", 1)])["features"], crs="EPSG:4326"
+    ).to_file(src, layer="wells", driver="GPKG", FID="ogc_fid")
+    vector_write(
+        WriteVectorRequest(
+            path=str(src), geojson=_points([(1, "a", 0), (7, "c", 2)]), preserve_fids=True
+        )
+    )
+    assert _gpkg_rows(src, "wells", "ogc_fid") == [(1, "a"), (7, "c")]
+
+
+@requires_geopandas
+def test_write_refuses_a_file_changed_while_it_was_being_written(tmp_path, monkeypatch) -> None:
+    import hashlib
+
+    import geopandas as gpd
+
+    from geolibre_server.app import vector as vector_module
+
+    src = tmp_path / "wells.gpkg"
+    gpd.GeoDataFrame.from_features(_points([(None, "a", 0)])["features"], crs="EPSG:4326").to_file(
+        src, layer="wells", driver="GPKG"
+    )
+    read_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+    real_atomic = vector_module._atomic_write
+
+    def racing_atomic(target, write, before_replace=None):
+        def write_then_external_save(tmp):
+            write(tmp)
+            with src.open("ab") as handle:  # another program saves meanwhile
+                handle.write(b"\0")
+
+        real_atomic(target, write_then_external_save, before_replace)
+
+    monkeypatch.setattr(vector_module, "_atomic_write", racing_atomic)
+    with pytest.raises(HTTPException) as exc:
+        vector_write(
+            WriteVectorRequest(
+                path=str(src), geojson=_points([(1, "mine", 0)]), expected_sha256=read_hash
+            )
+        )
+    assert exc.value.status_code == 409
+
+
+@requires_geopandas
+def test_geoparquet_crs_read_from_footer_metadata_without_loading_table(
+    tmp_path, monkeypatch
+) -> None:
+    import geopandas as gpd
+    from shapely.geometry import Point
+
+    from geolibre_server.app import vector as vector_module
+
+    src = tmp_path / "projected.parquet"
+    gpd.GeoDataFrame(
+        {"name": ["a", "b"]},
+        geometry=[Point(0, 0), Point(1, 1)],
+        crs="EPSG:3857",
+    ).to_parquet(src)
+
+    # Prove _reproject_to_existing_crs does NOT call gpd.read_parquet at all.
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("read_parquet must not be called when footer geo metadata is valid")
+
+    monkeypatch.setattr(gpd, "read_parquet", _boom)
+
+    wgs84 = gpd.GeoDataFrame({"name": ["x"]}, geometry=[Point(-83.9, 35.9)], crs="EPSG:4326")
+    reprojected = vector_module._reproject_to_existing_crs(wgs84, src, is_parquet=True)
+    assert reprojected.crs.to_epsg() == 3857
+
+    # CRS=None in footer metadata also resolves without calling gpd.read_parquet.
+    no_crs_path = tmp_path / "no_crs.parquet"
+    gpd.GeoDataFrame({"name": ["a"]}, geometry=[Point(0, 0)], crs=None).to_parquet(no_crs_path)
+    kept = vector_module._reproject_to_existing_crs(wgs84, no_crs_path, is_parquet=True)
+    assert kept.crs.to_epsg() == 4326
+
+
+@requires_geopandas
+def test_geoparquet_crs_falls_back_when_footer_metadata_missing(tmp_path, monkeypatch) -> None:
+    import geopandas as gpd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from shapely.geometry import Point
+
+    from geolibre_server.app import vector as vector_module
+
+    # Write a plain parquet file without 'geo' metadata to exercise fallback path.
+    plain = tmp_path / "plain.parquet"
+    pq.write_table(pa.table({"id": [1]}), str(plain))
+    assert vector_module._read_geoparquet_crs(plain) == (False, None)
+
+    called = {"count": 0}
+    expected_crs = gpd.GeoDataFrame(geometry=[Point(0, 0)], crs="EPSG:3857").crs
+
+    class _FakeHead:
+        crs = expected_crs
+
+    def _fake_read_parquet(path):
+        called["count"] += 1
+        assert path == str(plain)
+        return _FakeHead()
+
+    monkeypatch.setattr(gpd, "read_parquet", _fake_read_parquet)
+    wgs84 = gpd.GeoDataFrame({"name": ["x"]}, geometry=[Point(-83.9, 35.9)], crs="EPSG:4326")
+    reprojected = vector_module._reproject_to_existing_crs(wgs84, plain, is_parquet=True)
+    assert called["count"] == 1
+    assert reprojected.crs.to_epsg() == 3857
+
+
+def test_unified_path_lock_registry_is_weakref_reclaimed_and_reentrant(tmp_path) -> None:
+    import gc
+
+    from geolibre_server.app import vector as vector_module
+
+    registry = vector_module._PathLockRegistry()
+    target = tmp_path / "layer.shp"
+    target.write_bytes(b"")
+    alias = tmp_path / "sub" / ".." / "layer.shp"
+    (tmp_path / "sub").mkdir()
+
+    lock_a = registry.acquire(target)
+    lock_b = registry.acquire(alias)
+    assert lock_a is lock_b
+    assert len(registry) == 1
+
+    # Re-entering the same path lock on the same thread (vector_write -> _write_shapefile)
+    # must not deadlock.
+    with lock_a:
+        with lock_b.lock:
+            pass
+
+    del lock_a, lock_b
+    gc.collect()
+    assert len(registry) == 0
+
+
+@requires_geopandas
+def test_write_shapefile_closes_fd_when_fdopen_fails_and_releases_lock_on_409(
+    tmp_path, monkeypatch
+) -> None:
+    import os
+
+    import geopandas as gpd
+
+    from geolibre_server.app import vector as vector_module
+
+    if vector_module.fcntl is None:
+        pytest.skip("fcntl required")
+
+    # 1) When os.fdopen fails, the raw fd returned by os.open must be closed.
+    shp = tmp_path / "single.shp"
+    gpd.GeoDataFrame.from_features(_points([(1, "a", 0)])["features"], crs="EPSG:4326").to_file(
+        shp, driver="ESRI Shapefile"
+    )
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_open = os.open
+    real_close = os.close
+    real_fdopen = os.fdopen
+
+    def _tracking_open(path, flags, mode=0o777, **kwargs):
+        fd = real_open(path, flags, mode, **kwargs)
+        if str(path).endswith(".lock"):
+            opened_fds.append(fd)
+        return fd
+
+    def _tracking_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    def _failing_fdopen(fd, *args, **kwargs):
+        if fd in opened_fds:
+            raise OSError("simulated fdopen failure")
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(vector_module.os, "open", _tracking_open)
+    monkeypatch.setattr(vector_module.os, "close", _tracking_close)
+    monkeypatch.setattr(vector_module.os, "fdopen", _failing_fdopen)
+
+    count = vector_module._write_shapefile(shp, _points([(1, "b", 0)]))
+    assert count == 1
+    assert opened_fds and opened_fds[0] in closed_fds
+
+    # 2) When ambiguous case-variant .shp files trigger 409, the flock file must
+    #    be unlocked and closed instead of leaking open & locked.
+    monkeypatch.undo()
+    ambig_dir = tmp_path / "ambig"
+    ambig_dir.mkdir()
+    shp_lower = ambig_dir / "roads.shp"
+    shp_upper = ambig_dir / "Roads.shp"
+    gpd.GeoDataFrame.from_features(_points([(1, "a", 0)])["features"], crs="EPSG:4326").to_file(
+        shp_lower, driver="ESRI Shapefile"
+    )
+    shp_upper.write_bytes(shp_lower.read_bytes())
+    if shp_lower.samefile(shp_upper):
+        pytest.skip("case-sensitive filesystem required")
+
+    opened_lock_files: list = []
+    real_fdopen = os.fdopen
+
+    def _capture_fdopen(fd, mode="r", *args, **kwargs):
+        handle = real_fdopen(fd, mode, *args, **kwargs)
+        if mode == "a+b":
+            opened_lock_files.append(handle)
+        return handle
+
+    monkeypatch.setattr(vector_module.os, "fdopen", _capture_fdopen)
+    with pytest.raises(HTTPException) as exc_info:
+        vector_module._write_shapefile(shp_lower, _points([(1, "c", 0)]))
+    assert exc_info.value.status_code == 409
+    assert opened_lock_files and opened_lock_files[0].closed

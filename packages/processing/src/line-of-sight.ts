@@ -17,11 +17,10 @@
  *     for the path's length, fetches only the tiles the path crosses, and
  *     samples them bilinearly.
  *
- * Unlike the viewshed, the computation models Earth curvature and atmospheric
- * refraction by default. A line of sight is cheap (one ray, not one per cell),
- * and it is the tool people reach for at exactly the ranges -- a summit to a
- * distant peak, a mast to a mast -- where a 50 km curvature drop of ~170 m
- * decides the answer.
+ * Like the viewshed, the computation models Earth curvature and atmospheric
+ * refraction by default (`earth-curvature.ts`). The line of sight is the tool
+ * people reach for at exactly the ranges -- a summit to a distant peak, a mast
+ * to a mast -- where a 50 km curvature drop of ~170 m decides the answer.
  */
 
 import {
@@ -31,16 +30,21 @@ import {
   TERRARIUM_TILE_SIZE,
   TERRARIUM_TILE_URL,
 } from "./terrain-viewshed";
+import {
+  TerrainSourceError,
+  type TerrainElevationProvider,
+  type TerrainElevationSourceMetadata,
+} from "./terrain-source";
+import {
+  curvatureDrop,
+  DEFAULT_REFRACTION_COEFFICIENT,
+  EARTH_RADIUS_METERS,
+  resolveCurvature,
+  type CurvatureOptions,
+} from "./earth-curvature";
 
-/** Mean Earth radius in metres (IUGG). */
-export const EARTH_RADIUS_METERS = 6_371_008.8;
-
-/**
- * Standard coefficient of atmospheric refraction for visible light. Refraction
- * bends a sight line back toward the ground, so it offsets part of the
- * curvature drop; 0.13 is the value most GIS viewshed tools default to.
- */
-export const DEFAULT_REFRACTION_COEFFICIENT = 0.13;
+// Re-exported so existing imports from this module keep working.
+export { curvatureDrop, DEFAULT_REFRACTION_COEFFICIENT, EARTH_RADIUS_METERS };
 
 /** Default observer eye height above the ground -- a standing person. */
 export const DEFAULT_LOS_OBSERVER_HEIGHT_METERS = 1.7;
@@ -94,15 +98,12 @@ export interface LineOfSightSegment {
   endDistance: number;
 }
 
-export interface LineOfSightOptions {
+/** Heights plus the curvature model (see `earth-curvature.ts`). */
+export interface LineOfSightOptions extends CurvatureOptions {
   /** Observer eye height above the ground, in metres. */
   observerHeightMeters?: number;
   /** Target height above the ground, in metres. */
   targetHeightMeters?: number;
-  /** Model Earth curvature and refraction (default true). */
-  curvature?: boolean;
-  /** Refraction coefficient used with curvature (default 0.13). */
-  refractionCoefficient?: number;
 }
 
 export interface LineOfSightResult {
@@ -212,21 +213,6 @@ export function sampleGreatCircleProfile(
 }
 
 /**
- * How far below the observer's tangent plane the ground at `distance` appears
- * to sit, once curvature and refraction are combined: `d²(1 - k) / 2R`.
- *
- * @param distance - Ground distance from the observer, in metres.
- * @param refractionCoefficient - The refraction coefficient `k`.
- * @returns The apparent drop, in metres.
- */
-export function curvatureDrop(
-  distance: number,
-  refractionCoefficient = DEFAULT_REFRACTION_COEFFICIENT,
-): number {
-  return ((distance * distance) / (2 * EARTH_RADIUS_METERS)) * (1 - refractionCoefficient);
-}
-
-/**
  * Work out what an observer can see along a terrain profile.
  *
  * Two related answers come out of one walk:
@@ -258,9 +244,9 @@ export function computeLineOfSight(
   if (profile.length < 2) throw new Error("A line of sight needs at least two samples.");
   const observerHeight = options.observerHeightMeters ?? DEFAULT_LOS_OBSERVER_HEIGHT_METERS;
   const targetHeight = options.targetHeightMeters ?? DEFAULT_LOS_TARGET_HEIGHT_METERS;
-  const curvature = options.curvature ?? true;
-  const k = options.refractionCoefficient ?? DEFAULT_REFRACTION_COEFFICIENT;
-  const drop = (distance: number) => (curvature ? curvatureDrop(distance, k) : 0);
+  const { curvature, refractionCoefficient, earthRadiusMeters } = resolveCurvature(options);
+  const drop = (distance: number) =>
+    curvature ? curvatureDrop(distance, refractionCoefficient, earthRadiusMeters) : 0;
 
   const first = profile[0];
   const last = profile[profile.length - 1];
@@ -365,14 +351,25 @@ function buildSegments(samples: LineOfSightSample[]): LineOfSightSegment[] {
 
 // --- Terrain sampling --------------------------------------------------------
 
-/** Ground resolution of one Terrarium pixel at a zoom and latitude, in metres. */
-export function terrariumResolution(zoom: number, lat: number): number {
-  return (156543.03392 * Math.cos(toRadians(lat))) / Math.pow(2, zoom);
+/** Ground resolution of one terrain tile pixel at a zoom and latitude, in metres. */
+export function terrariumResolution(
+  zoom: number,
+  lat: number,
+  tileSize = TERRARIUM_TILE_SIZE,
+): number {
+  return (
+    (156543.03392 * (TERRARIUM_TILE_SIZE / tileSize) * Math.cos(toRadians(lat))) / Math.pow(2, zoom)
+  );
 }
 
-/** World pixel coordinates of a point at a zoom (256px tiles). */
-function worldPixel(lng: number, lat: number, zoom: number): { x: number; y: number } {
-  const size = TERRARIUM_TILE_SIZE * Math.pow(2, zoom);
+/** World pixel coordinates of a point at a zoom. */
+function worldPixel(
+  lng: number,
+  lat: number,
+  zoom: number,
+  tileSize = TERRARIUM_TILE_SIZE,
+): { x: number; y: number } {
+  const size = tileSize * Math.pow(2, zoom);
   return { x: ((lng + 180) / 360) * size, y: mercatorY(lat) * size };
 }
 
@@ -392,11 +389,15 @@ const tileKey = (x: number, y: number) => `${x}/${y}`;
  * @param zoom - The tile zoom.
  * @returns The distinct tile keys.
  */
-export function tilesForSamples(points: LngLat[], zoom: number): Set<string> {
+export function tilesForSamples(
+  points: LngLat[],
+  zoom: number,
+  tileSize = TERRARIUM_TILE_SIZE,
+): Set<string> {
   const keys = new Set<string>();
   const n = Math.pow(2, zoom);
   for (const point of points) {
-    const { x, y } = worldPixel(point.lng, point.lat, zoom);
+    const { x, y } = worldPixel(point.lng, point.lat, zoom, tileSize);
     const px = Math.floor(x - 0.5);
     const py = Math.floor(y - 0.5);
     for (const [dx, dy] of [
@@ -405,9 +406,9 @@ export function tilesForSamples(points: LngLat[], zoom: number): Set<string> {
       [0, 1],
       [1, 1],
     ]) {
-      const ty = Math.floor((py + dy) / TERRARIUM_TILE_SIZE);
+      const ty = Math.floor((py + dy) / tileSize);
       if (ty < 0 || ty >= n) continue;
-      keys.add(tileKey(wrapTileX(Math.floor((px + dx) / TERRARIUM_TILE_SIZE), zoom), ty));
+      keys.add(tileKey(wrapTileX(Math.floor((px + dx) / tileSize), zoom), ty));
     }
   }
   return keys;
@@ -418,14 +419,16 @@ export function tilesForSamples(points: LngLat[], zoom: number): Set<string> {
  * centres. Reads NaN where a needed tile is missing.
  *
  * @param zoom - The zoom the tiles were fetched at.
- * @param tiles - Decoded elevations keyed `"x/y"`, each 256x256 row-major.
+ * @param tiles - Decoded elevations keyed `"x/y"`, each `tileSize x tileSize` row-major.
+ * @param tileSize - Pixel dimensions of each tile (defaults to 256).
  * @returns A `(lng, lat) => metres` function.
  */
 export function createTileElevationSampler(
   zoom: number,
   tiles: Map<string, Float32Array>,
+  tileSize = TERRARIUM_TILE_SIZE,
 ): (lng: number, lat: number) => number {
-  const size = TERRARIUM_TILE_SIZE;
+  const size = tileSize;
   const n = Math.pow(2, zoom);
   const pixel = (px: number, py: number): number => {
     const ty = Math.floor(py / size);
@@ -438,7 +441,7 @@ export function createTileElevationSampler(
     return tile[row * size + col];
   };
   return (lng, lat) => {
-    const { x, y } = worldPixel(lng, lat, zoom);
+    const { x, y } = worldPixel(lng, lat, zoom, size);
     // Pixel i covers [i, i + 1); its value sits at the centre, i + 0.5.
     const fx = x - 0.5;
     const fy = y - 0.5;
@@ -446,9 +449,19 @@ export function createTileElevationSampler(
     const py = Math.floor(fy);
     const tx = fx - px;
     const ty = fy - py;
-    const top = pixel(px, py) * (1 - tx) + pixel(px + 1, py) * tx;
-    const bottom = pixel(px, py + 1) * (1 - tx) + pixel(px + 1, py + 1) * tx;
-    return top * (1 - ty) + bottom * ty;
+    const p00 = pixel(px, py);
+    const p10 = pixel(px + 1, py);
+    const p01 = pixel(px, py + 1);
+    const p11 = pixel(px + 1, py + 1);
+    const top = p00 * (1 - tx) + p10 * tx;
+    const bottom = p01 * (1 - tx) + p11 * tx;
+    const blended = top * (1 - ty) + bottom * ty;
+    if (Number.isFinite(blended)) return blended;
+    // Near a partial DEM's nodata border, bilinear interpolation hits NaN on an
+    // adjacent outside pixel even when the sample's own pixel is valid. Fall
+    // back to the pixel containing (x, y) so edge points stay valid while still
+    // returning NaN outside the DEM or over a missing tile.
+    return pixel(Math.floor(x), Math.floor(y));
   };
 }
 
@@ -480,12 +493,15 @@ export function planLineOfSightSampling(
   from: LngLat,
   to: LngLat,
   maxTiles = MAX_LINE_OF_SIGHT_TILES,
+  maxZoom = TERRARIUM_MAX_ZOOM,
+  tileSize = TERRARIUM_TILE_SIZE,
 ): LineOfSightSamplingPlan {
   const total = greatCircleDistance(from, to);
   const midLat = interpolateGreatCircle(from, to, 0.5).lat;
+  const clampedMaxZoom = Math.max(0, Math.min(22, Math.floor(maxZoom)));
   let plan: LineOfSightSamplingPlan | null = null;
-  for (let zoom = TERRARIUM_MAX_ZOOM; zoom >= 0; zoom -= 1) {
-    const resolutionMeters = terrariumResolution(zoom, midLat);
+  for (let zoom = clampedMaxZoom; zoom >= 0; zoom -= 1) {
+    const resolutionMeters = terrariumResolution(zoom, midLat, tileSize);
     const wanted = Math.ceil(total / resolutionMeters) + 1;
     // Pixels finer than the spacing the sample cap allows: use a coarser zoom.
     if (wanted > MAX_LINE_OF_SIGHT_SAMPLES && zoom > 0) continue;
@@ -494,7 +510,7 @@ export function planLineOfSightSampling(
     for (let i = 0; i < count; i += 1) {
       points.push(interpolateGreatCircle(from, to, i / (count - 1)));
     }
-    const tiles = tilesForSamples(points, zoom);
+    const tiles = tilesForSamples(points, zoom, tileSize);
     plan = { zoom, resolutionMeters, points, tiles };
     if (tiles.size <= maxTiles) break;
   }
@@ -508,6 +524,12 @@ export interface FetchLineOfSightProfileOptions {
   signal?: AbortSignal;
   /** Override the tile template (tests, or a self-hosted terrain source). */
   tileUrl?: string;
+  /**
+   * Configurable elevation provider (3D terrain COG, project layer, local/remote
+   * COG, custom XYZ Terrain-RGB/Terrarium, or WMTS). Takes precedence over
+   * `tileUrl` when provided.
+   */
+  terrainSource?: TerrainElevationProvider;
   maxTiles?: number;
 }
 
@@ -515,6 +537,8 @@ export interface LineOfSightProfile {
   samples: ProfileSample[];
   zoom: number;
   resolutionMeters: number;
+  /** Terrain source provenance recorded when a provider or tile URL is used. */
+  elevationSource?: TerrainElevationSourceMetadata;
 }
 
 /**
@@ -530,7 +554,8 @@ export interface LineOfSightProfile {
 export async function fetchLineOfSightProfile(
   options: FetchLineOfSightProfileOptions,
 ): Promise<LineOfSightProfile | null> {
-  const { from, to, signal, tileUrl = TERRARIUM_TILE_URL } = options;
+  const { from, to, signal, tileUrl = TERRARIUM_TILE_URL, terrainSource } = options;
+  if (signal?.aborted) return null;
   const total = greatCircleDistance(from, to);
   if (
     !Number.isFinite(total) ||
@@ -541,14 +566,25 @@ export async function fetchLineOfSightProfile(
   // Web Mercator tiles stop at ~85 degrees.
   if (Math.abs(from.lat) > 85 || Math.abs(to.lat) > 85) return null;
 
-  const plan = planLineOfSightSampling(from, to, options.maxTiles);
+  const tileSize = terrainSource?.tileSize ?? TERRARIUM_TILE_SIZE;
+  const maxZoom = terrainSource?.maxZoom ?? TERRARIUM_MAX_ZOOM;
+  const plan = planLineOfSightSampling(from, to, options.maxTiles, maxZoom, tileSize);
   const tiles = new Map<string, Float32Array>();
   await Promise.all(
     [...plan.tiles].map(async (key) => {
-      const [x, y] = key.split("/");
-      const url = tileUrl.replace("{z}", String(plan.zoom)).replace("{x}", x).replace("{y}", y);
-      const tile = await decodeTile(url, signal);
-      if (!tile || tile.width !== TERRARIUM_TILE_SIZE || tile.height !== TERRARIUM_TILE_SIZE) {
+      const [xStr, yStr] = key.split("/");
+      const tile = terrainSource
+        ? await terrainSource
+            .fetchTile(plan.zoom, Number(xStr), Number(yStr), signal)
+            .catch((error: unknown) => {
+              if (error instanceof TerrainSourceError) throw error;
+              return null;
+            })
+        : await decodeTile(
+            tileUrl.replace("{z}", String(plan.zoom)).replace("{x}", xStr).replace("{y}", yStr),
+            signal,
+          );
+      if (!tile || tile.width !== tileSize || tile.height !== tileSize) {
         return;
       }
       tiles.set(key, tile.values);
@@ -556,10 +592,17 @@ export async function fetchLineOfSightProfile(
   );
   if (signal?.aborted || tiles.size === 0) return null;
 
-  const elevationAt = createTileElevationSampler(plan.zoom, tiles);
+  const elevationAt = createTileElevationSampler(plan.zoom, tiles, tileSize);
   const samples = sampleGreatCircleProfile(from, to, plan.points.length, elevationAt);
   if (!Number.isFinite(samples[0].elevation) || !Number.isFinite(samples.at(-1)!.elevation)) {
     return null;
   }
-  return { samples, zoom: plan.zoom, resolutionMeters: plan.resolutionMeters };
+  return {
+    samples,
+    zoom: plan.zoom,
+    resolutionMeters: plan.resolutionMeters,
+    elevationSource: terrainSource
+      ? { ...terrainSource.metadata }
+      : { identifier: "terrarium", urlTemplate: tileUrl },
+  };
 }

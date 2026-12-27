@@ -28,7 +28,6 @@ import {
   type StyleLibraryEntryKind,
   useLayer,
 } from "@geolibre/core";
-import { applyQmlImport, applySldImport, parseQml, parseSld } from "@geolibre/map";
 import {
   Button,
   cn,
@@ -64,7 +63,13 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { clamp } from "../../lib/clamp";
-import { isQmlStyleXml } from "@geolibre/map/style-import";
+import {
+  applyQmlImport,
+  applySldImport,
+  isQmlStyleXml,
+  parseQml,
+  parseSld,
+} from "@geolibre/map/style-import";
 import { openLocalDataFileWithFallback, saveTextFileWithFallback } from "../../lib/tauri-io";
 import {
   createCategorizedStops,
@@ -662,6 +667,7 @@ export function StyleManagerPanel() {
         "w-[min(24rem,calc(100vw-1.5rem))]",
         // Physical (not logical) anchor: the drag handler writes physical
         // left/top inline, and RasterSubsetPanel sets the same precedent.
+        // eslint-disable-next-line local/no-physical-tailwind -- default spot of a draggable panel whose drag handler writes physical left/top.
         !pos && "left-3 top-3",
       )}
       style={pos ? { left: pos.x, top: pos.y } : undefined}

@@ -34,6 +34,7 @@ export function projectChanged(a: AppState, b: AppState): boolean {
     a.basemapVisible !== b.basemapVisible ||
     a.basemapOpacity !== b.basemapOpacity ||
     a.blankBackgroundColor !== b.blankBackgroundColor ||
+    a.basemapLabelLanguage !== b.basemapLabelLanguage ||
     a.layers !== b.layers ||
     a.layerGroups !== b.layerGroups ||
     a.preferences !== b.preferences ||
@@ -49,6 +50,7 @@ export function projectChanged(a: AppState, b: AppState): boolean {
     a.secondaryMapViews !== b.secondaryMapViews ||
     a.primaryMapLabel !== b.primaryMapLabel ||
     a.primaryRenderer !== b.primaryRenderer ||
+    a.overviewMap !== b.overviewMap ||
     a.projectStyleLibrary !== b.projectStyleLibrary ||
     a.metadata !== b.metadata
   );

@@ -1,16 +1,25 @@
+import { isProcessingParameterVisible } from "../../lib/processing-parameter-visibility";
+import {
+  buildToolDefaultParameters,
+  clearSeededLayerParams,
+  layerMatchesGeometryFilter,
+  primaryLayerParameter,
+} from "../../lib/processing-tool-defaults";
 import {
   shouldZoomToNewLayers,
   getRoutingConfig,
   useAppStore,
   useLayersWhen,
 } from "@geolibre/core";
-import { detectGeometryProfile, type MapEngine } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 import {
   NETWORK_TOOLS,
   getNetworkTool,
+  runAlgorithmInBackground,
   type AlgorithmParameter,
   type GeometryFamily,
   type ProcessingContext,
+  type ResultLayerOptions,
 } from "@geolibre/processing";
 import {
   Button,
@@ -26,7 +35,10 @@ import type { FeatureCollection } from "geojson";
 import { Loader2, Play } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
+import { buildSymbologyStyle } from "../../lib/assistant/symbology";
 import { beginProcessingRun, type ProcessingRunTracker } from "../../lib/processing-history";
+import { hasRoutingConsent } from "../../lib/routing-consent";
+import { markLayerAsProcessingOutput } from "../../lib/processing-output";
 import { uniqueLayerName } from "../../lib/unique-layer-name";
 import {
   translateParameter,
@@ -41,8 +53,9 @@ interface NetworkToolsDialogProps {
 
 /**
  * Processing → Network analysis dialog: isochrones / service areas and OD cost
- * matrices. Runs client-side against a configurable Valhalla routing server and
- * adds the result as a GeoJSON layer. A slimmer sibling of VectorToolsDialog
+ * matrices against a configurable Valhalla routing server, plus shortest path,
+ * closest facility and service area over a user line layer computed in the
+ * browser. Each result is added as a GeoJSON layer. A slimmer sibling of VectorToolsDialog
  * (no sidecar/engine selector); the parameter form is shared via ParameterField.
  *
  * @param props.mapControllerRef - Map controller, used to zoom to result layers.
@@ -55,6 +68,7 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
   // keep its form, log and in-flight run) without re-rendering on layer edits.
   const layers = useLayersWhen(openTool !== null);
   const addGeoJsonLayer = useAppStore((s) => s.addGeoJsonLayer);
+  const setLayerStyle = useAppStore((s) => s.setLayerStyle);
   const rerun = useAppStore((s) => s.ui.processingRerun);
   const setProcessingRerun = useAppStore((s) => s.setProcessingRerun);
 
@@ -70,8 +84,20 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
   // dialog closes or a new run starts, so closing the dialog mid-batch does not
   // keep hitting the server and silently adding result layers.
   const abortRef = useRef<AbortController | null>(null);
+  const seededLayerIdRef = useRef<string | null>(null);
 
   const tool = useMemo(() => getNetworkTool(selectedId) ?? NETWORK_TOOLS[0], [selectedId]);
+
+  useEffect(() => {
+    if (open) return;
+    const seededId = seededLayerIdRef.current;
+    seededLayerIdRef.current = null;
+    if (seededId) {
+      // Strip the Quick Analysis seed from retained form state on close so a
+      // normal reopen of the same tool does not inherit the old clicked point.
+      setParams((prev) => clearSeededLayerParams(prev, tool, seededId));
+    }
+  }, [open, tool]);
 
   // When the menu opens the dialog with a specific tool, preselect it.
   useEffect(() => {
@@ -82,18 +108,19 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
   // endpoint is seeded from the live routing config so a project-configured
   // VITE_ROUTING_ENDPOINT wins over the registry's static default.
   useEffect(() => {
-    const defaults: Record<string, unknown> = {};
-    for (const param of tool.parameters) {
-      if (param.id === "endpoint") defaults[param.id] = getRoutingConfig().endpoint;
-      else if (param.default !== undefined) defaults[param.id] = param.default;
-    }
-    setParams(defaults);
+    setParams(
+      buildToolDefaultParameters(tool, {
+        endpoint: getRoutingConfig().endpoint,
+        carriedLayerId: seededLayerIdRef.current,
+        layers: useAppStore.getState().layers,
+      }),
+    );
     setLog([]);
   }, [tool]);
 
-  // Pre-fill from a pending History re-run once the requested tool is selected.
-  // Declared after the defaults-reset effect above so the recorded parameters
-  // win over the defaults when both effects fire in the same commit.
+  // Pre-fill from a pending History re-run or Quick Analysis launch once the
+  // requested tool is selected. Declared after the defaults-reset effect above
+  // so the supplied parameters win over defaults when both fire in one commit.
   useEffect(() => {
     if (!open || !rerun || rerun.kind !== "network") return;
     // A saved-project history entry can reference a tool that was renamed or
@@ -107,7 +134,22 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
       return;
     }
     if (rerun.toolId !== tool.id) return;
-    setParams({ ...rerun.parameters });
+    const mergedParams = {
+      ...buildToolDefaultParameters(tool, { endpoint: getRoutingConfig().endpoint }),
+      ...rerun.parameters,
+    };
+    const layerParam = primaryLayerParameter(tool);
+    const seededCandidate = layerParam ? mergedParams[layerParam.id] : undefined;
+    if (
+      rerun.carryLayerAcrossTools &&
+      typeof seededCandidate === "string" &&
+      useAppStore.getState().layers.some((layer) => layer.id === seededCandidate)
+    ) {
+      seededLayerIdRef.current = seededCandidate;
+    } else {
+      seededLayerIdRef.current = null;
+    }
+    setParams(mergedParams);
     setProcessingRerun(null);
     if (rerun.autoRun) setAutoRunPending(true);
   }, [open, rerun, tool, setProcessingRerun, t]);
@@ -130,17 +172,7 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
 
   const layerOptions = useCallback(
     (filter?: GeometryFamily[]) =>
-      layers.filter((layer) => {
-        if (layer.type !== "geojson" || !layer.geojson) return false;
-        if (!filter?.length) return true;
-        const profile = detectGeometryProfile(layer.geojson);
-        return filter.some(
-          (family) =>
-            (family === "point" && profile.hasPoint) ||
-            (family === "line" && profile.hasLine) ||
-            (family === "polygon" && profile.hasPolygon),
-        );
-      }),
+      layers.filter((layer) => layerMatchesGeometryFilter(layer, filter)),
     [layers],
   );
 
@@ -173,18 +205,44 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
   );
 
   const addResultLayer = useCallback(
-    (name: string, fc: FeatureCollection) => {
+    (name: string, fc: FeatureCollection, options?: ResultLayerOptions) => {
       if (!fc.features.length) {
         appendLog(`No features produced for "${name}"`);
         return;
       }
       const layerName = uniqueLayerName(name, useAppStore.getState().layers);
       const layerId = addGeoJsonLayer(layerName, fc);
+      markLayerAsProcessingOutput(layerId);
       runTrackerRef.current?.addOutputLayer(layerName);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
+      // Service areas ask for a graduated renderer on their cost break, so the
+      // nested areas read apart instead of as one flat color.
+      const distinctBreaks = options?.graduatedField
+        ? new Set(
+            fc.features
+              .map((feature) => feature.properties?.[options.graduatedField!])
+              .filter((value) => typeof value === "number" && Number.isFinite(value)),
+          )
+        : null;
+      if (layer && options?.graduatedField && distinctBreaks && distinctBreaks.size > 1) {
+        try {
+          setLayerStyle(
+            layerId,
+            buildSymbologyStyle(layer, {
+              mode: "graduated",
+              property: options.graduatedField,
+              colorRamp: options.colorRamp ?? "viridis",
+              classCount: options.classCount ?? 5,
+              scheme: "quantile",
+            }),
+          );
+        } catch (error) {
+          appendLog(t("network.styleFailed", { name, reason: (error as Error).message }));
+        }
+      }
       if (layer && shouldZoomToNewLayers()) mapControllerRef.current?.fitLayer(layer);
     },
-    [addGeoJsonLayer, appendLog, mapControllerRef],
+    [addGeoJsonLayer, appendLog, mapControllerRef, setLayerStyle, t],
   );
 
   // Update a parameter. When a layer parameter changes, also clear any
@@ -205,11 +263,23 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
     [tool],
   );
 
+  // Hide a parameter whose `visibleWhen` condition is not met (e.g. the cost
+  // field while the local-network tools cost edges by length).
+  const isParamVisible = useCallback(
+    (param: AlgorithmParameter) => isProcessingParameterVisible(param, params),
+    [params],
+  );
   const handleRun = useCallback(async () => {
     setLog([]);
     softErrorRef.current = null;
+    // A local-network tool opens without the routing notice; switching to a
+    // server tool inside the dialog must not skip that consent.
+    if (tool.parameters.some((param) => param.id === "endpoint") && !hasRoutingConsent()) {
+      appendLog(`Error: ${t("network.consentRequired")}`);
+      return;
+    }
     for (const param of tool.parameters) {
-      if (!param.required) continue;
+      if (!param.required || !isParamVisible(param)) continue;
       const value = params[param.id];
       if (
         value === undefined ||
@@ -240,26 +310,40 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
         parameters: params,
         log: appendLog,
         fitBounds: (bounds) => mapControllerRef.current?.fitBounds(bounds),
-        addResultLayer,
+        // A late result from a cancelled run must not reach the map.
+        addResultLayer: (...args) => {
+          controller.signal.throwIfAborted();
+          addResultLayer(...args);
+        },
         signal: controller.signal,
       };
-      await tool.run(ctx);
+      // The local-network tools build their graph and search it on the
+      // processing worker, so a large network no longer freezes the map;
+      // Cancel terminates that worker. The Valhalla tools run inline.
+      await runAlgorithmInBackground(tool, ctx);
+      controller.signal.throwIfAborted();
       // A logged "Error: ..." line marks a soft failure (the client tools
       // bail out without throwing); don't record those as successes.
       if (softErrorRef.current) tracker.finish("error", softErrorRef.current);
       else tracker.finish("success");
     } catch (error) {
-      // A user-initiated cancel (closing the dialog or starting a new run)
-      // rejects with an AbortError; that is not a failed run, so don't log it
-      // or record it in the Processing History.
-      if (controller.signal.aborted) return;
+      // A user-initiated cancel (closing the dialog, starting a new run or
+      // the Cancel button) rejects with an AbortError; that is not a failed
+      // run, so don't record it in the Processing History. Only the Cancel
+      // button leaves this run's controller current, and only then is the log
+      // still on screen to say so.
+      if (controller.signal.aborted) {
+        if (abortRef.current === controller) appendLog(t("network.cancelled"));
+        return;
+      }
       appendLog(`Error: ${(error as Error).message}`);
       tracker.finish("error", (error as Error).message);
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
-      setRunning(false);
+      // An older run can settle after a close/reopen starts another run.
+      if (!abortRef.current) setRunning(false);
     }
-  }, [tool, params, layers, appendLog, addResultLayer, mapControllerRef]);
+  }, [tool, params, layers, appendLog, addResultLayer, mapControllerRef, isParamVisible, t]);
 
   // Auto-run for a History "Re-run": kick off handleRun on the render after the
   // pre-fill effect committed the recorded parameters. The ref always points at
@@ -275,6 +359,9 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
   }, [autoRunPending]);
 
   const endpoint = (params.endpoint as string) || getRoutingConfig().endpoint;
+  // Only the Valhalla tools take an endpoint; the local-network tools never
+  // send coordinates anywhere.
+  const usesRoutingServer = tool.parameters.some((param) => param.id === "endpoint");
 
   return (
     <Dialog
@@ -323,7 +410,7 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
             </p>
 
             <div className="flex flex-col gap-3">
-              {tool.parameters.map((param) => (
+              {tool.parameters.filter(isParamVisible).map((param) => (
                 <ParameterField
                   key={param.id}
                   param={translateParameter(t, "network", tool.id, param)}
@@ -336,7 +423,9 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
             </div>
 
             <p className="text-xs text-muted-foreground">
-              {t("network.endpointNotice", { endpoint })}
+              {usesRoutingServer
+                ? t("network.endpointNotice", { endpoint })
+                : t("network.localNotice")}
             </p>
 
             <div>
@@ -348,6 +437,15 @@ export function NetworkToolsDialog({ mapControllerRef }: NetworkToolsDialogProps
                 )}
                 {t("network.run")}
               </Button>
+              {running && (
+                <Button
+                  variant="outline"
+                  className="ms-2"
+                  onClick={() => abortRef.current?.abort()}
+                >
+                  {t("common.cancel")}
+                </Button>
+              )}
             </div>
 
             <ScrollArea className="h-24 rounded-md border bg-muted/30 p-2 font-mono text-xs">

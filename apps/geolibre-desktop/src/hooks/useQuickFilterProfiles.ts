@@ -1,4 +1,9 @@
-import type { GeoLibreLayer } from "@geolibre/core";
+import {
+  getLayerFeatureCount,
+  resolveLayerGeoArrow,
+  sampleGeoArrowFeatures,
+  type GeoLibreLayer,
+} from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import type { Feature } from "geojson";
 import {
@@ -24,6 +29,7 @@ import {
 import {
   isVectorTileLayer,
   loadedVectorTileFeatures,
+  onTilesSettled,
   vectorTileMap,
 } from "./useVectorTileGeometryBackfill";
 
@@ -120,13 +126,28 @@ export function useQuickFilterProfiles(
   mapReadyGeneration = 0,
   { listFields = false }: UseQuickFilterProfilesOptions = {},
 ): QuickFilterProfiles {
-  const features = layer?.geojson?.features;
-  const hasLocalFeatures = (features?.length ?? 0) > 0;
+  const localTotalCount = getLayerFeatureCount(layer ?? undefined);
+  const hasLocalFeatures = localTotalCount > 0;
+  const needsProfileScan = listFields || (layer?.quickFilters?.length ?? 0) > 0;
+  const layerGeojson = layer?.geojson;
+  const geoArrowBatch = useMemo(
+    () =>
+      !layerGeojson
+        ? resolveLayerGeoArrow({ datasetId: layer?.datasetId, geoarrow: layer?.geoarrow })
+        : undefined,
+    [layerGeojson, layer?.datasetId, layer?.geoarrow],
+  );
+  const features = useMemo(() => {
+    if (!needsProfileScan) return undefined;
+    if (layerGeojson) return layerGeojson.features;
+    if (!geoArrowBatch) return undefined;
+    return sampleGeoArrowFeatures(geoArrowBatch, QUICK_FILTER_PROFILE_LIMIT).features as Feature[];
+  }, [layerGeojson, geoArrowBatch, needsProfileScan]);
   const tileBacked = !hasLocalFeatures && !!layer && isVectorTileLayer(layer);
 
   const [tileRecords, setTileRecords] = useState<Record<string, unknown>[]>([]);
   // The sampled records are compared by a cheap signature (count plus field
-  // names) so re-sampling on every `idle` does not rebuild the profiles — and
+  // names) so re-sampling as the map settles does not rebuild the profiles — and
   // so does not reset a half-made selection — while the tiles are unchanged.
   const tileSignature = useRef("");
 
@@ -164,10 +185,7 @@ export function useQuickFilterProfiles(
     };
 
     sample();
-    map.on("idle", sample);
-    return () => {
-      map.off("idle", sample);
-    };
+    return onTilesSettled(map, sample);
   }, [layerId, mapControllerRef, mapReadyGeneration, tileBacked]);
 
   // A field the layer hides from its attribute table has been declared
@@ -270,8 +288,8 @@ export function useQuickFilterProfiles(
       profileField,
       sampledFromViewport: tileBacked,
       partialSample:
-        hasLocalFeatures && source && source.length > QUICK_FILTER_PROFILE_LIMIT
-          ? { inspected: QUICK_FILTER_PROFILE_LIMIT, total: source.length }
+        hasLocalFeatures && localTotalCount > QUICK_FILTER_PROFILE_LIMIT
+          ? { inspected: QUICK_FILTER_PROFILE_LIMIT, total: localTotalCount }
           : undefined,
       empty: !source || (listFields && !!names && fields.length === 0),
     };
@@ -280,6 +298,7 @@ export function useQuickFilterProfiles(
     hasLocalFeatures,
     hiddenKey,
     listFields,
+    localTotalCount,
     profileField,
     source,
     tileBacked,

@@ -141,13 +141,40 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
-      - name: Drop the CDN-redirected DuckDB WASM
-        # Cloudflare Pages rejects any single file > 25 MiB. Stage 1 already
-        # wrote site/_redirects pointing every such file at jsDelivr and failed
-        # the build on any it could not map, so deleting by size alone here is
-        # safe: anything left over 25 MiB is already redirected.
+      - name: Sanitize preview artifact and drop CDN-redirected DuckDB WASM
+        # Cloudflare Pages rejects any single file > 25 MiB and automatically
+        # executes _worker.js / functions and honors _headers / _routes.json.
+        # Stage 1 runs on untrusted PR branches, so strip Pages control files
+        # and validate _redirects strictly to DuckDB jsDelivr redirects before
+        # deploying into the maintainer Cloudflare account.
         run: |
           set -euo pipefail
+          if [ -n "$(find site -type l -print -quit)" ]; then
+            echo "Refusing unexpected symlink in preview artifact" >&2
+            exit 1
+          fi
+          for forbidden in site/_worker.js site/_worker.bundle site/functions site/_headers site/_routes.json; do
+            if [ -e "$forbidden" ] || [ -L "$forbidden" ]; then
+              echo "Refusing unexpected Cloudflare Pages control path in preview artifact: $forbidden" >&2
+              exit 1
+            fi
+          done
+          if [ -f site/_redirects ]; then
+            python3 - <<'PY'
+          import pathlib, re, sys
+          line_re = re.compile(
+              r"^/demo/assets/duckdb-(?:eh|mvp|coi)-[A-Za-z0-9._-]+\.wasm\s+"
+              r"https://cdn\.jsdelivr\.net/npm/@duckdb/duckdb-wasm@[0-9A-Za-z.+-]+/dist/duckdb-(?:eh|mvp|coi)\.wasm\s+302$"
+          )
+          for lineno, raw in enumerate(pathlib.Path("site/_redirects").read_text(encoding="utf-8").splitlines(), 1):
+              stripped = raw.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              if not line_re.fullmatch(stripped):
+                  print(f"Refusing unexpected _redirects rule on line {lineno}: {stripped}", file=sys.stderr)
+                  sys.exit(1)
+          PY
+          fi
           find site -type f -size +26214400c -printf 'dropping %p (%s bytes)\n' -delete
           echo "----- site/_redirects -----"
           cat site/_redirects || echo "(none)"
@@ -157,7 +184,7 @@ jobs:
 
       - name: Deploy to Cloudflare Pages
         id: deploy
-        uses: cloudflare/wrangler-action@v4
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -298,7 +325,11 @@ jobs:
   github-pages:
     name: Deploy GitHub Pages preview
     needs: resolve
-    if: needs.resolve.outputs.found == 'true'
+    # Removals run in `github-pages-remove` below, outside this job's
+    # concurrency group -- see the note there.
+    if: >-
+      needs.resolve.outputs.found == 'true' &&
+      needs.resolve.outputs.action == 'deploy'
     runs-on: ubuntu-latest
     # The verifier below polls for up to 10 minutes on top of checkout,
     # artifact download and the push.
@@ -312,6 +343,12 @@ jobs:
     # deploys from the other repositories that share the site (Actions
     # concurrency is per repository), which is why the verify step below still
     # has to tell a superseded build apart from a real failure.
+    #
+    # `cancel-in-progress: false` only protects the RUNNING job. A group holds at
+    # most one pending job, and a newly queued one cancels it. That is fine for
+    # deploys, since the next push redeploys its PR, but it is why removals do
+    # not share this group: a cancelled removal never runs again and leaves its
+    # preview on gh-pages for good.
     concurrency:
       group: pages-preview-deploy
       cancel-in-progress: false
@@ -524,15 +561,6 @@ jobs:
           echo "::error::The preview at $PREVIEW_URL did not publish within 10 minutes."
           exit 1
 
-      # `continue-on-error` on the deploy step also swallows a failed *removal*,
-      # which the verify step does not cover -- there is no URL to poll, since a
-      # removal is meant to take the preview away. Surface that here instead.
-      - name: Fail if the preview removal failed
-        if: needs.resolve.outputs.action == 'remove' && steps.pages.outcome == 'failure'
-        run: |
-          echo "::error::Removing the preview for PR ${{ needs.resolve.outputs.number }} failed."
-          exit 1
-
       - name: Comment GitHub Pages preview status
         if: always() && needs.resolve.outputs.action == 'deploy'
         uses: actions/github-script@v9
@@ -565,3 +593,40 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
+
+  # Removes a closed PR's preview from opengeos/pages-preview. Deliberately NOT
+  # in the `pages-preview-deploy` concurrency group: a pending job in a group is
+  # cancelled whenever another one queues, and a removal that is cancelled never
+  # runs again. That left hundreds of ~280 MB previews of closed PRs on
+  # gh-pages, until the site passed the 1 GB Pages limit and every deploy
+  # failed. A removal does not wait on a Pages build, so it gains nothing from
+  # the serialization; a push that races a deploy is rebased by the action.
+  github-pages-remove:
+    name: Remove GitHub Pages preview
+    needs: resolve
+    if: >-
+      needs.resolve.outputs.found == 'true' &&
+      needs.resolve.outputs.action == 'remove'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The action runs `git config` in the workspace, so it needs a git
+      # repository there. DEFAULT BRANCH only -- never the PR head.
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Remove preview from GitHub Pages
+        uses: rossjrw/pr-preview-action@873417d2df72380da1f3978378fb58560bcde976 # v1.8.2
+        with:
+          deploy-repository: opengeos/pages-preview
+          token: ${{ secrets.PREVIEW_DEPLOY_TOKEN }}
+          pages-base-url: opengeos.org/pages-preview
+          preview-branch: gh-pages
+          umbrella-dir: GeoLibre
+          pr-number: ${{ needs.resolve.outputs.number }}
+          action: remove
+          remove-commit-message: Remove preview for PR ${{ needs.resolve.outputs.number }} 🛬
+          wait-for-pages-deployment: false
+          comment: false

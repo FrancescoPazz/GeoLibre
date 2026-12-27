@@ -1,32 +1,36 @@
+import { builtInPluginMetadata } from "@geolibre/plugins/builtin-plugin-metadata";
+import {
+  CLOUDS_PLUGIN_ID,
+  COMPONENTS_PLUGIN_ID,
+  EFFECTS_PLUGIN_ID,
+  LAYER_CONTROL_PLUGIN_ID,
+  DIRECTIONS_PLUGIN_ID,
+  GRATICULE_PLUGIN_ID,
+  PRECIPITATION_PLUGIN_ID,
+  REVERSE_GEOCODE_PLUGIN_ID,
+  ROUTE_ANIMATION_PLUGIN_ID,
+  SUN_PLUGIN_ID,
+  FLIGHT_SIMULATOR_PLUGIN_ID,
+  RER_3D_TOOLS_PLUGIN_ID,
+} from "@geolibre/plugins/plugin-ids";
 import { useAppStore } from "@geolibre/core";
 import { rendererCapabilities, TERRAIN_SETTINGS_EVENT } from "@geolibre/map";
 import {
   DEFAULT_EFFECTS_SETTINGS,
-  type EffectsSettings,
-  getCloudsAnimationState,
-  getPrecipitationAnimationState,
   HALO_EXTENT_MAX,
   HALO_EXTENT_MIN,
   HALO_OPACITY_MAX,
   HALO_OPACITY_MIN,
-  flightSimulatorPlugin,
-  isPluginEngineSupported,
-  maplibreDirectionsPlugin,
-  maplibreLayerControlPlugin,
-  maplibreEffectsPlugin,
-  maplibreGraticulePlugin,
-  maplibreReverseGeocodePlugin,
-  maplibreRouteAnimationPlugin,
-  maplibreSunPlugin,
-  setCloudsFrame,
-  setPrecipitationFrame,
-  subscribeClouds,
-  subscribePrecipitation,
-  toggleCloudsPlaying,
-  togglePrecipitationPlaying,
+} from "@geolibre/plugins/effects-settings";
+import {
+  type EffectsSettings,
   type WeatherAnimationState,
   type WeatherLayerController,
 } from "@geolibre/plugins";
+import { cloudsAnimation, precipitationAnimation } from "@geolibre/plugins/weather-animation";
+
+import { isPluginEngineSupported } from "@geolibre/plugins/runtime";
+
 import {
   Button,
   ColorField,
@@ -50,14 +54,16 @@ import { Clapperboard, ClipboardList, LocateFixed, SlidersHorizontal, Video } fr
 import { type MouseEvent as ReactMouseEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ToolbarPanels } from "../../../hooks/useToolbarPanels";
+import { useCoordsConverterUrl } from "../../../hooks/useCoordsConverterUrl";
+import { useDeploymentPolicy } from "../../../hooks/useDeploymentPolicy";
 import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
 import { useHasQueryableLayer } from "../../../hooks/useHasQueryableLayer";
 import { useMapCapabilities } from "../../../hooks/useMapCapabilities";
 import { useMicrozonationConfig } from "../../../hooks/useMicrozonationConfig";
+import { isBuiltInPluginDisabled } from "../../../lib/plugin-policy";
 import { isMaptoolkitBasemapActive } from "../../../lib/maptoolkit-basemap";
 import { useNavigationTool } from "../../../lib/navigation/store";
 import { isMenuItemVisible } from "../../../lib/ui-profile";
-import { useCoordsConverterUrl } from "../../panels/CoordsConverterPanel";
 import {
   LOGO_CONTROL_IDS,
   MAP_CONTROL_ITEMS,
@@ -146,9 +152,12 @@ export function ControlsMenu({
   const { t } = useTranslation();
   const capabilities = useMapCapabilities();
   const primaryRenderer = useAppStore((s) => s.primaryRenderer);
-  const directionsSupported = isPluginEngineSupported(maplibreDirectionsPlugin, primaryRenderer);
+  const directionsSupported = isPluginEngineSupported(
+    builtInPluginMetadata(DIRECTIONS_PLUGIN_ID),
+    primaryRenderer,
+  );
   const reverseGeocodeSupported = isPluginEngineSupported(
-    maplibreReverseGeocodePlugin,
+    builtInPluginMetadata(REVERSE_GEOCODE_PLUGIN_ID),
     primaryRenderer,
   );
   const directionsDisabled = !directionsSupported && !directionsActive;
@@ -159,28 +168,82 @@ export function ControlsMenu({
   // that stays empty). One already on stays reachable so it can be turned off.
   const unsupported = (plugin: Parameters<typeof isPluginEngineSupported>[0], active: boolean) =>
     !isPluginEngineSupported(plugin, primaryRenderer) && !active;
-  const layerControlDisabled = unsupported(maplibreLayerControlPlugin, layerControlActive);
-  const sunDisabled = unsupported(maplibreSunPlugin, panels.sun.visible);
+  const layerControlDisabled = unsupported(
+    builtInPluginMetadata(LAYER_CONTROL_PLUGIN_ID),
+    layerControlActive,
+  );
+  const sunDisabled = unsupported(builtInPluginMetadata(SUN_PLUGIN_ID), panels.sun.visible);
   const routeAnimationDisabled = unsupported(
-    maplibreRouteAnimationPlugin,
+    builtInPluginMetadata(ROUTE_ANIMATION_PLUGIN_ID),
     panels.routeAnimation.visible,
   );
   const flightSimulatorDisabled = unsupported(
-    flightSimulatorPlugin,
+    builtInPluginMetadata(FLIGHT_SIMULATOR_PLUGIN_ID),
     panels.flightSimulator.visible,
   );
-  const graticuleDisabled = unsupported(maplibreGraticulePlugin, graticuleActive);
+  const graticuleDisabled = unsupported(
+    builtInPluginMetadata(GRATICULE_PLUGIN_ID),
+    graticuleActive,
+  );
   // The measure control draws its sketch through the MapLibre/Mapbox style
   // API, which the ArcGIS view has no equivalent of.
   const measureDisabled = !capabilities.measureTool && !panels.measure.visible;
-  const effectsSupported = isPluginEngineSupported(maplibreEffectsPlugin, primaryRenderer);
+  const effectsSupported = isPluginEngineSupported(
+    builtInPluginMetadata(EFFECTS_PLUGIN_ID),
+    primaryRenderer,
+  );
   const reverseGeocodeDisabled = !reverseGeocodeSupported && !reverseGeocodeActive;
   const uiProfile = useDesktopSettingsStore((s) => s.desktopSettings.uiProfile);
   const coordsConverterConfigured = Boolean(useCoordsConverterUrl());
   const queryableLayerPresent = useHasQueryableLayer();
   const microzonationConfigured = Boolean(useMicrozonationConfig());
+  const deploymentPolicy = useDeploymentPolicy();
+  const cloudsEnabled = !isBuiltInPluginDisabled(CLOUDS_PLUGIN_ID, deploymentPolicy);
+  const precipitationEnabled = !isBuiltInPluginDisabled(PRECIPITATION_PLUGIN_ID, deploymentPolicy);
+  const isDisabledControlItem = (id: string): boolean => {
+    switch (id) {
+      case "controls.layerControl":
+        return isBuiltInPluginDisabled(LAYER_CONTROL_PLUGIN_ID, deploymentPolicy);
+      case "controls.atmosphereEffects":
+        return isBuiltInPluginDisabled(EFFECTS_PLUGIN_ID, deploymentPolicy);
+      case "controls.clouds":
+        return !cloudsEnabled && !precipitationEnabled;
+      case "controls.sun":
+        return isBuiltInPluginDisabled(SUN_PLUGIN_ID, deploymentPolicy);
+      case "controls.routeAnimation":
+        return isBuiltInPluginDisabled(ROUTE_ANIMATION_PLUGIN_ID, deploymentPolicy);
+      case "controls.flightSimulator":
+        return isBuiltInPluginDisabled(FLIGHT_SIMULATOR_PLUGIN_ID, deploymentPolicy);
+      case "controls.measure3d":
+      case "controls.playPath":
+      case "controls.lineOfSight":
+      case "controls.viewshedArea":
+      case "controls.globeClipping":
+      case "controls.elevationBands":
+        return isBuiltInPluginDisabled(RER_3D_TOOLS_PLUGIN_ID, deploymentPolicy);
+      case "controls.graticule":
+        return isBuiltInPluginDisabled(GRATICULE_PLUGIN_ID, deploymentPolicy);
+      case "controls.directions":
+        return isBuiltInPluginDisabled(DIRECTIONS_PLUGIN_ID, deploymentPolicy);
+      case "controls.reverseGeocode":
+        return isBuiltInPluginDisabled(REVERSE_GEOCODE_PLUGIN_ID, deploymentPolicy);
+      case "controls.search":
+      case "controls.spinGlobe":
+      case "controls.colorbar":
+      case "controls.html":
+      case "controls.image":
+      case "controls.measure":
+      case "controls.bookmark":
+      case "controls.viewState":
+        return isBuiltInPluginDisabled(COMPONENTS_PLUGIN_ID, deploymentPolicy);
+      default:
+        return false;
+    }
+  };
   const show = (id: string) =>
-    viewer && AUTHORING_CONTROL_ITEMS.includes(id) ? false : isMenuItemVisible(uiProfile, id);
+    isDisabledControlItem(id) || (viewer && AUTHORING_CONTROL_ITEMS.includes(id))
+      ? false
+      : isMenuItemVisible(uiProfile, id);
   // Atmospheric effects only render on the globe (the engine idles in Mercator),
   // so the submenu is disabled while the map is in a flat projection (#783). The
   // globe control syncs this preference on every engine that has one — MapLibre
@@ -331,8 +394,10 @@ export function ControlsMenu({
           )}
           {show("controls.clouds") && (
             <WeatherSubmenu
+              showClouds={cloudsEnabled}
               cloudsActive={cloudsActive}
               onToggleClouds={onToggleClouds}
+              showPrecipitation={precipitationEnabled}
               precipitationActive={precipitationActive}
               onTogglePrecipitation={onTogglePrecipitation}
             />
@@ -812,6 +877,7 @@ function AtmosphereEffectsSubmenu({
         <DropdownMenuSeparator />
         {/* Stop key events from reaching the menu's roving-focus/typeahead
             handlers so sliders respond to arrow keys and the color inputs work. */}
+        {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions -- isolates child slider/color keystrokes from Radix menu roving focus */}
         <div className="space-y-3 px-2 py-1.5" onKeyDown={(e) => e.stopPropagation()}>
           <ColorRow
             label={t("toolbar.atmosphere.haloColor")}
@@ -886,8 +952,10 @@ function AtmosphereEffectsSubmenu({
 }
 
 interface WeatherSubmenuProps {
+  showClouds: boolean;
   cloudsActive: boolean;
   onToggleClouds: () => void;
+  showPrecipitation: boolean;
   precipitationActive: boolean;
   onTogglePrecipitation: () => void;
 }
@@ -900,8 +968,10 @@ interface WeatherSubmenuProps {
  * animation.
  */
 function WeatherSubmenu({
+  showClouds,
   cloudsActive,
   onToggleClouds,
+  showPrecipitation,
   precipitationActive,
   onTogglePrecipitation,
 }: WeatherSubmenuProps) {
@@ -912,27 +982,31 @@ function WeatherSubmenu({
         {t("toolbar.item.weather")}
         {/* Aggregate indicator so an active overlay shows without opening the
             submenu (parity with the old top-level Clouds entry). */}
-        {cloudsActive || precipitationActive ? " ✓" : ""}
+        {(showClouds && cloudsActive) || (showPrecipitation && precipitationActive) ? " ✓" : ""}
       </DropdownMenuSubTrigger>
       <DropdownMenuSubContent>
-        <WeatherLayerSubmenu
-          label={t("toolbar.item.clouds")}
-          showLabel={t("toolbar.item.cloudsShow")}
-          tooltip={t("toolbar.item.cloudsTooltip")}
-          sliderLabel={t("toolbar.item.cloudsDate")}
-          active={cloudsActive}
-          onToggle={onToggleClouds}
-          controller={CLOUDS_CONTROLLER}
-        />
-        <WeatherLayerSubmenu
-          label={t("toolbar.item.precipitation")}
-          showLabel={t("toolbar.item.precipitationShow")}
-          tooltip={t("toolbar.item.precipitationTooltip")}
-          sliderLabel={t("toolbar.item.precipitationTime")}
-          active={precipitationActive}
-          onToggle={onTogglePrecipitation}
-          controller={PRECIPITATION_CONTROLLER}
-        />
+        {showClouds && (
+          <WeatherLayerSubmenu
+            label={t("toolbar.item.clouds")}
+            showLabel={t("toolbar.item.cloudsShow")}
+            tooltip={t("toolbar.item.cloudsTooltip")}
+            sliderLabel={t("toolbar.item.cloudsDate")}
+            active={cloudsActive}
+            onToggle={onToggleClouds}
+            controller={CLOUDS_CONTROLLER}
+          />
+        )}
+        {showPrecipitation && (
+          <WeatherLayerSubmenu
+            label={t("toolbar.item.precipitation")}
+            showLabel={t("toolbar.item.precipitationShow")}
+            tooltip={t("toolbar.item.precipitationTooltip")}
+            sliderLabel={t("toolbar.item.precipitationTime")}
+            active={precipitationActive}
+            onToggle={onTogglePrecipitation}
+            controller={PRECIPITATION_CONTROLLER}
+          />
+        )}
       </DropdownMenuSubContent>
     </DropdownMenuSub>
   );
@@ -948,18 +1022,8 @@ type WeatherControllerHandle = Pick<
 >;
 
 // Stable module-level controllers so each submenu's subscribe effect runs once.
-const CLOUDS_CONTROLLER: WeatherControllerHandle = {
-  getState: getCloudsAnimationState,
-  setFrame: setCloudsFrame,
-  togglePlaying: toggleCloudsPlaying,
-  subscribe: subscribeClouds,
-};
-const PRECIPITATION_CONTROLLER: WeatherControllerHandle = {
-  getState: getPrecipitationAnimationState,
-  setFrame: setPrecipitationFrame,
-  togglePlaying: togglePrecipitationPlaying,
-  subscribe: subscribePrecipitation,
-};
+const CLOUDS_CONTROLLER: WeatherControllerHandle = cloudsAnimation;
+const PRECIPITATION_CONTROLLER: WeatherControllerHandle = precipitationAnimation;
 
 interface WeatherLayerSubmenuProps {
   label: string;
@@ -1033,6 +1097,7 @@ function WeatherLayerSubmenu({
             </DropdownMenuItem>
             {/* Stop key events from reaching the menu's roving-focus/typeahead
                 handlers so the slider responds to arrow keys. */}
+            {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions -- isolates child slider keystrokes from Radix menu roving focus */}
             <div className="px-2 py-1.5" onKeyDown={(e) => e.stopPropagation()}>
               <SliderRow
                 label={sliderLabel}

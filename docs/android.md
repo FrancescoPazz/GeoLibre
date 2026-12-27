@@ -13,8 +13,11 @@ The Play build is signed and updates automatically:
 
 [Get GeoLibre on Google Play](https://play.google.com/store/apps/details?id=org.geolibre.app){ .md-button .md-button--primary }
 
-Prefer to sideload? Every [release](https://github.com/opengeos/GeoLibre/releases)
-attaches signed, per-ABI APKs — see [Downloads](downloads.md#android-installation).
+Prefer F-Droid or to sideload? GeoLibre's own
+[F-Droid repository](downloads.md#f-droid-repository-no-google-account-needed)
+serves the signed release APKs with automatic updates, and every
+[release](https://github.com/opengeos/GeoLibre/releases) attaches the same
+per-ABI APKs — see [Downloads](downloads.md#android-installation).
 The rest of this page is for developers building the app themselves.
 
 ## What works on Android vs desktop
@@ -89,10 +92,12 @@ rustup target add aarch64-linux-android armv7-linux-androideabi \
 NDK **r27 (LTS)** is the supported line for Tauri v2. Add the four `export`s to
 your shell profile so every session has them.
 
-API **36** (Android 16), not 34: the Tauri v2.11 Android template generates
-`compileSdk = 36` / `targetSdk = 36`, so Gradle needs the matching platform
-installed. It is also Google Play's floor — from **2026-08-31** new apps and
-updates must target API 36 to be accepted.
+The build uses API **36** (Android 16). After generating the Android project,
+`scripts/pin-android-sdk.mjs` sets `compileSdk` and `targetSdk` to match the
+installed platform and disables AGP's encrypted `dependenciesInfo` signing
+block (`includeInApk = false`, `includeInBundle = false`) required for F-Droid
+and reproducible APK verification. This keeps local and CI builds consistent
+when Tauri's template defaults change.
 
 ### 16 KB page sizes
 
@@ -132,6 +137,7 @@ regression.
 ```bash
 cd apps/geolibre-desktop
 npx tauri android init                          # generate src-tauri/gen/android (once)
+node ../../scripts/pin-android-sdk.mjs 36        # match the installed SDK, as CI does
 cp -r src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
 cp src-tauri/android/MainActivity.kt \
   src-tauri/gen/android/app/src/main/java/org/geolibre/app/MainActivity.kt
@@ -225,6 +231,34 @@ release the `geolibre-android.aab` is attached to the release alongside the APKs
 so the exact bundle submitted for a tag stays recoverable after the CI artifact
 expires.
 
+After the signed AAB is attached, a separate `play` job uploads it directly to
+Google Play via `.github/scripts/play_upload.py` (standard-library Python plus
+`openssl`, no third-party Action). Published releases roll out on the
+**production** track (`completed`, going live automatically once Google's
+review passes for published apps, unless
+[managed publishing](https://support.google.com/googleplay/android-developer/answer/9859654)
+is turned on, in which case Google holds the approved release until someone
+publishes it in Play Console; if an app has never been published yet, Play
+refuses `completed` and the script falls back to a `draft` release while still
+exiting 0 with a warning, requiring manual rollout in Play Console). Pre-releases go to
+**internal** testing as drafts, and manual runs upload only when the `play`
+input is checked (defaulting to an `internal` draft). Release notes come from
+`fastlane/metadata/android/en-US/changelogs/<versionCode>.txt` when present
+and non-empty, falling back to the GitHub release URL on releases and to the
+version and commit SHA on manual runs.
+
+The `play` job runs in the `mobile-release` GitHub environment (restricted to
+`main` and `v*` tags) and requires one environment secret:
+
+- `PLAY_SERVICE_ACCOUNT_JSON`: JSON key of a Google Cloud service account with
+  the Google Play Android Developer API enabled and invited in Play Console
+  (**Users and permissions → Invite new users**, scoped to GeoLibre with
+  permissions to release to production and testing tracks).
+
+```bash
+gh secret set PLAY_SERVICE_ACCOUNT_JSON -e mobile-release < key.json
+```
+
 > Sideloading? Take an **`.apk`**. The `.aab` is the Google Play upload format
 > and cannot be installed on a device.
 
@@ -281,8 +315,10 @@ is one-time Play Console onboarding.
    up, since losing it requires a Play support reset.
 3. **Upload the AAB** from the `geolibre-android-play-aab` CI artifact, or from
    the release's `geolibre-android.aab` asset once that artifact has expired. The
-   `versionCode` is derived from the version in `tauri.conf.json` and must
-   increase on every upload.
+   `versionCode` is `bundle.android.versionCode` in `tauri.android.conf.json`,
+   kept equal to `major * 1_000_000 + minor * 1_000 + patch` of the version in
+   `tauri.conf.json` (a test fails if they disagree), so bump both together. It
+   must increase on every upload.
 4. **Store listing assets:** 512×512 icon, a **1024×500 feature graphic**, and
    at least two phone screenshots. Add 7-inch and 10-inch tablet screenshots
    too — Play down-ranks apps without them, and a GIS workspace is genuinely
@@ -299,14 +335,77 @@ are still inert on Android. A user tapping one and getting nothing is a one-star
 review, so gate them on mobile the way the sidecar tools already are via
 `isMobile()`.
 
+## Publishing to F-Droid
+
+GeoLibre's Android build contains no Google Play Services dependencies and no
+encrypted Google Play `DependencyInfoBlock`:
+
+- The vendored `tauri-plugin-geolocation` uses Android's standard AOSP
+  `LocationManager` and `LocationManagerCompat` APIs instead of
+  `com.google.android.gms:play-services-location`, so GPS, GNSS satellite
+  counts, and Field Collection work on de-Googled devices (GrapheneOS,
+  LineageOS without microG, CalyxOS) as well as standard Android devices.
+- `scripts/pin-android-sdk.mjs` disables `dependenciesInfo` in the generated
+  Gradle config, and `.github/workflows/android.yml` verifies every signed
+  release APK with `scripts/verify-android-apk-foss.mjs`.
+- App listing metadata, the 512x512 icon, and release changelogs live in
+  `fastlane/metadata/android/en-US/`.
+- The reference `fdroiddata` recipe (`packaging/fdroid/org.geolibre.app.yml`)
+  and one-time submission instructions live in
+  [`packaging/fdroid/README.md`](https://github.com/opengeos/GeoLibre/blob/main/packaging/fdroid/README.md).
+
+### Self-hosted F-Droid repository
+
+Until the app is in F-Droid's main repository, the website workflow
+(`.github/workflows/pages.yml`) publishes GeoLibre's own F-Droid repository at
+`https://geolibre.app/fdroid/repo`. On every deploy, and right after the
+Android release build finishes, it downloads the `arm64` and `arm` APKs of the
+newest release that has them and runs `scripts/build-fdroid-repo.sh`, which
+signs the repository index with `fdroid update`. App metadata comes from
+`packaging/fdroid-repo/` and `fastlane/metadata/android/`.
+
+The index signing key is separate from the APK signing key. It lives in the
+`FDROID_REPO_KEYSTORE` (base64 PKCS#12, alias `geolibre-fdroid-repo`) and
+`FDROID_REPO_KEYSTORE_PASSWORD` repository secrets. Clients pin its
+fingerprint when they add the repository, so keep a backup: a new key means
+every user has to remove and re-add the repository. Without the secrets (forks,
+pull requests) the step is skipped and the rest of the site still deploys.
+
+With the secrets set, the step fails instead of skipping when the GitHub API
+errors or none of the last 10 non-draft, non-prerelease releases carries both
+the `arm64` and `arm` APKs. That keeps the previous deploy, and its
+`/fdroid/repo`, live rather than publishing a site without the repository, but
+it also blocks website deploys until the cause clears: after an API error,
+rerun the workflow once GitHub recovers; for missing APKs, one of those 10
+releases (usually a new one) must have both, and the workflow must run again.
+Releases get APKs only when the Android workflow has the release keystore. A
+lapse in the APK signing secrets therefore first leaves the repository on the
+newest release that still has APKs, and fails website builds only once none of
+the last 10 releases does.
+
 ## Known limitations / follow-ups
 
-- Local-file sources (MBTiles, local rasters, project files) assume real
-  filesystem paths; Android scoped storage returns content URIs, so those flows
-  need adapting before they work natively.
-- The **Download Offline Area** tool relies on a service worker, which the Tauri
-  builds (desktop and Android) don't use — it's a PWA feature. Native offline
-  basemap caching (bundled/downloaded MBTiles/PMTiles) is a future enhancement.
+- Data-file pickers import Android documents into durable app storage, retaining
+  filenames and keeping files selected together in one folder for companion
+  reads. A manifest records the source URI, byte count, and SHA-256 checksum.
+  GeoJSON edits can be saved to the imported copy. Formats that need the desktop
+  writer, including GeoPackage, are export-only on mobile. Export edited data to
+  create a new file. The original document is unchanged.
+  Project-file pickers retain their existing scoped-document behavior.
+- Source-document permissions are retained for future synchronization and share
+  Android's finite persisted-permission quota with project documents. After
+  enough distinct picks, the app can release an older project's permission;
+  reopening then uses the stored-project fallback with its stale-copy warning
+  when that fallback is available. Imported data copies remain readable without
+  the original provider permission.
+- Keep the locked Wry dependency at 0.57.1 or later. Earlier versions apply
+  nonzero byte-range offsets twice on Android, breaking local raster reads even
+  when their headers load. See [upstream Wry fix #1865](https://github.com/tauri-apps/wry/pull/1865).
+- **Offline basemap** saves remote PMTiles and local MBTiles extracts in native app storage, with a
+  device-local catalog, restart-safe project references, and explicit export
+  and deletion. See [Native offline basemap packages](native-offline-packages.md).
+  The old service-worker cache remains specific to the PWA. Conflict-aware edit
+  synchronization remains follow-up work.
 - Earth Engine OAuth uses a desktop loopback/multi-window flow; a mobile
   deep-link redirect is future work.
 
@@ -336,8 +435,10 @@ adb shell am start -a android.intent.action.VIEW -d 'geo:0,0?q=40.7128,-74.006&z
 ```
 
 Web links can open the same location with
-`https://geolibre.app/?lat=40.7128&lon=-74.006&zoom=12` or the compact form
-`https://geolibre.app/?12/40.7128/-74.006`. A coordinate-only launch takes
+`https://geolibre.app/?lat=40.7128&lon=-74.006&zoom=12`, the compact form
+`https://geolibre.app/?12/40.7128/-74.006`, or an Open Location Code (Plus Code)
+via `https://geolibre.app/?olc=849VCWC8%2BR9` (with optional `lat`/`lon`
+reference coordinates for short codes and optional `zoom`). A coordinate-only launch takes
 precedence over saved startup settings and skips onboarding. An explicit
 project or data link retains its existing camera/loading behavior when combined
 with coordinate parameters.

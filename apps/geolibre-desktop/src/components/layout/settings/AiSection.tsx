@@ -22,6 +22,8 @@ interface AiSectionProps {
   /** Whether the user is creating a new profile (transient — no id yet). */
   isCreatingProfile: boolean;
   setIsCreatingProfile: (creating: boolean) => void;
+  /** Jump to Settings → Startup (desktop only, when Startup is visible). */
+  onOpenStartupSettings?: () => void;
 }
 
 /**
@@ -39,6 +41,7 @@ export function AiSection({
   setEditingProfileId,
   isCreatingProfile,
   setIsCreatingProfile,
+  onOpenStartupSettings,
 }: AiSectionProps) {
   const {
     draftPreferences,
@@ -168,7 +171,11 @@ export function AiSection({
         const nextFieldValues = { ...p.fieldValues };
         for (const key of keys) delete nextFieldValues[key];
         if (value !== "") nextFieldValues[field.envKey] = value;
-        return { ...p, fieldValues: nextFieldValues };
+        const remainingSecretKeys = p.configuredSecretKeys?.filter((key) => !keys.includes(key));
+        const { configuredSecretKeys: _previous, ...rest } = p;
+        return remainingSecretKeys?.length
+          ? { ...rest, fieldValues: nextFieldValues, configuredSecretKeys: remainingSecretKeys }
+          : { ...rest, fieldValues: nextFieldValues };
       });
       return { ...current, aiProfiles: next };
     });
@@ -204,6 +211,7 @@ export function AiSection({
         getProviderField={getProviderField}
         setProviderField={setProviderField}
         osFieldEnvName={osFieldEnvName}
+        onOpenStartupSettings={onOpenStartupSettings}
       />
     </div>
   );

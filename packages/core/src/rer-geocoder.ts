@@ -259,7 +259,7 @@ export async function rerFetchForward(
   signal?: AbortSignal,
 ): Promise<GeocodeMatch[]> {
   if (!query.trim()) return [];
-  const extent = options.bbox ?? RER_DEFAULT_SEARCH_EXTENT;
+  const extent = options.bounds ?? options.bbox ?? RER_DEFAULT_SEARCH_EXTENT;
   const endpoint = config.forwardEndpoint;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const handle = await sessionHandle(fetchImpl, config, signal);
@@ -284,6 +284,7 @@ export const rerGeocodingProvider: GeocodingProvider = {
   label: "Emilia-Romagna eGeoCoding (Normalizzatore)",
   forward: true,
   reverse: false,
+  supportsBoundsFilter: true,
   requiresApiKey: false,
   acceptsApiKey: true,
   defaultForwardEndpoint: RER_GEOCODER_ENDPOINT,

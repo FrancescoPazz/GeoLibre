@@ -1,8 +1,12 @@
+import { normalizeGeoEditorSettings } from "./geo-editor-settings";
 import { normalizeArcgisWkid } from "./arcgis-projection";
 import { normalizeMapCrs } from "./map-crs";
 import { normalizeCesiumBasemap } from "./cesium-imagery";
 import { parseCesiumIonAssetId } from "./cesium-ion";
 import { redactUrlCredentials } from "./credentials";
+import { isFetchedGeoJson } from "./remote-geojson";
+import { materializeLayerGeoJson } from "./vector-dataset-store";
+import { normalizeAppParameters, normalizeLayerDerivation } from "./reactive-dataflow";
 import { normalizeStoryChapterDurationSeconds } from "./storymap-duration";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -12,12 +16,18 @@ import {
   DEFAULT_PROJECT_PREFERENCES,
   DEFAULT_DASHBOARD_COLUMNS,
   DEFAULT_MAP_GRID_LAYOUT,
+  DEFAULT_OVERVIEW_MAP_CONFIG,
   DEFAULT_PRIMARY_RENDERER,
+  OVERVIEW_MAP_HEIGHT_BOUNDS,
+  OVERVIEW_MAP_WIDTH_BOUNDS,
+  OVERVIEW_MAP_ZOOM_OFFSET_BOUNDS,
   DEFAULT_STORY_MAP,
+  LAYER_TYPES,
   MAX_DASHBOARD_COLUMNS,
   MAX_MAP_GRID_DIM,
   MIN_DASHBOARD_COLUMNS,
   PROJECT_VERSION,
+  type AppParameter,
   type DashboardWidget,
   type ProjectBookmark,
   type ProjectBookmarkGroup,
@@ -36,6 +46,9 @@ import {
   type MapRendererKind,
   type MapScaleUnit,
   type MapViewState,
+  type OverviewMapConfig,
+  type OverviewMapDatasetMode,
+  type OverviewMapPosition,
   MAX_PROCESSING_HISTORY,
   type ModelGraphEdge,
   type ModelGraphNode,
@@ -45,6 +58,7 @@ import {
   type ProcessingModelGraph,
   type ProcessingRun,
   type ProcessingRunKind,
+  type SecondaryLayerStyleOverride,
   type SecondaryMapView,
   type ProcessingModelStep,
   type ProjectPluginControlPosition,
@@ -69,9 +83,16 @@ import {
 import { DEFAULT_LAYER_GROUP_OPACITY, normalizeGroupContiguity } from "./layer-groups";
 import { normalizeStyleLibraryEntries } from "./style-library";
 import { normalizeLayerCapabilities } from "./capabilities";
+import { normalizeSavedViewMetadata, supportsServerSavedViews } from "./saved-views";
 import { withRasterSourceDefaults } from "./raster-source-defaults";
 import { validateMapExpression } from "./expressions";
 import { normalizeLayerDescriptiveMetadata } from "./layer-descriptive-metadata";
+import { normalizeLayerConnection } from "./layer-connection";
+import {
+  layerPersistedInProjectSave,
+  PROCESSING_OUTPUT_METADATA_KEY,
+  withoutProcessingOutputMetadata,
+} from "./processing-output-status";
 import {
   createDefaultPrintLayout,
   isDefaultPrintLayout,
@@ -79,8 +100,19 @@ import {
   scrubPrintLayoutForLayers,
   type PrintLayoutConfig,
 } from "./print-layout-config";
+import { normalizeCrsTransformAccuracyThreshold } from "./crs-transform";
 import { getEllipsoid } from "./ellipsoids";
+import {
+  scrubOverviewMapLayerRefs,
+  scrubSecondaryPaneLayerVisibility,
+  scrubStorymapLayerRefs,
+} from "./store/layer-removal";
+import { normalizeSecondaryLayerStyleOverride } from "./secondary-pane";
 import { normalizeGeocodingLocator } from "./geocoding";
+import {
+  DEFAULT_BASEMAP_LABEL_LANGUAGE,
+  normalizeBasemapLabelLanguage,
+} from "./basemap-label-language";
 import {
   scrubWidgetsForRemovedLayers,
   scrubCommentsForRemovedLayers,
@@ -386,37 +418,93 @@ function* serializeProjectWithLayerCacheSteps(
   cache: ProjectLayerSerializationCache,
 ): Generator<void, string, void> {
   if (layerSources.length !== project.layers.length) return serializeProject(project);
-  const layers = project.layers.map(portableLayer);
   // Presets are keyed by layer object, so a record listed twice would get one
   // index's text in both places. The store never does that; bypass if it does.
-  if (new Set(layers).size !== layers.length) return serializeProject(project);
+  if (new Set(project.layers).size !== project.layers.length) return serializeProject(project);
+  const layers: GeoLibreLayer[] = new Array(project.layers.length);
   const presets = new Map<object, string>();
-  for (let index = 0; index < layers.length; index += 1) {
-    const layer = layers[index];
+  for (let index = 0; index < project.layers.length; index += 1) {
+    const rawLayer = project.layers[index];
     const source = layerSources[index];
     const cached = cache.get(source);
     // The layer is serialized under its array index as the key (a `toJSON`
     // hook would see it), so text is reused only at the index it was built for.
+    // Check the cache BEFORE calling `portableLayer` so cache hits on
+    // out-of-store dataset-backed layers never materialize GeoJSON.
     let text = cached?.index === index ? cached.text : undefined;
-    if (text === undefined) {
+    if (text !== undefined) {
+      layers[index] = rawLayer;
+      presets.set(rawLayer, text);
+    } else {
+      const portable = portableLayer(rawLayer);
+      layers[index] = portable;
       // Depth 2: the root object is depth 0 and its `layers` array depth 1.
-      text = serializeProjectValue(layer, 2, String(index), new Set()) ?? "null";
+      text = serializeProjectValue(portable, 2, String(index), new Set()) ?? "null";
       cache.set(source, { index, text });
+      presets.set(portable, text);
       yield;
     }
-    presets.set(layer, text);
   }
   return serializeProjectValue({ ...project, layers }, 0, "", new Set(), presets) ?? "null";
 }
 
-export function parseProject(json: string): GeoLibreProject {
-  const data = JSON.parse(json) as Partial<GeoLibreProject>;
-  if (!data.version || !data.name || !data.mapView) {
-    throw new Error("Invalid GeoLibre project: missing required fields");
-  }
+function clampOpacity(value: unknown, fallback = 1): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(1, Math.max(0, value))
+    : fallback;
+}
+
+const KNOWN_LAYER_TYPES = new Set<string>(LAYER_TYPES);
+
+export type ProjectDiagnosticSeverity = "error" | "warning";
+
+export type ProjectDiagnosticCode =
+  | "invalid-json"
+  | "invalid-root"
+  | "missing-required-field"
+  | "invalid-field-type"
+  | "value-clamped"
+  | "value-normalized"
+  | "field-dropped"
+  | "legacy-migrated"
+  | "unknown-layer-type"
+  | "entry-dropped"
+  | "dangling-reference";
+
+export interface ProjectDiagnostic {
+  severity: ProjectDiagnosticSeverity;
+  code: ProjectDiagnosticCode;
+  /** JSON path identifying the field or entry (for example `"$.layers[0].opacity"`). */
+  path: string;
+  message: string;
+}
+
+export type ParseProjectResult =
+  | {
+      ok: true;
+      project: GeoLibreProject;
+      diagnostics: ProjectDiagnostic[];
+      warnings: ProjectDiagnostic[];
+      errors: [];
+    }
+  | {
+      ok: false;
+      project: null;
+      diagnostics: ProjectDiagnostic[];
+      warnings: ProjectDiagnostic[];
+      errors: ProjectDiagnostic[];
+    };
+
+function buildParsedProject(data: Partial<GeoLibreProject>): GeoLibreProject {
   const layerGroups = normalizeLayerGroups(data.layerGroups);
   const validGroupIds = new Set(layerGroups.map((g) => g.id));
-  const layers = (data.layers ?? [])
+  const rawLayers = Array.isArray(data.layers)
+    ? data.layers.filter(
+        (item): item is GeoLibreLayer =>
+          Boolean(item) && typeof item === "object" && !Array.isArray(item),
+      )
+    : [];
+  const layers = rawLayers
     .map(normalizeLayer)
     .map((layer) =>
       layer.groupId && !validGroupIds.has(layer.groupId) ? { ...layer, groupId: undefined } : layer,
@@ -429,9 +517,10 @@ export function parseProject(json: string): GeoLibreProject {
         ? data.selectedLayerId
         : undefined;
   const basemapStyleUrl = data.basemapStyleUrl ?? DEFAULT_BASEMAP;
-  const basemapVisible = data.basemapVisible ?? true;
-  const basemapOpacity = data.basemapOpacity ?? 1;
+  const basemapVisible = typeof data.basemapVisible === "boolean" ? data.basemapVisible : true;
+  const basemapOpacity = clampOpacity(data.basemapOpacity, 1);
   const blankBackgroundColor = normalizeBlankBackgroundColor(data.blankBackgroundColor);
+  const basemapLabelLanguage = normalizeBasemapLabelLanguage(data.basemapLabelLanguage);
   // Secondary panes already go through normalizeMapViewState; the primary
   // camera must too so a hand-edited project cannot store an out-of-range
   // view that MapLibre would silently clamp, leaving saved state wrong.
@@ -444,14 +533,16 @@ export function parseProject(json: string): GeoLibreProject {
   const styleLibrary = normalizeStyleLibraryEntries(data.styleLibrary);
   const parsedComments = normalizeProjectComments(data.comments);
   const parsedInteraction = normalizeProjectInteraction(data.interaction);
+  const parsedOverviewMap = normalizeOverviewMapConfig(data.overviewMap);
   return {
-    version: data.version,
-    name: data.name,
+    version: data.version!,
+    name: data.name!,
     mapView,
     basemapStyleUrl,
     basemapVisible,
     basemapOpacity,
     blankBackgroundColor,
+    ...(basemapLabelLanguage !== DEFAULT_BASEMAP_LABEL_LANGUAGE ? { basemapLabelLanguage } : {}),
     layers,
     ...(selectedLayerId !== undefined ? { selectedLayerId } : {}),
     ...(layerGroups.length > 0 ? { layerGroups } : {}),
@@ -465,6 +556,7 @@ export function parseProject(json: string): GeoLibreProject {
     processingHistory: normalizeProcessingHistory(data.processingHistory) ?? undefined,
     obia: normalizeObiaWorkbench(data.obia) ?? undefined,
     widgets: normalizeWidgets(data.widgets) ?? undefined,
+    appParameters: normalizeAppParameters(data.appParameters) ?? undefined,
     ...bookmarkFields(data.bookmarks, data.bookmarkGroups),
     ...(data.dashboardColumns === undefined
       ? {}
@@ -485,11 +577,816 @@ export function parseProject(json: string): GeoLibreProject {
     ...(normalizePrimaryRenderer(data.primaryRenderer)
       ? { primaryRenderer: normalizePrimaryRenderer(data.primaryRenderer)! }
       : {}),
+    ...(parsedOverviewMap && !isDefaultOverviewMapConfig(parsedOverviewMap)
+      ? { overviewMap: parsedOverviewMap }
+      : {}),
     ...(styleLibrary.length > 0 ? { styleLibrary } : {}),
     ...(parsedComments.length > 0 ? { comments: parsedComments } : {}),
     ...(parsedInteraction ? { interaction: parsedInteraction } : {}),
     metadata: data.metadata ?? {},
   };
+}
+
+function collectMapViewDiagnostics(
+  rawView: Record<string, unknown>,
+  normalized: MapViewState,
+  basePath: string,
+  warn: (code: ProjectDiagnosticCode, path: string, message: string) => void,
+): void {
+  if (rawView.center !== undefined) {
+    if (!Array.isArray(rawView.center) || rawView.center.length !== 2) {
+      warn("invalid-field-type", `${basePath}.center`, "Expected [lng, lat] center array.");
+    } else {
+      const [lng, lat] = rawView.center;
+      if (typeof lng !== "number" || !Number.isFinite(lng)) {
+        warn("invalid-field-type", `${basePath}.center[0]`, "Expected finite longitude.");
+      } else if (lng !== normalized.center[0]) {
+        warn(
+          "value-clamped",
+          `${basePath}.center[0]`,
+          `Longitude ${lng} clamped to ${normalized.center[0]}.`,
+        );
+      }
+      if (typeof lat !== "number" || !Number.isFinite(lat)) {
+        warn("invalid-field-type", `${basePath}.center[1]`, "Expected finite latitude.");
+      } else if (lat !== normalized.center[1]) {
+        warn(
+          "value-clamped",
+          `${basePath}.center[1]`,
+          `Latitude ${lat} clamped to ${normalized.center[1]}.`,
+        );
+      }
+    }
+  }
+  if (rawView.zoom !== undefined) {
+    if (typeof rawView.zoom !== "number" || !Number.isFinite(rawView.zoom)) {
+      warn("invalid-field-type", `${basePath}.zoom`, "Expected finite zoom value.");
+    } else if (rawView.zoom !== normalized.zoom) {
+      warn(
+        "value-clamped",
+        `${basePath}.zoom`,
+        `Zoom ${rawView.zoom} clamped to ${normalized.zoom}.`,
+      );
+    }
+  }
+  if (rawView.pitch !== undefined) {
+    if (typeof rawView.pitch !== "number" || !Number.isFinite(rawView.pitch)) {
+      warn("invalid-field-type", `${basePath}.pitch`, "Expected finite pitch value.");
+    } else if (rawView.pitch !== normalized.pitch) {
+      warn(
+        "value-clamped",
+        `${basePath}.pitch`,
+        `Pitch ${rawView.pitch} clamped to ${normalized.pitch}.`,
+      );
+    }
+  }
+  if (rawView.bearing !== undefined) {
+    if (typeof rawView.bearing !== "number" || !Number.isFinite(rawView.bearing)) {
+      warn("invalid-field-type", `${basePath}.bearing`, "Expected finite bearing value.");
+    } else if (rawView.bearing !== normalized.bearing) {
+      warn(
+        "value-normalized",
+        `${basePath}.bearing`,
+        `Bearing ${rawView.bearing} normalized to ${normalized.bearing}.`,
+      );
+    }
+  }
+  if (rawView.bbox !== undefined && normalized.bbox === undefined) {
+    warn("field-dropped", `${basePath}.bbox`, "Dropped invalid mapView bbox.");
+  }
+}
+
+const DIAGNOSTIC_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function formatPropertyPath(base: string, key: string): string {
+  return DIAGNOSTIC_IDENTIFIER_RE.test(key) ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`;
+}
+
+function formatDiagnosticValue(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
+function isValidCommentAnchor(anchor: unknown): boolean {
+  if (!anchor || typeof anchor !== "object") return false;
+  const anchorObj = anchor as Record<string, unknown>;
+  if (
+    anchorObj.type === "point" &&
+    Array.isArray(anchorObj.lngLat) &&
+    anchorObj.lngLat.length === 2 &&
+    typeof anchorObj.lngLat[0] === "number" &&
+    typeof anchorObj.lngLat[1] === "number"
+  ) {
+    return true;
+  }
+  if (
+    anchorObj.type === "feature" &&
+    typeof anchorObj.layerId === "string" &&
+    (typeof anchorObj.featureId === "string" || typeof anchorObj.featureId === "number")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function collectProjectDiagnostics(
+  raw: Record<string, unknown>,
+  project: GeoLibreProject,
+  diagnostics: ProjectDiagnostic[],
+): void {
+  const warn = (code: ProjectDiagnosticCode, path: string, message: string) => {
+    diagnostics.push({ severity: "warning", code, path, message });
+  };
+
+  // Top-level scalar checks
+  if (raw.basemapVisible !== undefined && typeof raw.basemapVisible !== "boolean") {
+    warn("invalid-field-type", "$.basemapVisible", "Invalid basemapVisible; defaulted to true.");
+  }
+  if (raw.basemapOpacity !== undefined) {
+    if (typeof raw.basemapOpacity !== "number" || !Number.isFinite(raw.basemapOpacity)) {
+      warn("invalid-field-type", "$.basemapOpacity", "Invalid basemapOpacity; defaulted to 1.");
+    } else if (raw.basemapOpacity !== project.basemapOpacity) {
+      warn(
+        "value-clamped",
+        "$.basemapOpacity",
+        `basemapOpacity ${raw.basemapOpacity} clamped to ${project.basemapOpacity}.`,
+      );
+    }
+  }
+  if (
+    raw.blankBackgroundColor !== undefined &&
+    raw.blankBackgroundColor !== null &&
+    project.blankBackgroundColor === null
+  ) {
+    warn(
+      "field-dropped",
+      "$.blankBackgroundColor",
+      "Dropped invalid blankBackgroundColor (expected #RRGGBB hex color).",
+    );
+  }
+  if (raw.basemapLabelLanguage !== undefined) {
+    const normalizedLang = project.basemapLabelLanguage ?? DEFAULT_BASEMAP_LABEL_LANGUAGE;
+    if (raw.basemapLabelLanguage !== normalizedLang) {
+      warn(
+        "value-normalized",
+        "$.basemapLabelLanguage",
+        `Normalized basemapLabelLanguage to "${normalizedLang}".`,
+      );
+    }
+  }
+  if (
+    raw.primaryRenderer !== undefined &&
+    raw.primaryRenderer !== DEFAULT_PRIMARY_RENDERER &&
+    project.primaryRenderer === undefined
+  ) {
+    warn(
+      "value-normalized",
+      "$.primaryRenderer",
+      `Unsupported primaryRenderer ${formatDiagnosticValue(raw.primaryRenderer)}; defaulted to ${DEFAULT_PRIMARY_RENDERER}.`,
+    );
+  }
+  if (raw.dashboardColumns !== undefined) {
+    if (typeof raw.dashboardColumns !== "number" || !Number.isFinite(raw.dashboardColumns)) {
+      warn(
+        "invalid-field-type",
+        "$.dashboardColumns",
+        `Invalid dashboardColumns; defaulted to ${project.dashboardColumns}.`,
+      );
+    } else if (raw.dashboardColumns !== project.dashboardColumns) {
+      warn(
+        "value-clamped",
+        "$.dashboardColumns",
+        `dashboardColumns ${raw.dashboardColumns} clamped to ${project.dashboardColumns}.`,
+      );
+    }
+  }
+
+  // Camera
+  if (raw.mapView && typeof raw.mapView === "object" && !Array.isArray(raw.mapView)) {
+    collectMapViewDiagnostics(
+      raw.mapView as Record<string, unknown>,
+      project.mapView,
+      "$.mapView",
+      warn,
+    );
+  }
+  if (Array.isArray(raw.secondaryMapViews) && project.secondaryMapViews?.length) {
+    const retainedSecondaryById = new Map(project.secondaryMapViews.map((v) => [v.id, v]));
+    const seenSecondaryIds = new Set<string>();
+    raw.secondaryMapViews.forEach((entry, index) => {
+      if (!entry || typeof entry !== "object") return;
+      const candidate = entry as Record<string, unknown>;
+      const id = normalizeString(candidate.id).trim();
+      if (!id || seenSecondaryIds.has(id)) return;
+      seenSecondaryIds.add(id);
+      const normalized = retainedSecondaryById.get(id);
+      if (
+        normalized &&
+        candidate.view &&
+        typeof candidate.view === "object" &&
+        !Array.isArray(candidate.view)
+      ) {
+        collectMapViewDiagnostics(
+          candidate.view as Record<string, unknown>,
+          normalized.view,
+          `$.secondaryMapViews[${index}].view`,
+          warn,
+        );
+      }
+    });
+  }
+
+  // Layer groups
+  const normalizedGroupById = new Map((project.layerGroups ?? []).map((g) => [g.id, g]));
+  if (raw.layerGroups !== undefined) {
+    if (!Array.isArray(raw.layerGroups)) {
+      warn("invalid-field-type", "$.layerGroups", "Expected layerGroups to be an array.");
+    } else {
+      const seenGroupIds = new Set<string>();
+      raw.layerGroups.forEach((entry, index) => {
+        const path = `$.layerGroups[${index}]`;
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          warn("entry-dropped", path, "Dropped non-object layer group entry.");
+          return;
+        }
+        const candidate = entry as Record<string, unknown>;
+        const id = typeof candidate.id === "string" ? candidate.id.trim() : "";
+        if (!id || seenGroupIds.has(id)) {
+          warn("entry-dropped", path, "Dropped layer group with missing or duplicate id.");
+          return;
+        }
+        seenGroupIds.add(id);
+        const normalized = normalizedGroupById.get(id);
+        if (!normalized) return;
+        if (candidate.opacity !== undefined) {
+          if (typeof candidate.opacity !== "number" || !Number.isFinite(candidate.opacity)) {
+            warn("invalid-field-type", `${path}.opacity`, "Invalid group opacity; defaulted.");
+          } else if (candidate.opacity !== normalized.opacity) {
+            warn(
+              "value-clamped",
+              `${path}.opacity`,
+              `Group opacity ${candidate.opacity} clamped to ${normalized.opacity}.`,
+            );
+          }
+        }
+        if (
+          typeof candidate.parentId === "string" &&
+          candidate.parentId.trim() !== "" &&
+          normalized.parentId === undefined
+        ) {
+          warn(
+            "dangling-reference",
+            `${path}.parentId`,
+            `Cleared dangling or cyclic group parentId "${candidate.parentId.trim()}".`,
+          );
+        }
+      });
+    }
+  }
+
+  // Layers
+  const validGroupIds = new Set((project.layerGroups ?? []).map((g) => g.id));
+  if (raw.layers !== undefined) {
+    if (!Array.isArray(raw.layers)) {
+      warn("invalid-field-type", "$.layers", "Expected layers to be an array.");
+    } else {
+      let normalizedIndex = 0;
+      raw.layers.forEach((entry, index) => {
+        const path = `$.layers[${index}]`;
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          warn("entry-dropped", path, "Dropped non-object layer entry.");
+          return;
+        }
+        const rawLayer = entry as Record<string, unknown>;
+        const normalized = project.layers[normalizedIndex];
+        normalizedIndex += 1;
+        if (!normalized) return;
+
+        if (typeof rawLayer.type !== "string" || !KNOWN_LAYER_TYPES.has(rawLayer.type)) {
+          warn(
+            "unknown-layer-type",
+            `${path}.type`,
+            `Unrecognized layer type ${formatDiagnosticValue(rawLayer.type)}.`,
+          );
+        }
+        if (rawLayer.opacity !== undefined) {
+          if (typeof rawLayer.opacity !== "number" || !Number.isFinite(rawLayer.opacity)) {
+            warn("invalid-field-type", `${path}.opacity`, "Invalid layer opacity; defaulted to 1.");
+          } else if (rawLayer.opacity !== normalized.opacity) {
+            warn(
+              "value-clamped",
+              `${path}.opacity`,
+              `Layer opacity ${rawLayer.opacity} clamped to ${normalized.opacity}.`,
+            );
+          }
+        }
+        if (
+          rawLayer.metadata &&
+          typeof rawLayer.metadata === "object" &&
+          !Array.isArray(rawLayer.metadata)
+        ) {
+          const rawMeta = rawLayer.metadata as Record<string, unknown>;
+          if (rawMeta.localBytesUrl !== undefined) {
+            warn(
+              "field-dropped",
+              `${path}.metadata.localBytesUrl`,
+              "Stripped session-only localBytesUrl from layer metadata.",
+            );
+          }
+          if (
+            rawLayer.type === "3d-tiles" &&
+            rawMeta.sourceKind === "3d-tiles-url" &&
+            normalized.metadata.sourceKind === ARCGIS_I3S_SOURCE_KIND
+          ) {
+            warn(
+              "legacy-migrated",
+              path,
+              "Migrated legacy 3D Tiles SceneServer layer to ArcGIS I3S scene layer.",
+            );
+          }
+        }
+        if (rawLayer.geoarrow !== undefined) {
+          warn("field-dropped", `${path}.geoarrow`, "Stripped runtime geoarrow cache from layer.");
+        }
+        if (rawLayer.datasetId !== undefined) {
+          warn("field-dropped", `${path}.datasetId`, "Stripped runtime datasetId from layer.");
+        }
+        if (rawLayer.filterExpression !== undefined && normalized.filterExpression === undefined) {
+          warn(
+            "field-dropped",
+            `${path}.filterExpression`,
+            "Dropped invalid MapLibre filterExpression.",
+          );
+        }
+        if (rawLayer.capabilities !== undefined && normalized.capabilities === undefined) {
+          warn("field-dropped", `${path}.capabilities`, "Dropped empty or invalid capabilities.");
+        }
+        if (rawLayer.savedView !== undefined && normalized.savedView === undefined) {
+          warn(
+            "field-dropped",
+            `${path}.savedView`,
+            "Dropped unsupported or invalid savedView metadata.",
+          );
+        }
+        if (
+          rawLayer.descriptiveMetadata !== undefined &&
+          normalized.descriptiveMetadata === undefined
+        ) {
+          warn(
+            "field-dropped",
+            `${path}.descriptiveMetadata`,
+            "Dropped empty or invalid descriptiveMetadata.",
+          );
+        }
+        if (rawLayer.derivation !== undefined && normalized.derivation === undefined) {
+          warn("field-dropped", `${path}.derivation`, "Dropped invalid layer derivation.");
+        }
+        if (
+          typeof rawLayer.groupId === "string" &&
+          rawLayer.groupId &&
+          !validGroupIds.has(rawLayer.groupId)
+        ) {
+          warn(
+            "dangling-reference",
+            `${path}.groupId`,
+            `Cleared dangling layer groupId "${rawLayer.groupId}".`,
+          );
+        }
+      });
+    }
+  }
+
+  // selectedLayerId
+  if (raw.selectedLayerId !== undefined && raw.selectedLayerId !== null) {
+    if (typeof raw.selectedLayerId !== "string") {
+      warn("invalid-field-type", "$.selectedLayerId", "Dropped non-string selectedLayerId.");
+    } else if (project.selectedLayerId === undefined) {
+      warn(
+        "dangling-reference",
+        "$.selectedLayerId",
+        `Cleared dangling selectedLayerId "${raw.selectedLayerId}".`,
+      );
+    }
+  }
+
+  // Preferences
+  if (raw.preferences && typeof raw.preferences === "object" && !Array.isArray(raw.preferences)) {
+    const rawPrefs = raw.preferences as Record<string, unknown>;
+    if (rawPrefs.map && typeof rawPrefs.map === "object" && !Array.isArray(rawPrefs.map)) {
+      const rawMap = rawPrefs.map as Record<string, unknown>;
+      if (rawMap.bounds !== undefined) {
+        if (
+          !Array.isArray(rawMap.bounds) ||
+          rawMap.bounds.length !== 4 ||
+          !rawMap.bounds.every((v) => typeof v === "number" && Number.isFinite(v))
+        ) {
+          warn("invalid-field-type", "$.preferences.map.bounds", "Invalid map bounds; defaulted.");
+        } else {
+          const [w, s, e, n] = rawMap.bounds as number[];
+          const [nw, ns, ne, nn] = project.preferences.map.bounds;
+          if (w !== nw || s !== ns || e !== ne || n !== nn) {
+            warn(
+              "value-clamped",
+              "$.preferences.map.bounds",
+              "Map bounds were clamped or reset to valid geographic limits.",
+            );
+          }
+        }
+      }
+      for (const numField of ["minZoom", "maxZoom", "maxPitch"] as const) {
+        if (
+          rawMap[numField] !== undefined &&
+          (typeof rawMap[numField] !== "number" || !Number.isFinite(rawMap[numField]))
+        ) {
+          warn(
+            "invalid-field-type",
+            `$.preferences.map.${numField}`,
+            `Invalid ${numField}; defaulted.`,
+          );
+        }
+      }
+      if (
+        rawMap.scaleUnit !== undefined &&
+        rawMap.scaleUnit !== "metric" &&
+        rawMap.scaleUnit !== "imperial" &&
+        rawMap.scaleUnit !== "nautical"
+      ) {
+        warn(
+          "value-normalized",
+          "$.preferences.map.scaleUnit",
+          `Unsupported scaleUnit ${formatDiagnosticValue(rawMap.scaleUnit)}; defaulted to metric.`,
+        );
+      }
+      if (
+        rawMap.terrainExaggeration !== undefined &&
+        project.preferences.map.terrainExaggeration === undefined
+      ) {
+        warn(
+          "field-dropped",
+          "$.preferences.map.terrainExaggeration",
+          "Dropped invalid terrainExaggeration.",
+        );
+      }
+      if (
+        rawMap.terrainSource !== undefined &&
+        project.preferences.map.terrainSource === undefined
+      ) {
+        warn(
+          "field-dropped",
+          "$.preferences.map.terrainSource",
+          "Dropped unsupported terrainSource (expected HTTP(S) URL).",
+        );
+      }
+    }
+    if (Array.isArray(rawPrefs.environmentVariables)) {
+      rawPrefs.environmentVariables.forEach((entry, index) => {
+        if (!normalizeEnvironmentVariable(entry)) {
+          warn(
+            "entry-dropped",
+            `$.preferences.environmentVariables[${index}]`,
+            "Dropped invalid environment variable entry.",
+          );
+        }
+      });
+    }
+  }
+
+  // Plugins
+  if (raw.plugins && typeof raw.plugins === "object" && !Array.isArray(raw.plugins)) {
+    const rawPlugins = raw.plugins as Record<string, unknown>;
+    if (Array.isArray(rawPlugins.manifestUrls)) {
+      rawPlugins.manifestUrls.forEach((url, index) => {
+        if (typeof url !== "string" || !isAllowedPluginManifestUrl(url.trim())) {
+          warn(
+            "entry-dropped",
+            `$.plugins.manifestUrls[${index}]`,
+            "Dropped disallowed or invalid plugin manifest URL.",
+          );
+        }
+      });
+    }
+    if (
+      rawPlugins.mapControlPositions &&
+      typeof rawPlugins.mapControlPositions === "object" &&
+      !Array.isArray(rawPlugins.mapControlPositions)
+    ) {
+      for (const [pluginId, pos] of Object.entries(
+        rawPlugins.mapControlPositions as Record<string, unknown>,
+      )) {
+        if (!PROJECT_PLUGIN_CONTROL_POSITIONS.has(pos as ProjectPluginControlPosition)) {
+          warn(
+            "field-dropped",
+            formatPropertyPath("$.plugins.mapControlPositions", pluginId),
+            `Dropped invalid plugin control position ${formatDiagnosticValue(pos)}.`,
+          );
+        }
+      }
+    }
+  }
+
+  // Processing history (legacy H3 tool migration + dropped runs)
+  if (Array.isArray(raw.processingHistory)) {
+    const maxScan = MAX_PROCESSING_HISTORY * 10;
+    const startOffset =
+      raw.processingHistory.length > maxScan ? raw.processingHistory.length - maxScan : 0;
+    if (startOffset > 0) {
+      warn(
+        "entry-dropped",
+        "$.processingHistory",
+        `Truncated ${startOffset} oldest processingHistory entries beyond the ${MAX_PROCESSING_HISTORY}-run limit.`,
+      );
+    }
+    const seenRunIds = new Set<string>();
+    const validEntries: Array<{ index: number; toolId: string }> = [];
+    for (let index = startOffset; index < raw.processingHistory.length; index += 1) {
+      const entry = raw.processingHistory[index];
+      const path = `$.processingHistory[${index}]`;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        warn("entry-dropped", path, "Dropped non-object processingHistory entry.");
+        continue;
+      }
+      const candidate = entry as Record<string, unknown>;
+      const id = normalizeString(candidate.id).trim();
+      const toolId = normalizeString(candidate.toolId).trim();
+      const kind = candidate.kind as ProcessingRunKind | undefined;
+      if (!id || !toolId || seenRunIds.has(id) || !kind || !PROCESSING_RUN_KINDS.has(kind)) {
+        warn("entry-dropped", path, "Dropped invalid or duplicate processingHistory entry.");
+        continue;
+      }
+      seenRunIds.add(id);
+      validEntries.push({ index, toolId });
+    }
+    const retainedStart = Math.max(0, validEntries.length - MAX_PROCESSING_HISTORY);
+    for (let i = 0; i < retainedStart; i += 1) {
+      warn(
+        "entry-dropped",
+        `$.processingHistory[${validEntries[i].index}]`,
+        `Dropped processingHistory entry exceeding the ${MAX_PROCESSING_HISTORY}-run limit.`,
+      );
+    }
+    for (let i = retainedStart; i < validEntries.length; i += 1) {
+      const { index, toolId } = validEntries[i];
+      const migrated = Object.hasOwn(LEGACY_H3_PROCESSING_TOOL_IDS, toolId)
+        ? LEGACY_H3_PROCESSING_TOOL_IDS[toolId]
+        : undefined;
+      if (migrated) {
+        warn(
+          "legacy-migrated",
+          `$.processingHistory[${index}].toolId`,
+          `Migrated legacy processing toolId "${toolId}" to "${migrated}".`,
+        );
+      }
+    }
+  }
+
+  // Widgets, bookmarks, bookmarkGroups, comments, models, storymap chapters
+  if (Array.isArray(raw.widgets)) {
+    const seen = new Set<string>();
+    raw.widgets.forEach((entry, index) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        warn("entry-dropped", `$.widgets[${index}]`, "Dropped invalid or duplicate widget.");
+        return;
+      }
+      const candidate = entry as Record<string, unknown>;
+      const id = normalizeString(candidate.id).trim();
+      const layerId = normalizeString(candidate.layerId).trim();
+      const type = candidate.type;
+      if (
+        !id ||
+        !layerId ||
+        seen.has(id) ||
+        typeof type !== "string" ||
+        !DASHBOARD_WIDGET_TYPES.includes(type as DashboardWidgetType)
+      ) {
+        warn("entry-dropped", `$.widgets[${index}]`, "Dropped invalid or duplicate widget.");
+      } else {
+        seen.add(id);
+      }
+    });
+  }
+  if (Array.isArray(raw.bookmarkGroups)) {
+    const seen = new Set<string>();
+    raw.bookmarkGroups.forEach((entry, index) => {
+      const id =
+        entry && typeof entry === "object" && !Array.isArray(entry)
+          ? typeof (entry as Record<string, unknown>).id === "string"
+            ? ((entry as Record<string, unknown>).id as string).trim()
+            : ""
+          : "";
+      if (!id || !SAFE_BOOKMARK_ID_RE.test(id) || seen.has(id)) {
+        warn(
+          "entry-dropped",
+          `$.bookmarkGroups[${index}]`,
+          "Dropped invalid or duplicate bookmark group.",
+        );
+      } else {
+        seen.add(id);
+      }
+    });
+  }
+  if (Array.isArray(raw.bookmarks)) {
+    const seen = new Set<string>();
+    let keptCount = 0;
+    const finite = (value: unknown): number | null =>
+      typeof value === "number" && Number.isFinite(value) ? value : null;
+    raw.bookmarks.forEach((entry, index) => {
+      if (
+        keptCount >= MAX_PROJECT_BOOKMARKS ||
+        !entry ||
+        typeof entry !== "object" ||
+        Array.isArray(entry)
+      ) {
+        warn("entry-dropped", `$.bookmarks[${index}]`, "Dropped invalid or duplicate bookmark.");
+        return;
+      }
+      const candidate = entry as Record<string, unknown>;
+      const id = typeof candidate.id === "string" ? candidate.id.trim() : "";
+      const lng = finite(candidate.lng);
+      const lat = finite(candidate.lat);
+      const zoom = finite(candidate.zoom);
+      if (
+        !id ||
+        !SAFE_BOOKMARK_ID_RE.test(id) ||
+        seen.has(id) ||
+        lng === null ||
+        lat === null ||
+        zoom === null ||
+        lng < -180 ||
+        lng > 180 ||
+        lat < -90 ||
+        lat > 90 ||
+        zoom < 0 ||
+        zoom > 24
+      ) {
+        warn("entry-dropped", `$.bookmarks[${index}]`, "Dropped invalid or duplicate bookmark.");
+      } else {
+        seen.add(id);
+        keptCount += 1;
+      }
+    });
+  }
+  if (Array.isArray(raw.comments)) {
+    raw.comments.forEach((entry, index) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        warn("entry-dropped", `$.comments[${index}]`, "Dropped invalid project comment.");
+        return;
+      }
+      const candidate = entry as Record<string, unknown>;
+      if (
+        typeof candidate.id !== "string" ||
+        !candidate.id ||
+        !isValidCommentAnchor(candidate.anchor)
+      ) {
+        warn("entry-dropped", `$.comments[${index}]`, "Dropped invalid project comment.");
+      }
+    });
+  }
+  if (Array.isArray(raw.models)) {
+    const seen = new Set<string>();
+    raw.models.forEach((entry, index) => {
+      const id =
+        entry && typeof entry === "object" && !Array.isArray(entry)
+          ? normalizeString((entry as Record<string, unknown>).id).trim()
+          : "";
+      if (!id || seen.has(id)) {
+        warn("entry-dropped", `$.models[${index}]`, "Dropped invalid or duplicate model.");
+      } else {
+        seen.add(id);
+      }
+    });
+  }
+  if (raw.storymap && typeof raw.storymap === "object" && !Array.isArray(raw.storymap)) {
+    const rawChapters = (raw.storymap as Record<string, unknown>).chapters;
+    if (Array.isArray(rawChapters)) {
+      const seen = new Set<string>();
+      rawChapters.forEach((entry, index) => {
+        const normalized = normalizeStoryChapter(entry);
+        if (!normalized || seen.has(normalized.id)) {
+          warn(
+            "entry-dropped",
+            `$.storymap.chapters[${index}]`,
+            "Dropped invalid or duplicate storymap chapter.",
+          );
+        } else {
+          seen.add(normalized.id);
+        }
+      });
+    }
+  }
+}
+
+/**
+ * Parse a `.geolibre.json` string or already-decoded object and return both the
+ * normalized {@link GeoLibreProject} and structured diagnostics (non-fatal
+ * warnings for clamped, normalized, migrated, or dropped fields, plus fatal
+ * parse/schema errors with JSON paths and codes).
+ */
+export function parseProjectWithDiagnostics(input: unknown): ParseProjectResult {
+  let parsed: unknown = input;
+  if (typeof input === "string") {
+    try {
+      parsed = JSON.parse(input);
+    } catch (error) {
+      const diagnostic: ProjectDiagnostic = {
+        severity: "error",
+        code: "invalid-json",
+        path: "$",
+        message: error instanceof Error ? error.message : "Invalid JSON",
+      };
+      return {
+        ok: false,
+        project: null,
+        diagnostics: [diagnostic],
+        warnings: [],
+        errors: [diagnostic],
+      };
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const diagnostic: ProjectDiagnostic = {
+      severity: "error",
+      code: "invalid-root",
+      path: "$",
+      message: "Invalid GeoLibre project: expected a JSON object",
+    };
+    return {
+      ok: false,
+      project: null,
+      diagnostics: [diagnostic],
+      warnings: [],
+      errors: [diagnostic],
+    };
+  }
+
+  const data = parsed as Partial<GeoLibreProject>;
+  const errors: ProjectDiagnostic[] = [];
+  if (typeof data.version !== "string" || !data.version) {
+    errors.push({
+      severity: "error",
+      code: "missing-required-field",
+      path: "$.version",
+      message: 'Missing or invalid required string field "version".',
+    });
+  }
+  if (typeof data.name !== "string" || !data.name) {
+    errors.push({
+      severity: "error",
+      code: "missing-required-field",
+      path: "$.name",
+      message: 'Missing or invalid required string field "name".',
+    });
+  }
+  if (!data.mapView || typeof data.mapView !== "object" || Array.isArray(data.mapView)) {
+    errors.push({
+      severity: "error",
+      code: "missing-required-field",
+      path: "$.mapView",
+      message: 'Missing or invalid required object field "mapView".',
+    });
+  }
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      project: null,
+      diagnostics: errors,
+      warnings: [],
+      errors,
+    };
+  }
+
+  const project = buildParsedProject(data);
+  const diagnostics: ProjectDiagnostic[] = [];
+  collectProjectDiagnostics(parsed as Record<string, unknown>, project, diagnostics);
+  return {
+    ok: true,
+    project,
+    diagnostics,
+    warnings: diagnostics,
+    errors: [],
+  };
+}
+
+export function parseProject(json: string): GeoLibreProject {
+  const parsed: unknown = JSON.parse(json);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid GeoLibre project: expected a JSON object");
+  }
+  const data = parsed as Partial<GeoLibreProject>;
+  if (
+    typeof data.version !== "string" ||
+    !data.version ||
+    typeof data.name !== "string" ||
+    !data.name ||
+    !data.mapView ||
+    typeof data.mapView !== "object" ||
+    Array.isArray(data.mapView)
+  ) {
+    throw new Error("Invalid GeoLibre project: missing required fields");
+  }
+  return buildParsedProject(data);
 }
 
 /**
@@ -569,7 +1466,8 @@ export function normalizeLegendConfig(legend: unknown): LegendConfig | undefined
       // no-op overrides (matches what the UI mutations store).
       if (override.hidden === true) normalized.hidden = true;
       if (normalized.label !== undefined || normalized.hidden !== undefined) {
-        overrides[key.trim()] = normalized;
+        const trimmedKey = key.trim();
+        if (isSafeRecordKey(trimmedKey)) overrides[trimmedKey] = normalized;
       }
     }
   }
@@ -610,7 +1508,9 @@ export function normalizeLegendConfig(legend: unknown): LegendConfig | undefined
         });
       }
       if (items.length === 0) continue;
-      customEntries[key.trim()] = {
+      const trimmedKey = key.trim();
+      if (!isSafeRecordKey(trimmedKey)) continue;
+      customEntries[trimmedKey] = {
         ...(typeof entry.title === "string" && entry.title.trim() !== ""
           ? { title: entry.title }
           : {}),
@@ -1036,7 +1936,9 @@ export function normalizeProcessingHistory(value: unknown): ProcessingRun[] | nu
       candidate.parameters && typeof candidate.parameters === "object"
         ? { ...(candidate.parameters as Record<string, unknown>) }
         : {};
-    const migrated = LEGACY_H3_PROCESSING_TOOL_IDS[toolId];
+    const migrated = Object.hasOwn(LEGACY_H3_PROCESSING_TOOL_IDS, toolId)
+      ? LEGACY_H3_PROCESSING_TOOL_IDS[toolId]
+      : undefined;
     if (migrated) {
       toolId = migrated;
       if (parameters.dggsType == null) parameters = { ...parameters, dggsType: "h3" };
@@ -1119,10 +2021,12 @@ export function normalizeMapLayout(value: unknown): MapGridLayout | null {
   const rows = clamp(Math.floor(normalizeNumber(candidate.rows, 1)), 1, MAX_MAP_GRID_DIM);
   const cols = clamp(Math.floor(normalizeNumber(candidate.cols, 1)), 1, MAX_MAP_GRID_DIM);
   if (rows * cols <= 1) return null;
+  const syncLayers = normalizeBoolean(candidate.syncLayers, false);
   return {
     rows,
     cols,
     syncView: normalizeBoolean(candidate.syncView, DEFAULT_MAP_GRID_LAYOUT.syncView),
+    ...(syncLayers ? { syncLayers: true } : {}),
   };
 }
 
@@ -1167,12 +2071,14 @@ export function normalizeSecondaryMapViews(value: unknown): SecondaryMapView[] |
         ? candidate.viewKind
         : undefined;
     /* eslint-enable local/no-renderer-kind-checks */
+    const layerStyles = normalizeLayerStyles(candidate.layerStyles);
     views.push({
       id,
       view: normalizeMapViewState(candidate.view),
       ...(label ? { label } : {}),
       ...(viewKind ? { viewKind } : {}),
       layerVisibility: normalizeLayerVisibility(candidate.layerVisibility),
+      ...(layerStyles ? { layerStyles } : {}),
     });
   }
   return views.length > 0 ? views : null;
@@ -1181,11 +2087,108 @@ export function normalizeSecondaryMapViews(value: unknown): SecondaryMapView[] |
 /** Coerce an untrusted per-layer visibility map into `Record<string, boolean>`. */
 function normalizeLayerVisibility(value: unknown): Record<string, boolean> {
   if (!value || typeof value !== "object") return {};
-  const result: Record<string, boolean> = {};
+  const entries: Array<[string, boolean]> = [];
   for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof raw === "boolean") result[key] = raw;
+    if (typeof raw === "boolean") entries.push([key, raw]);
   }
-  return result;
+  return Object.fromEntries(entries);
+}
+
+/** Coerce an untrusted per-layer style override map into `Record<string, SecondaryLayerStyleOverride>`. */
+function normalizeLayerStyles(
+  value: unknown,
+): Record<string, SecondaryLayerStyleOverride> | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const entries: Array<[string, SecondaryLayerStyleOverride]> = [];
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    const normalized = normalizeSecondaryLayerStyleOverride(raw);
+    if (normalized) entries.push([key, normalized]);
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+const OVERVIEW_POSITIONS = new Set<OverviewMapPosition>([
+  "top-left",
+  "top-right",
+  "bottom-left",
+  "bottom-right",
+]);
+const OVERVIEW_DATASET_MODES = new Set<OverviewMapDatasetMode>(["same", "custom", "basemap"]);
+
+/** Coerce an untrusted `overviewMap` config into a valid {@link OverviewMapConfig}, or null. */
+export function normalizeOverviewMapConfig(value: unknown): OverviewMapConfig | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Partial<OverviewMapConfig>;
+  const position =
+    typeof candidate.position === "string" &&
+    OVERVIEW_POSITIONS.has(candidate.position as OverviewMapPosition)
+      ? (candidate.position as OverviewMapPosition)
+      : DEFAULT_OVERVIEW_MAP_CONFIG.position;
+  const datasetMode =
+    typeof candidate.datasetMode === "string" &&
+    OVERVIEW_DATASET_MODES.has(candidate.datasetMode as OverviewMapDatasetMode)
+      ? (candidate.datasetMode as OverviewMapDatasetMode)
+      : DEFAULT_OVERVIEW_MAP_CONFIG.datasetMode;
+  const width = Math.round(
+    clamp(
+      normalizeNumber(candidate.width, DEFAULT_OVERVIEW_MAP_CONFIG.width),
+      OVERVIEW_MAP_WIDTH_BOUNDS.min,
+      OVERVIEW_MAP_WIDTH_BOUNDS.max,
+    ),
+  );
+  const height = Math.round(
+    clamp(
+      normalizeNumber(candidate.height, DEFAULT_OVERVIEW_MAP_CONFIG.height),
+      OVERVIEW_MAP_HEIGHT_BOUNDS.min,
+      OVERVIEW_MAP_HEIGHT_BOUNDS.max,
+    ),
+  );
+  const zoomOffset = clamp(
+    normalizeNumber(candidate.zoomOffset, DEFAULT_OVERVIEW_MAP_CONFIG.zoomOffset),
+    OVERVIEW_MAP_ZOOM_OFFSET_BOUNDS.min,
+    OVERVIEW_MAP_ZOOM_OFFSET_BOUNDS.max,
+  );
+  const seen = new Set<string>();
+  const layerIds: string[] = [];
+  if (Array.isArray(candidate.layerIds)) {
+    for (const raw of candidate.layerIds) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      layerIds.push(trimmed);
+    }
+  }
+  const basemapStyleUrl =
+    typeof candidate.basemapStyleUrl === "string" && candidate.basemapStyleUrl.trim()
+      ? candidate.basemapStyleUrl.trim()
+      : undefined;
+  return {
+    visible: normalizeBoolean(candidate.visible, DEFAULT_OVERVIEW_MAP_CONFIG.visible),
+    collapsed: normalizeBoolean(candidate.collapsed, DEFAULT_OVERVIEW_MAP_CONFIG.collapsed),
+    position,
+    width,
+    height,
+    zoomOffset,
+    datasetMode,
+    layerIds,
+    ...(basemapStyleUrl ? { basemapStyleUrl } : {}),
+  };
+}
+
+/** True when `config` matches {@link DEFAULT_OVERVIEW_MAP_CONFIG} and can be omitted on save. */
+export function isDefaultOverviewMapConfig(config: OverviewMapConfig): boolean {
+  return (
+    config.visible === DEFAULT_OVERVIEW_MAP_CONFIG.visible &&
+    config.collapsed === DEFAULT_OVERVIEW_MAP_CONFIG.collapsed &&
+    config.position === DEFAULT_OVERVIEW_MAP_CONFIG.position &&
+    config.width === DEFAULT_OVERVIEW_MAP_CONFIG.width &&
+    config.height === DEFAULT_OVERVIEW_MAP_CONFIG.height &&
+    config.zoomOffset === DEFAULT_OVERVIEW_MAP_CONFIG.zoomOffset &&
+    config.datasetMode === DEFAULT_OVERVIEW_MAP_CONFIG.datasetMode &&
+    config.layerIds.length === 0 &&
+    config.basemapStyleUrl === undefined
+  );
 }
 
 /**
@@ -1270,6 +2273,12 @@ const INDICATOR_AGGREGATIONS: readonly IndicatorAggregation[] = [
 /** Bookmarks kept per project, as the panel's own default limit allows. */
 export const MAX_PROJECT_BOOKMARKS = 500;
 
+const SAFE_BOOKMARK_ID_RE = /^[^"'<>\\\r\n]+$/;
+
+function isSafeRecordKey(key: string): boolean {
+  return key.length > 0 && key !== "__proto__" && key !== "constructor" && key !== "prototype";
+}
+
 /**
  * Coerce an untrusted `bookmarkGroups` array into valid folders: drops entries
  * without a string id and de-duplicates by id. A missing name becomes
@@ -1286,7 +2295,7 @@ export function normalizeBookmarkGroups(value: unknown): ProjectBookmarkGroup[] 
     if (!raw || typeof raw !== "object") continue;
     const entry = raw as Record<string, unknown>;
     const id = typeof entry.id === "string" ? entry.id.trim() : "";
-    if (!id || seen.has(id)) continue;
+    if (!id || !SAFE_BOOKMARK_ID_RE.test(id) || seen.has(id)) continue;
     seen.add(id);
     groups.push({
       id,
@@ -1325,7 +2334,15 @@ export function normalizeBookmarks(
     const lng = finite(entry.lng);
     const lat = finite(entry.lat);
     const zoom = finite(entry.zoom);
-    if (!id || seen.has(id) || lng === null || lat === null || zoom === null) continue;
+    if (
+      !id ||
+      !SAFE_BOOKMARK_ID_RE.test(id) ||
+      seen.has(id) ||
+      lng === null ||
+      lat === null ||
+      zoom === null
+    )
+      continue;
     if (lng < -180 || lng > 180 || lat < -90 || lat > 90 || zoom < 0 || zoom > 24) continue;
     seen.add(id);
     const pitch = Math.min(85, Math.max(0, finite(entry.pitch) ?? 0));
@@ -1522,8 +2539,10 @@ export function normalizeProjectInteraction(value: unknown): ProjectInteraction 
       if (!shown || typeof shown !== "object" || Array.isArray(shown)) continue;
       const setting = shown as Record<string, unknown>;
       if (typeof setting.visible !== "boolean") continue;
+      if (!isSafeRecordKey(name)) continue;
       const kept: ProjectControlSetting = { visible: setting.visible };
       for (const [option, value] of Object.entries(setting)) {
+        if (!isSafeRecordKey(option)) continue;
         if (
           typeof value === "string" ||
           typeof value === "boolean" ||
@@ -1552,6 +2571,13 @@ function normalizeProjectPreferences(preferences: unknown): ProjectPreferences {
   return {
     map: {
       ...DEFAULT_PROJECT_PREFERENCES.map,
+      ...((map as Partial<ProjectPreferences["map"]>).geoEditor !== undefined
+        ? {
+            geoEditor: normalizeGeoEditorSettings(
+              (map as Partial<ProjectPreferences["map"]>).geoEditor,
+            ),
+          }
+        : {}),
       bounds: normalizeBounds((map as Partial<ProjectPreferences["map"]>).bounds),
       minZoom: normalizeNumber(
         (map as Partial<ProjectPreferences["map"]>).minZoom,
@@ -1640,6 +2666,19 @@ function normalizeProjectPreferences(preferences: unknown): ProjectPreferences {
         (map as Partial<ProjectPreferences["map"]>).zoomToNewLayers,
         DEFAULT_PROJECT_PREFERENCES.map.zoomToNewLayers,
       ),
+      // Older projects omit this field and keep off-screen feature arrows off (#3456).
+      offscreenFeatureArrows: normalizeBoolean(
+        (map as Partial<ProjectPreferences["map"]>).offscreenFeatureArrows,
+        DEFAULT_PROJECT_PREFERENCES.map.offscreenFeatureArrows,
+      ),
+      // Older projects omit this field and use the default 1 m CRS transform warning threshold (#4169).
+      crsTransformAccuracyThresholdMeters: normalizeCrsTransformAccuracyThreshold(
+        (map as Partial<ProjectPreferences["map"]>).crsTransformAccuracyThresholdMeters,
+      ),
+      offscreenFeatureRelationField:
+        normalizeString(
+          (map as Partial<ProjectPreferences["map"]>).offscreenFeatureRelationField,
+        ).trim() || undefined,
     },
     environmentVariables: Array.isArray(candidate.environmentVariables)
       ? candidate.environmentVariables
@@ -1683,6 +2722,7 @@ function normalizeGeocodingPreferences(geocoding: unknown): ProjectPreferences["
         ? candidate.providerId.trim()
         : DEFAULT_PROJECT_PREFERENCES.geocoding.providerId,
     apiKeys,
+    ...(candidate.localOnly === true && { localOnly: true }),
     forwardEndpoint:
       typeof candidate.forwardEndpoint === "string" && candidate.forwardEndpoint.trim()
         ? candidate.forwardEndpoint.trim()
@@ -1833,20 +2873,22 @@ function normalizeProjectPlugins(plugins: unknown): ProjectPluginState | null {
 
   if (candidate.mapControlPositions && typeof candidate.mapControlPositions === "object") {
     for (const [pluginId, position] of Object.entries(candidate.mapControlPositions)) {
+      const trimmedId = typeof pluginId === "string" ? pluginId.trim() : "";
       if (
-        typeof pluginId === "string" &&
-        pluginId.trim() &&
+        trimmedId.length > 0 &&
+        trimmedId !== "__proto__" &&
         PROJECT_PLUGIN_CONTROL_POSITIONS.has(position as ProjectPluginControlPosition)
       ) {
-        mapControlPositions[pluginId.trim()] = position as ProjectPluginControlPosition;
+        mapControlPositions[trimmedId] = position as ProjectPluginControlPosition;
       }
     }
   }
 
   if (candidate.settings && typeof candidate.settings === "object") {
     for (const [pluginId, value] of Object.entries(candidate.settings)) {
-      if (typeof pluginId === "string" && pluginId.trim() && isJsonCompatible(value)) {
-        settings[pluginId.trim()] = value;
+      const trimmedId = typeof pluginId === "string" ? pluginId.trim() : "";
+      if (trimmedId.length > 0 && trimmedId !== "__proto__" && isJsonCompatible(value)) {
+        settings[trimmedId] = value;
       }
     }
   }
@@ -1938,9 +2980,16 @@ function withoutZarrHeaders(layer: GeoLibreLayer): GeoLibreLayer {
 }
 
 function withoutRuntimeGeoArrow(layer: GeoLibreLayer): GeoLibreLayer {
-  if (layer.geoarrow === undefined) return layer;
-  const { geoarrow: _geoarrow, ...rest } = layer;
-  return rest;
+  if (layer.geoarrow === undefined && layer.datasetId === undefined) return layer;
+  const skipMaterialize =
+    layer.geojson !== undefined ||
+    layer.metadata.localFileReloadable === true ||
+    layer.metadata.transientGeojson === true ||
+    (layer.metadata.externalNativeLayer === true &&
+      (hasRestorableSourceUrl(layer) || layer.metadata.sourceKind === "maplibre-gl-vector"));
+  const materialized = skipMaterialize ? layer.geojson : materializeLayerGeoJson(layer);
+  const { geoarrow: _geoarrow, datasetId: _datasetId, ...rest } = layer;
+  return materialized && rest.geojson === undefined ? { ...rest, geojson: materialized } : rest;
 }
 
 /**
@@ -1971,9 +3020,10 @@ const ARCGIS_I3S_SOURCE_KIND = "arcgis-i3s";
 /**
  * The path of an ArcGIS scene service or one of its layers:
  * `.../SceneServer`, `.../SceneServer/layers/<n>`, or a Building Scene Layer's
- * `.../layers/<n>/sublayers/<m>`. Narrower than the 3D Tiles
- * panel's `isArcgisI3sSceneLayerUrl` on purpose: a `tileset.json` stored under
- * a `SceneServer` folder, or a query that mentions one, stays a tileset.
+ * `.../layers/<n>/sublayers/<m>`. Narrower on purpose than the 3D Tiles
+ * panel's check, `isArcgisI3sSceneLayerUrl` in `three-d-tiles.ts`: a
+ * `tileset.json` stored under a `SceneServer` folder, or a query that mentions
+ * one, stays a tileset.
  */
 const I3S_SCENE_SERVER_PATH_RE = /\/SceneServer(\/layers\/\d+(\/sublayers\/\d+)?)?\/?$/i;
 
@@ -2024,33 +3074,59 @@ function normalizeLayer(layer: GeoLibreLayer): GeoLibreLayer {
   // back out on the next save.
   const {
     capabilities: rawCapabilities,
+    connection: rawConnection,
+    savedView: rawSavedView,
     filterExpression: rawFilterExpression,
     descriptiveMetadata: rawDescriptiveMetadata,
+    derivation: rawDerivation,
     geoarrow: _rawGeoarrow,
+    datasetId: _rawDatasetId,
     ...rest
   } = layer;
   const capabilities = normalizeLayerCapabilities(rawCapabilities);
+  const connection = normalizeLayerConnection(rawConnection, layer.id);
+  const savedView = supportsServerSavedViews(layer)
+    ? normalizeSavedViewMetadata(rawSavedView)
+    : undefined;
   // Same split for the user-authored catalog metadata: a block that cleans to
   // nothing (every field blank) is dropped rather than round-tripped.
   const descriptiveMetadata = normalizeLayerDescriptiveMetadata(rawDescriptiveMetadata);
+  const derivation = normalizeLayerDerivation(rawDerivation);
   const filterExpression =
     Array.isArray(rawFilterExpression) &&
     rawFilterExpression.length > 0 &&
     validateMapExpression(JSON.stringify(rawFilterExpression), { expectedType: "boolean" }).ok
       ? rawFilterExpression
       : undefined;
+  const rawStyle: Partial<LayerStyle> =
+    layer.style && typeof layer.style === "object" && !Array.isArray(layer.style)
+      ? layer.style
+      : {};
+  const rawLabels =
+    rawStyle.labels && typeof rawStyle.labels === "object" && !Array.isArray(rawStyle.labels)
+      ? rawStyle.labels
+      : undefined;
+
   // Batches are runtime caches. A hydrated batch cannot be verified against
-  // the saved GeoJSON, so always discard it to avoid rendering stale data.
+  // the saved GeoJSON, so the `geoarrow` batch split off above is always
+  // discarded to avoid rendering stale data.
   return {
     ...rest,
-    style: { ...DEFAULT_LAYER_STYLE, ...layer.style },
+    style: {
+      ...DEFAULT_LAYER_STYLE,
+      ...rawStyle,
+      labels: { ...DEFAULT_LAYER_STYLE.labels, ...rawLabels },
+    },
     visible: layer.visible ?? true,
-    opacity: layer.opacity ?? 1,
+    opacity: clampOpacity(layer.opacity, 1),
     metadata: layer.metadata ?? {},
     source: layer.source ?? {},
     ...(capabilities ? { capabilities } : {}),
+    ...(connection ? { connection } : {}),
+    ...(savedView ? { savedView } : {}),
     ...(filterExpression ? { filterExpression } : {}),
     ...(descriptiveMetadata ? { descriptiveMetadata } : {}),
+    ...(derivation ? { derivation } : {}),
   };
 }
 
@@ -2155,6 +3231,7 @@ export function projectFromStore(state: {
   basemapVisible: boolean;
   basemapOpacity: number;
   blankBackgroundColor?: string | null;
+  basemapLabelLanguage?: string;
   layers: GeoLibreLayer[];
   selectedLayerId?: string | null;
   layerGroups?: LayerGroup[];
@@ -2167,6 +3244,7 @@ export function projectFromStore(state: {
   processingHistory?: ProcessingRun[] | null;
   obia?: Record<string, unknown> | null;
   widgets?: DashboardWidget[] | null;
+  appParameters?: AppParameter[] | null;
   bookmarks?: ProjectBookmark[] | null;
   bookmarkGroups?: ProjectBookmarkGroup[] | null;
   dashboardColumns?: number;
@@ -2174,6 +3252,7 @@ export function projectFromStore(state: {
   secondaryMapViews?: SecondaryMapView[];
   primaryMapLabel?: string;
   primaryRenderer?: MapRendererKind;
+  overviewMap?: OverviewMapConfig | null;
   /** Project-scoped Style Manager entries (the store's `projectStyleLibrary`). */
   styleLibrary?: StyleLibraryEntry[] | null;
   comments?: ProjectComment[] | null;
@@ -2196,6 +3275,7 @@ export function projectFromStore(state: {
   const processingHistory = normalizeProcessingHistory(state.processingHistory);
   const obia = normalizeObiaWorkbench(state.obia);
   const widgets = normalizeWidgets(state.widgets);
+  const appParameters = normalizeAppParameters(state.appParameters);
   const comments = normalizeProjectComments(state.comments);
   const interaction = normalizeProjectInteraction(state.interaction);
   // Persist a non-default column count only; a default-layout dashboard (or a
@@ -2217,6 +3297,7 @@ export function projectFromStore(state: {
     { mapView: state.mapView },
   );
   const persistGrid = mapLayout.rows * mapLayout.cols > 1;
+  const overviewMap = normalizeOverviewMapConfig(state.overviewMap);
   const styleLibrary = normalizeStyleLibraryEntries(state.styleLibrary);
   const selectedLayerId =
     state.selectedLayerId === null
@@ -2233,6 +3314,9 @@ export function projectFromStore(state: {
     basemapVisible: state.basemapVisible,
     basemapOpacity: state.basemapOpacity,
     ...(state.blankBackgroundColor ? { blankBackgroundColor: state.blankBackgroundColor } : {}),
+    ...(state.basemapLabelLanguage && state.basemapLabelLanguage !== DEFAULT_BASEMAP_LABEL_LANGUAGE
+      ? { basemapLabelLanguage: state.basemapLabelLanguage }
+      : {}),
     layers: layers.map(prepareLayerForSave),
     ...(selectedLayerId !== undefined ? { selectedLayerId } : {}),
     ...(layerGroups.length > 0 ? { layerGroups } : {}),
@@ -2246,6 +3330,7 @@ export function projectFromStore(state: {
     ...(processingHistory ? { processingHistory } : {}),
     ...(obia ? { obia } : {}),
     ...(widgets ? { widgets } : {}),
+    ...(appParameters ? { appParameters } : {}),
     ...bookmarkFields(state.bookmarks, state.bookmarkGroups),
     ...(dashboardColumns !== DEFAULT_DASHBOARD_COLUMNS ? { dashboardColumns } : {}),
     ...(persistGrid
@@ -2263,6 +3348,7 @@ export function projectFromStore(state: {
     ...(normalizePrimaryRenderer(state.primaryRenderer)
       ? { primaryRenderer: normalizePrimaryRenderer(state.primaryRenderer)! }
       : {}),
+    ...(overviewMap && !isDefaultOverviewMapConfig(overviewMap) ? { overviewMap } : {}),
     ...(styleLibrary.length > 0 ? { styleLibrary } : {}),
     ...(comments.length > 0 ? { comments } : {}),
     ...(interaction ? { interaction } : {}),
@@ -2355,6 +3441,14 @@ function prepareLayerForSave(layer: GeoLibreLayer): GeoLibreLayer {
     layer = { ...layer, source };
   }
 
+  // A temporary processing output whose data is embedded in the saved project
+  // is now persisted, so strip its transient unsaved marker from the saved copy.
+  if (
+    layer.metadata[PROCESSING_OUTPUT_METADATA_KEY] === true &&
+    layerPersistedInProjectSave(layer)
+  ) {
+    layer = { ...layer, metadata: withoutProcessingOutputMetadata(layer.metadata) };
+  }
   // This flag describes unsaved changes to the live source, not persisted
   // project state. A reference-only save reloads the original geometries;
   // carrying the flag into that project would warn about nonexistent edits.
@@ -2481,6 +3575,22 @@ function prepareLayerForSave(layer: GeoLibreLayer): GeoLibreLayer {
     layer = rest;
   }
 
+  // A plain GeoJSON layer whose features were fetched from its `source.data` /
+  // `source.url` on restore saves the reference it was opened with, not the
+  // fetched copy, so the file stays as small as the one that was opened and
+  // the next open fetches current data. An edit replaces the collection, so
+  // edited features are no longer "fetched" and are embedded like any other.
+  // Unless the reference carries a credential: Save redacts it from the URL
+  // (redactProjectCredentials), so the reopened file could not fetch the data
+  // again and would come back empty. Keep the features, as WFS does above.
+  const referenceCarriesCredentials = [layer.source.data, layer.source.url].some(
+    (value) => typeof value === "string" && redactUrlCredentials(value) !== value,
+  );
+  if (layer.geojson && isFetchedGeoJson(layer.geojson) && !referenceCarriesCredentials) {
+    const { geojson: _geojson, ...rest } = layer;
+    layer = rest;
+  }
+
   if (layer.type === "wms") {
     const tiles = layer.source.tiles;
     if (!Array.isArray(tiles)) return layer;
@@ -2581,6 +3691,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   basemapVisible: boolean;
   basemapOpacity: number;
   blankBackgroundColor: string | null;
+  basemapLabelLanguage: string;
   layers: GeoLibreLayer[];
   layerGroups: LayerGroup[];
   preferences: ProjectPreferences;
@@ -2592,6 +3703,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   processingHistory: ProcessingRun[];
   obiaWorkbench: Record<string, unknown> | null;
   widgets: DashboardWidget[];
+  appParameters: AppParameter[];
   bookmarks: ProjectBookmark[];
   bookmarkGroups: ProjectBookmarkGroup[];
   dashboardColumns: number;
@@ -2599,6 +3711,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   secondaryMapViews: SecondaryMapView[];
   primaryMapLabel: string;
   primaryRenderer: MapRendererKind;
+  overviewMap: OverviewMapConfig;
   projectStyleLibrary: StyleLibraryEntry[];
   comments: ProjectComment[];
   projectInteraction: ProjectInteraction | null;
@@ -2621,13 +3734,15 @@ export function applyProjectToStore(project: GeoLibreProject): {
     ),
   );
   const basemapStyleUrl = project.basemapStyleUrl;
-  const basemapVisible = project.basemapVisible ?? true;
-  const basemapOpacity = project.basemapOpacity ?? 1;
+  const basemapVisible =
+    typeof project.basemapVisible === "boolean" ? project.basemapVisible : true;
+  const basemapOpacity = clampOpacity(project.basemapOpacity, 1);
   const blankBackgroundColor = normalizeBlankBackgroundColor(project.blankBackgroundColor);
+  const basemapLabelLanguage = normalizeBasemapLabelLanguage(project.basemapLabelLanguage);
   // Reconcile the (possibly hand-edited or programmatic) grid so the store's
   // invariant `secondaryMapViews.length === rows * cols - 1` always holds.
   const mapView = normalizeMapViewState(project.mapView);
-  const { mapLayout, secondaryMapViews } = resolveMapGrid(
+  const { mapLayout, secondaryMapViews: rawSecondaryMapViews } = resolveMapGrid(
     normalizeMapLayout(project.mapLayout),
     normalizeSecondaryMapViews(project.secondaryMapViews),
     { mapView },
@@ -2641,6 +3756,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   const legend = normalizeLegendConfig(project.legend) ?? {
     ...DEFAULT_LEGEND_CONFIG,
   };
+  const rawStorymap = normalizeStoryMap(project.storymap);
 
   const allReferencedIds = new Set<string>();
   for (const w of widgets) allReferencedIds.add(w.layerId);
@@ -2657,6 +3773,29 @@ export function applyProjectToStore(project: GeoLibreProject): {
       if (!key.startsWith("custom:")) allReferencedIds.add(key);
     }
   }
+  for (const pane of rawSecondaryMapViews) {
+    for (const id of Object.keys(pane.layerVisibility)) {
+      allReferencedIds.add(id);
+    }
+    if (pane.layerStyles) {
+      for (const id of Object.keys(pane.layerStyles)) {
+        allReferencedIds.add(id);
+      }
+    }
+  }
+  const rawOverviewMap = normalizeOverviewMapConfig(project.overviewMap) ?? {
+    ...DEFAULT_OVERVIEW_MAP_CONFIG,
+    layerIds: [],
+  };
+  for (const id of rawOverviewMap.layerIds) {
+    allReferencedIds.add(id);
+  }
+  if (rawStorymap) {
+    for (const chapter of rawStorymap.chapters) {
+      for (const change of chapter.onChapterEnter) allReferencedIds.add(change.layerId);
+      for (const change of chapter.onChapterExit) allReferencedIds.add(change.layerId);
+    }
+  }
 
   const orphanIds = new Set([...allReferencedIds].filter((id) => !existingLayerIds.has(id)));
 
@@ -2666,6 +3805,14 @@ export function applyProjectToStore(project: GeoLibreProject): {
     orphanIds.size > 0 ? scrubCommentsForRemovedLayers(comments, orphanIds) : comments;
   const scrubbedLegend =
     orphanIds.size > 0 ? scrubLegendForRemovedLayers(legend, orphanIds) : legend;
+  const secondaryMapViews =
+    orphanIds.size > 0
+      ? scrubSecondaryPaneLayerVisibility(rawSecondaryMapViews, orphanIds)
+      : rawSecondaryMapViews;
+  const overviewMap =
+    orphanIds.size > 0 ? scrubOverviewMapLayerRefs(rawOverviewMap, orphanIds) : rawOverviewMap;
+  const storymap =
+    orphanIds.size > 0 ? scrubStorymapLayerRefs(rawStorymap, orphanIds) : rawStorymap;
   const bookmarkGroups = normalizeBookmarkGroups(project.bookmarkGroups);
   // The composer's data/atlas blocks name a layer directly rather than through
   // `allReferencedIds`, so they are scrubbed against the surviving layer set.
@@ -2681,17 +3828,19 @@ export function applyProjectToStore(project: GeoLibreProject): {
     basemapVisible,
     basemapOpacity,
     blankBackgroundColor,
+    basemapLabelLanguage,
     layers: normalizedLayers,
     layerGroups,
     preferences: normalizeProjectPreferences(project.preferences),
     projectPlugins: normalizeProjectPlugins(project.plugins),
     legend: scrubbedLegend,
     printLayout,
-    storymap: normalizeStoryMap(project.storymap),
+    storymap,
     models: normalizeModels(project.models) ?? [],
     processingHistory: normalizeProcessingHistory(project.processingHistory) ?? [],
     obiaWorkbench: normalizeObiaWorkbench(project.obia),
     widgets: scrubbedWidgets,
+    appParameters: normalizeAppParameters(project.appParameters) ?? [],
     bookmarkGroups,
     bookmarks: normalizeBookmarks(project.bookmarks, bookmarkGroups),
     dashboardColumns: normalizeDashboardColumns(project.dashboardColumns),
@@ -2701,6 +3850,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
     // An unknown or absent value resolves to the 2D map, so a project written
     // before #2217 (and any hand-edited one) opens on MapLibre as before.
     primaryRenderer: normalizePrimaryRenderer(project.primaryRenderer) ?? DEFAULT_PRIMARY_RENDERER,
+    overviewMap,
     projectStyleLibrary: normalizeStyleLibraryEntries(project.styleLibrary),
     comments: scrubbedComments,
     projectInteraction: normalizeProjectInteraction(project.interaction),

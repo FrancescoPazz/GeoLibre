@@ -1,5 +1,6 @@
 import { type GeoLibreLayer, useAppStore } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
+import { parseBandList } from "@geolibre/plugins/time-slider-symbology";
 import { Button, Input, Label, Textarea } from "@geolibre/ui";
 import {
   ChevronDown,
@@ -21,6 +22,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { CrsField } from "../crs/CrsField";
 import { screenOverlayCovers, useExtentScreenOverlay } from "../../hooks/useExtentScreenOverlay";
 import { clamp } from "../../lib/clamp";
 import {
@@ -178,6 +180,7 @@ export function RasterSubsetPanel({
   const [coords, setCoords] = useState<CoordFields>(EMPTY_COORDS);
   const [drawing, setDrawing] = useState(false);
   const [resolution, setResolution] = useState("");
+  const [bands, setBands] = useState("");
   const [zoom, setZoom] = useState("");
   const [outputCrs, setOutputCrs] = useState("");
   const [nodata, setNodata] = useState("");
@@ -251,6 +254,7 @@ export function RasterSubsetPanel({
     setCoords(EMPTY_COORDS);
     setDrawing(false);
     setResolution("");
+    setBands("");
     setOutputCrs("");
     setNodata("");
     setExtraArgs("");
@@ -386,6 +390,10 @@ export function RasterSubsetPanel({
       if (res !== undefined && (!Number.isFinite(res) || res <= 0)) {
         throw new Error(t("rasterSubset.errorResolution"));
       }
+      const bandList = kind === "cog" ? parseBandList(bands) : [];
+      if (bandList === null) {
+        throw new Error(t("rasterSubset.errorBands"));
+      }
       const crs = outputCrs.trim() === "" ? undefined : Number(outputCrs);
       if (crs !== undefined && (!Number.isInteger(crs) || crs <= 0)) {
         throw new Error(t("rasterSubset.errorOutputCrs"));
@@ -401,6 +409,8 @@ export function RasterSubsetPanel({
       const bytes = await extractRasterSubset(liveLayer, {
         bbox,
         resolution: res,
+        // An empty list means every band.
+        bands: bandList.length > 0 ? bandList : undefined,
         zoom: kind === "xyz" ? Number(zoom) : undefined,
         outputCrs: crs,
         nodata: nd,
@@ -423,7 +433,7 @@ export function RasterSubsetPanel({
         setRunning(false);
       }
     }
-  }, [layer, bbox, resolution, zoom, outputCrs, nodata, extraArgs, kind, t]);
+  }, [layer, bbox, resolution, bands, zoom, outputCrs, nodata, extraArgs, kind, t]);
 
   if (!layer || !kind) return null;
 
@@ -447,7 +457,8 @@ export function RasterSubsetPanel({
         className={
           pos
             ? "pointer-events-auto absolute z-20 flex w-80 flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
-            : "pointer-events-auto absolute left-3 top-16 z-20 flex max-h-[calc(100%-6rem)] w-[min(20rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
+            : // eslint-disable-next-line local/no-physical-tailwind -- default spot of a draggable panel whose drag handler writes physical left/top.
+              "pointer-events-auto absolute left-3 top-16 z-20 flex max-h-[calc(100%-6rem)] w-[min(20rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
         }
         style={pos ? { left: pos.x, top: pos.y } : undefined}
         role="region"
@@ -573,6 +584,27 @@ export function RasterSubsetPanel({
             </div>
           )}
 
+          {kind === "cog" ? (
+            <div className="space-y-1">
+              <Label htmlFor="subset-bands" className="text-xs">
+                {t("rasterSubset.bands")}
+              </Label>
+              <Input
+                id="subset-bands"
+                placeholder={t("rasterSubset.bandsPlaceholder")}
+                aria-describedby="subset-bands-hint"
+                value={bands}
+                onChange={(e) => {
+                  setBands(e.target.value);
+                  clearStatus();
+                }}
+              />
+              <p id="subset-bands-hint" className="text-xs text-muted-foreground">
+                {t("rasterSubset.bandsHint")}
+              </p>
+            </div>
+          ) : null}
+
           <div className="space-y-3">
             <button
               type="button"
@@ -594,15 +626,15 @@ export function RasterSubsetPanel({
                   <Label htmlFor="subset-output-crs" className="text-xs">
                     {t("rasterSubset.outputCrs")}
                   </Label>
-                  <Input
+                  <CrsField
                     id="subset-output-crs"
-                    type="number"
-                    min={0}
-                    step={1}
+                    title={t("crsExplorer.title.outputCrs")}
+                    valueFormat="code"
+                    inputMode="numeric"
                     placeholder={t("rasterSubset.outputCrsPlaceholder")}
                     value={outputCrs}
-                    onChange={(e) => {
-                      setOutputCrs(e.target.value);
+                    onChange={(value) => {
+                      setOutputCrs(value);
                       clearStatus();
                     }}
                   />

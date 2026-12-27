@@ -2,9 +2,11 @@ import {
   hasPathTraversal,
   isAttributeTableLayer,
   sameBaseLayerName,
+  runQuietly,
   useAppStore,
   type GeoLibreLayer,
 } from "@geolibre/core";
+import type { FeatureCollection } from "geojson";
 import i18next from "i18next";
 import { localFileSourceLayer } from "./local-file-source";
 import { notify } from "./notify";
@@ -51,16 +53,47 @@ function needsLocalFileReload(layer: GeoLibreLayer): boolean {
   );
 }
 
+export interface RestoreLocalFileLayersOptions {
+  /** Local paths awaiting user folder re-authorization; leave those layers intact in the store. */
+  skipPaths?: ReadonlySet<string>;
+  /** When set, restore only layers whose `sourcePath` is in this set (e.g. newly authorized paths). */
+  onlyPaths?: ReadonlySet<string>;
+}
+
+/**
+ * Return the subset of `layers` that still need their features reloaded from
+ * disk, honoring optional `skipPaths` and `onlyPaths` filters. Because
+ * `needsLocalFileReload` requires `!layer.geojson`, already-restored layers are
+ * naturally excluded on repeat calls.
+ */
+export function selectLocalFileLayersToReload(
+  layers: readonly GeoLibreLayer[],
+  options?: RestoreLocalFileLayersOptions,
+): GeoLibreLayer[] {
+  const skipPaths = options?.skipPaths;
+  const onlyPaths = options?.onlyPaths;
+  return layers.filter((layer) => {
+    if (!needsLocalFileReload(layer)) return false;
+    const path = layer.sourcePath as string;
+    if (skipPaths?.has(path)) return false;
+    if (onlyPaths && !onlyPaths.has(path)) return false;
+    return true;
+  });
+}
+
 /**
  * Re-reads desktop local-file GeoJSON layers (drag-dropped or Add Data imports)
  * from their absolute `sourcePath` when a project is reopened, repopulating the
- * `geojson` that was stripped on save. Each source file is read once; a layer
- * whose file can no longer be read (moved or deleted) is removed with a console
- * notice. A no-op off the desktop host (the web cannot read a filesystem path).
+ * `geojson` that was stripped on save. That is part of opening the project, not
+ * an edit. Each source file is read once; a layer whose file can no longer be
+ * read (moved or deleted) is removed with a console notice. A no-op off the
+ * desktop host (the web cannot read a filesystem path).
  */
-export async function restoreLocalFileLayers(): Promise<void> {
+export async function restoreLocalFileLayers(
+  options?: RestoreLocalFileLayersOptions,
+): Promise<void> {
   if (!isTauri()) return;
-  const pending = useAppStore.getState().layers.filter(needsLocalFileReload);
+  const pending = selectLocalFileLayersToReload(useAppStore.getState().layers, options);
   if (pending.length === 0) return;
 
   // Group by path so a multi-layer file (or repeated path) is read only once.
@@ -96,7 +129,7 @@ export async function restoreLocalFileLayers(): Promise<void> {
         const { geojson, truncated } = await readTableLayerFeatures(path, sourceLayer);
         for (const layer of tables) {
           if (!isStillWaiting(layer.id, path, sourceLayer)) continue;
-          useAppStore.getState().updateLayer(layer.id, { geojson });
+          runQuietly(() => useAppStore.getState().updateLayer(layer.id, { geojson }));
           // A list cut short looks complete in the attribute table and in the
           // dropdowns that read it, so say that it is not.
           if (truncated) {
@@ -112,48 +145,18 @@ export async function restoreLocalFileLayers(): Promise<void> {
         layers = layers.filter((layer) => !isAttributeTableLayer(layer));
         if (layers.length === 0) return;
       }
-      // A KMZ/KML file can yield image overlays alongside its vector layers;
-      // only the vector entries carry the `geojson` these layers reload. Skip
-      // the KML `<Model>` (COLLADA→GLB) conversion — including any remote-mesh
-      // fetch — since the models are discarded by the filter below anyway.
-      const loaded = (
-        await loadDroppedVectorPaths([path], {
-          skipModels: true,
-          ...(sourceLayer ? { layer: sourceLayer } : {}),
-        })
-      ).filter(isLoadedVectorLayer);
-      if (loaded.length === 0) {
+      const features = await readLocalVectorFeatures(path, layers, sourceLayer);
+      if (!features) {
         dropLayers(stillWaiting(layers, path, sourceLayer), path);
         return;
       }
       for (const layer of layers) {
-        // One layer per file is the common case; for a multi-layer file match
-        // by the layer's display name, then fall back to the first entry.
-        let match = loaded[0];
-        const entryKey = layer.metadata?.sourceEntry;
-        const byEntry =
-          typeof entryKey === "string"
-            ? loaded.find((entry) => entry.sourceEntry === entryKey)
-            : undefined;
-        if (byEntry) {
-          match = byEntry;
-        } else if (loaded.length > 1) {
-          const named = loaded.find(
-            (entry) => entry.name !== undefined && sameBaseLayerName(entry.name, layer.name),
-          );
-          if (named) {
-            match = named;
-          } else {
-            console.warn(
-              `[GeoLibre] Could not match layer "${layer.name}" to a layer in "${path}" by name; using the first. (Renaming a multi-layer file's layers can break this match.)`,
-            );
-          }
-        }
         // The layer may have changed while the file was being read: removed,
         // or detached from the file by a capture that now owns its features.
         // Committing the read would overwrite that newer state.
         if (!isStillWaiting(layer.id, path, sourceLayer)) continue;
-        useAppStore.getState().updateLayer(layer.id, { geojson: match.data });
+        const geojson = features.get(layer.id);
+        runQuietly(() => useAppStore.getState().updateLayer(layer.id, { geojson }));
       }
     } catch (error) {
       console.warn(`[GeoLibre] Could not reload local layer(s) from "${path}".`, error);
@@ -165,6 +168,63 @@ export async function restoreLocalFileLayers(): Promise<void> {
       for (const group of fileGroups) await restoreGroup(group);
     }),
   );
+}
+
+/**
+ * Reads the features of one or more layers that share a local vector file,
+ * with the same loader and entry matching a reopened project uses.
+ *
+ * @param path - Absolute path of the file.
+ * @param layers - Layers that read this file; each is matched to one entry.
+ * @param sourceLayer - Table to read from a multi-layer file, or "" for its
+ *   first layer.
+ * @returns Each layer's features by layer id, or null when the file holds no
+ *   vector layer.
+ * @throws When the file cannot be read.
+ */
+export async function readLocalVectorFeatures(
+  path: string,
+  layers: Pick<GeoLibreLayer, "id" | "name" | "metadata">[],
+  sourceLayer = "",
+): Promise<Map<string, FeatureCollection> | null> {
+  // A KMZ/KML file can yield image overlays alongside its vector layers;
+  // only the vector entries carry the `geojson` these layers reload. Skip
+  // the KML `<Model>` (COLLADA→GLB) conversion — including any remote-mesh
+  // fetch — since the models are discarded by the filter below anyway.
+  const loaded = (
+    await loadDroppedVectorPaths([path], {
+      skipModels: true,
+      ...(sourceLayer ? { layer: sourceLayer } : {}),
+    })
+  ).filter(isLoadedVectorLayer);
+  if (loaded.length === 0) return null;
+  const features = new Map<string, FeatureCollection>();
+  for (const layer of layers) {
+    // One layer per file is the common case; for a multi-layer file match
+    // by the layer's display name, then fall back to the first entry.
+    let match = loaded[0];
+    const entryKey = layer.metadata?.sourceEntry;
+    const byEntry =
+      typeof entryKey === "string"
+        ? loaded.find((entry) => entry.sourceEntry === entryKey)
+        : undefined;
+    if (byEntry) {
+      match = byEntry;
+    } else if (loaded.length > 1) {
+      const named = loaded.find(
+        (entry) => entry.name !== undefined && sameBaseLayerName(entry.name, layer.name),
+      );
+      if (named) {
+        match = named;
+      } else {
+        console.warn(
+          `[GeoLibre] Could not match layer "${layer.name}" to a layer in "${path}" by name; using the first. (Renaming a multi-layer file's layers can break this match.)`,
+        );
+      }
+    }
+    features.set(layer.id, match.data);
+  }
+  return features;
 }
 
 /**

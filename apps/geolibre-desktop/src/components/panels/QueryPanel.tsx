@@ -2,6 +2,7 @@ import {
   clearQuickFilterValues,
   compileQuickFilters,
   isFeatureAllowedByProfile,
+  materializeLayerGeoJson,
   useAppStore,
   type GeoLibreLayer,
   type LayerQuickFilter,
@@ -24,7 +25,7 @@ import {
   quickFiltersForQueryableProperties,
   type QueryAggregationRow,
   type QueryFeature,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/feature-query";
 import {
   Button,
   Dialog,
@@ -209,7 +210,7 @@ function FiltersColumn({
   const labels = new Map(properties.map((p) => [p.propertyName, p.propertyLabel]));
   const filters = layer.quickFilters ?? NO_FILTERS;
   const shown = filters.filter((f) => labels.has(f.field));
-  const features = layer.geojson?.features ?? NO_FEATURES;
+  const features = materializeLayerGeoJson(layer, { cache: true })?.features ?? NO_FEATURES;
   const matching = useMemo(() => matchingFeatures(features, filters).length, [features, filters]);
   const active = compileQuickFilters(filters) !== null;
   return (
@@ -279,7 +280,7 @@ function ChartsTab({
   const fn = functionOptions.find((o) => o.key === aggregationFunction) ?? functionOptions[0];
   const filtersActive = compileQuickFilters(filters) !== null;
 
-  const features = layer.geojson?.features ?? NO_FEATURES;
+  const features = materializeLayerGeoJson(layer, { cache: true })?.features ?? NO_FEATURES;
   const rows = useMemo<QueryAggregationRow[]>(() => {
     if (!field) return [];
     const source = ignoreFilters ? features : matchingFeatures(features, filters);
@@ -523,7 +524,7 @@ function TableTab({
   const properties = queryablePropertiesOfLayer(layer);
   const columns = queryTableColumns(properties);
   const filters = layer.quickFilters ?? NO_FILTERS;
-  const features = layer.geojson?.features ?? NO_FEATURES;
+  const features = materializeLayerGeoJson(layer, { cache: true })?.features ?? NO_FEATURES;
   const matching = useMemo(() => matchingFeatures(features, filters), [features, filters]);
   const [page, setPage] = useState(0);
   const [sortKey, setSortKey] = useState<{ field: string; asc: boolean } | null>(null);

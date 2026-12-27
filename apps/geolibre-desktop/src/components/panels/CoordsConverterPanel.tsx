@@ -1,7 +1,6 @@
 import {
   conversionsForInput,
   convertCoordinates,
-  getCoordsConverterUrl,
   parseCoordinateInput,
   useAppStore,
   type ConvertedCoordinates,
@@ -21,6 +20,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { useCoordsConverterUrl } from "../../hooks/useCoordsConverterUrl";
 import { clamp } from "../../lib/clamp";
 import {
   closeCoordsConverterPanel,
@@ -32,22 +32,6 @@ const PANEL_WIDTH = 360;
 const EDGE_MARGIN = 12;
 /** Zoom the "centre map" button flies to: the 0.005° box the old panel framed. */
 const CENTER_ZOOM = 15;
-
-/**
- * The deployment's coordinate conversion service, re-resolved on runtime
- * environment changes (`COORDS_CONVERTER_URL` at build time,
- * `VITE_COORDS_CONVERTER_URL` in Settings → Environment variables).
- */
-export function useCoordsConverterUrl(): string | undefined {
-  const [url, setUrl] = useState<string | undefined>(() => getCoordsConverterUrl());
-  useEffect(() => {
-    const refresh = () => setUrl(getCoordsConverterUrl());
-    refresh();
-    window.addEventListener("geolibre:runtime-env-change", refresh);
-    return () => window.removeEventListener("geolibre:runtime-env-change", refresh);
-  }, []);
-  return url;
-}
 
 interface CoordsConverterPanelProps {
   mapControllerRef: RefObject<MapEngine | null>;

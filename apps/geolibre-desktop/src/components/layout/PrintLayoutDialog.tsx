@@ -10,8 +10,10 @@ import {
   DialogTitle,
   Separator,
 } from "@geolibre/ui";
-import type { LayoutOptions } from "../../lib/print-layout";
-import { substituteAtlasTokens } from "../../lib/print-atlas";
+import { computeScaleRatio, mapBodyAspectRatio, type LayoutOptions } from "../../lib/print-layout";
+import { canGeoreferencePrint } from "../../lib/print-layout-export";
+import { resolveLayoutOptionTokensForPage } from "../../lib/print-layout-token-helpers";
+import { useIsMobileViewport } from "../../hooks/useIsMobileViewport";
 import { useMapCapabilities } from "../../hooks/useMapCapabilities";
 import {
   CONTROLS_MAX_WIDTH,
@@ -33,6 +35,7 @@ import {
 import { useScaleControl } from "./print-layout/useScaleControl";
 import { useExtentDrawing } from "./print-layout/useExtentDrawing";
 import { usePreviewCanvas } from "./print-layout/usePreviewCanvas";
+import { useInsetMap } from "./print-layout/useInsetMap";
 import { useExportActions } from "./print-layout/useExportActions";
 import { TitleEditor } from "./print-layout/TitleEditor";
 import { PageEditor } from "./print-layout/PageEditor";
@@ -49,6 +52,8 @@ import { FooterEditor } from "./print-layout/FooterEditor";
 import { PageBorderEditor } from "./print-layout/PageBorderEditor";
 import { InfoBlockEditor } from "./print-layout/InfoBlockEditor";
 import { LegendEditor } from "./print-layout/LegendEditor";
+import { InsetMapEditor } from "./print-layout/InsetMapEditor";
+import { MapGridEditor } from "./print-layout/MapGridEditor";
 import { PreviewPane } from "./print-layout/PreviewPane";
 import { ExportActions } from "./print-layout/ExportActions";
 
@@ -145,7 +150,7 @@ export function PrintLayoutDialog({
     setPrintLayout(layout);
   }, [layout, setPrintLayout]);
 
-  const { options, isMmPage, currentRatio } = useLayoutOptions({
+  const { options: baseOptions, isMmPage } = useLayoutOptions({
     layout,
     projectName,
     scaleUnit,
@@ -179,24 +184,58 @@ export function PrintLayoutDialog({
   });
   const { displayDataBlocks } = blocks;
 
-  // Options with this page's atlas tokens resolved, fed to the preview, the
-  // clipboard copy, and the single-page exports; the inputs keep the raw
-  // template so the tokens stay editable.
-  const displayOptions = useMemo<LayoutOptions>(() => {
-    const withBlocks = { ...options, ...displayDataBlocks };
-    return atlasTokenCtx
-      ? {
-          ...withBlocks,
-          title: substituteAtlasTokens(options.title, atlasTokenCtx),
-          subtitle: substituteAtlasTokens(options.subtitle, atlasTokenCtx),
-          footerText: substituteAtlasTokens(options.footerText, atlasTokenCtx),
-        }
-      : withBlocks;
-  }, [options, displayDataBlocks, atlasTokenCtx]);
+  // Options with this page's atlas and dynamic Print Layout tokens resolved,
+  // fed to the preview, the clipboard copy, and the single-page exports
+  // (PNG / PDF / SVG); the inputs keep the raw template so tokens stay editable.
+  // Two-pass resolution ensures geometry-affecting text (e.g. an empty
+  // `{{@project_title}}`) is resolved before measuring the map scale & extent.
+  const resolvedOptions = useMemo<LayoutOptions>(() => {
+    const withBlocks = { ...baseOptions, ...displayDataBlocks };
+    const matchedAtlasBounds =
+      atlasActive && state.atlasViewBounds?.index === clampedAtlasIndex
+        ? state.atlasViewBounds.bounds
+        : null;
+    return resolveLayoutOptionTokensForPage(withBlocks, {
+      projectName,
+      captureMode,
+      extentBbox,
+      captured,
+      atlasViewBounds: matchedAtlasBounds,
+      atlasTokenCtx,
+    });
+  }, [
+    baseOptions,
+    displayDataBlocks,
+    projectName,
+    captureMode,
+    extentBbox,
+    captured,
+    atlasActive,
+    clampedAtlasIndex,
+    state.atlasViewBounds,
+    atlasTokenCtx,
+  ]);
+  const currentRatio = useMemo(() => computeScaleRatio(resolvedOptions), [resolvedOptions]);
+  const resolvedBodyAspectKey = useMemo(
+    () => Math.round(mapBodyAspectRatio(resolvedOptions) * 1e4),
+    [resolvedOptions],
+  );
+  const insetState = useInsetMap(open, layout, resolvedOptions, captured);
+  const { inset } = insetState;
+  const displayOptions = useMemo<LayoutOptions>(
+    () => (inset ? { ...resolvedOptions, inset } : resolvedOptions),
+    [resolvedOptions, inset],
+  );
+  const options = useMemo<LayoutOptions>(
+    () => (inset ? { ...baseOptions, inset } : baseOptions),
+    [baseOptions, inset],
+  );
 
+  const canGeoPdf = useMemo(() => canGeoreferencePrint(options), [options]);
   const { captureAtlasPage, goToAtlasPage, goToAtlasPageRef } = useAtlasCapture({
     mapControllerRef,
     layout,
+    projectName,
     atlas,
     atlasBusy,
     options,
@@ -219,6 +258,7 @@ export function PrintLayoutDialog({
     atlas,
     atlasIndex: state.atlasIndex,
     isMmPage,
+    resolvedBodyAspectKey,
     goToAtlasPageRef,
     dispatch,
   });
@@ -252,8 +292,9 @@ export function PrintLayoutDialog({
     drawAbortRef: capture.drawAbortRef,
     dispatch,
   });
-  const { previewRef, previewBoxRef } = usePreviewCanvas(open, displayOptions);
+  const { previewRef, previewBoxRef, arrangeFrame } = usePreviewCanvas(open, displayOptions);
   const actions = useExportActions({
+    insetReady: insetState.ready,
     layout,
     projectName,
     captured,
@@ -270,7 +311,12 @@ export function PrintLayoutDialog({
     t,
   });
 
-  const { dialogSize, controlsWidth } = state;
+  // The corner grip and the splitter exist from `md` up. Below it a size set
+  // with the grip does not apply: it can leave the dialog wider than the
+  // window, with no grip to bring it back. It applies again in a wide window.
+  const narrow = useIsMobileViewport();
+  const dialogSize = narrow ? null : state.dialogSize;
+  const { controlsWidth } = state;
   const editorProps = { layout, dispatch };
   return (
     <Dialog open={open} onOpenChange={actions.handleDialogOpenChange}>
@@ -294,6 +340,7 @@ export function PrintLayoutDialog({
             role="separator"
             aria-label={t("printLayout.resizeDialog")}
             onPointerDown={startDialogResize}
+            // eslint-disable-next-line local/no-physical-tailwind -- the resize grip's drag math and cursor are physical (bottom-right).
             className="absolute bottom-0 right-0 z-10 hidden h-5 w-5 cursor-nwse-resize touch-none select-none text-muted-foreground hover:text-foreground md:block"
             title={t("printLayout.resizeDialog")}
           >
@@ -313,9 +360,16 @@ export function PrintLayoutDialog({
           <DialogDescription>{t("printLayout.description")}</DialogDescription>
         </DialogHeader>
 
+        {/* Only a dialog with a size from the grip lets this grid shrink
+            (`min-h-0`): the settings scroll inside it and the preview takes
+            the height that is left. Otherwise the grid keeps its content's
+            height and the dialog's body scrolls when the window is too small.
+            A grid that shrinks there squeezes the settings to a strip in a
+            narrow window and draws the preview over the export buttons in a
+            low one. */}
         <div
-          className={`grid min-h-0 grid-cols-1 gap-6 md:gap-2 md:[grid-template-columns:var(--pl-cols)] ${
-            dialogSize ? "flex-1" : ""
+          className={`grid grid-cols-1 gap-6 md:gap-2 md:[grid-template-columns:var(--pl-cols)] ${
+            dialogSize ? "min-h-0 flex-1" : ""
           }`}
           style={
             {
@@ -329,7 +383,7 @@ export function PrintLayoutDialog({
               dialogSize ? "h-full" : "max-h-[60vh]"
             }`}
           >
-            <TitleEditor {...editorProps} projectName={projectName} />
+            <TitleEditor {...editorProps} projectName={projectName} atlasEnabled={atlasEnabled} />
 
             <Separator />
 
@@ -390,7 +444,15 @@ export function PrintLayoutDialog({
             {layout.showDataChart && (
               <DataChartEditor {...editorProps} atlasLayers={atlas.atlasLayers} blocks={blocks} />
             )}
-            {layout.showFooter && <FooterEditor {...editorProps} />}
+            {layout.showInset && (
+              <InsetMapEditor
+                {...editorProps}
+                hasLocation={Boolean(captured?.georef || captured?.lngLatGrid)}
+                status={insetState}
+              />
+            )}
+            {layout.showGrid && <MapGridEditor {...editorProps} options={baseOptions} />}
+            {layout.showFooter && <FooterEditor {...editorProps} atlasEnabled={atlasEnabled} />}
             {layout.showPageBorder && <PageBorderEditor {...editorProps} />}
             {layout.showInfoBlock && <InfoBlockEditor {...editorProps} />}
             {layout.showLegend && (
@@ -439,17 +501,25 @@ export function PrintLayoutDialog({
             previewBoxRef={previewBoxRef}
             onRecapture={() => {
               if (atlasActive) void goToAtlasPage(clampedAtlasIndex);
-              else recapture();
+              else void recapture();
             }}
             onGoToAtlasPage={goToAtlasPage}
+            arranging={state.arranging}
+            arrangeFrame={arrangeFrame}
+            layout={layout}
+            dispatch={dispatch}
           />
         </div>
 
         <ExportActions
+          insetReady={insetState.ready}
+          insetNeedsLocation={insetState.unavailable}
           ui={state}
           hasCapture={Boolean(captured)}
+          georeferenced={canGeoPdf}
           atlasEnabled={atlasEnabled}
           atlas={atlas}
+          booklet={layout.atlasBooklet !== "none"}
           actions={actions}
         />
       </DialogContent>

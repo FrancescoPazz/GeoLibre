@@ -22,44 +22,7 @@ import { DEFAULT_LAYER_STYLE, useAppStore, type GeoLibreLayer } from "@geolibre/
  * WEB_SERVICE_SOURCE_KINDS in `@geolibre/map`'s layer-sync, which rebuilds
  * these layers after style reloads.
  */
-export const WEB_SERVICE_PLUGIN_IDS = [
-  "maplibre-gl-fema-wms",
-  "maplibre-gl-nasa-earthdata",
-  "maplibre-gl-enviroatlas",
-  "maplibre-gl-national-map",
-  "maplibre-usgs-nldi",
-  "maplibre-gl-vantor",
-  "maplibre-gl-usgs-dem",
-  "geolibre-planet-open-data",
-  "maplibre-gl-earthdata-gis",
-  "geolibre-earthaccess",
-  "maplibre-gl-openaerialmap",
-  "geolibre-osm-downloader",
-  "geolibre-ign-lidar-hd",
-  "geolibre-arcgis-portal",
-  "maplibre-gl-arcgis-hub",
-  "geolibre-tennessee-gis",
-  "geolibre-us-federal-gis",
-  "geolibre-us-state-gis",
-  "geolibre-us-local-gis",
-  "geolibre-india-gis",
-  "maplibre-gl-socrata",
-  "maplibre-gl-ckan",
-  "geolibre-stac-catalogs",
-  "geolibre-portolan",
-  "maplibre-gl-source-coop",
-  "geolibre-s3-browser",
-  "maplibre-gl-natural-earth",
-  "maplibre-gl-huggingface",
-  "geolibre-satellite-embeddings",
-  "geolibre-fields-of-the-world",
-  "geolibre-sentinel2-explorer",
-  "geolibre-ocean-data-platform",
-  "geolibre-dynamical",
-  "geolibre-jaxa-earth",
-  "maplibre-gl-geolens",
-  "maplibre-gl-usgs-lidar",
-] as const;
+export { WEB_SERVICE_PLUGIN_IDS } from "../builtin-plugin-metadata";
 
 /** One active layer reported by a web service control. */
 export interface WebServiceLayerEntry {
@@ -379,18 +342,27 @@ export function readNativeRasterSource(
   return { tiles, source };
 }
 
-// Mirrors WMS_PROXY_PATH in @geolibre/map's layer-sync. In dev the map's
-// native sources can carry proxied tile URLs; those must be unwrapped before
-// they are persisted into store layers, or project files would record
-// dev-only proxy URLs (and re-proxying would nest them).
+// Mirrors WEB_WMS_TILE_PROTOCOL and WMS_PROXY_PATH in @geolibre/map. Live
+// MapLibre WMS sources carry `geolibre-web-wms://tile?url=...` (and in dev, an
+// inner `/__geolibre_wms_proxy?url=...`); unwrap both before persisting into
+// store layers so saved projects and other renderers receive plain HTTP(S) URLs.
+const WEB_WMS_PREFIX = "geolibre-web-wms://tile?url=";
 const WMS_PROXY_PREFIX = "/__geolibre_wms_proxy?url=";
 
 function unproxyWmsTileUrl(tile: string): string {
-  if (!tile.startsWith(WMS_PROXY_PREFIX)) return tile;
+  let current = tile;
+  if (current.startsWith(WEB_WMS_PREFIX)) {
+    try {
+      current = decodeURIComponent(current.slice(WEB_WMS_PREFIX.length));
+    } catch {
+      return tile;
+    }
+  }
+  if (!current.startsWith(WMS_PROXY_PREFIX)) return current;
   try {
-    return decodeURIComponent(tile.slice(WMS_PROXY_PREFIX.length));
+    return decodeURIComponent(current.slice(WMS_PROXY_PREFIX.length));
   } catch {
-    return tile;
+    return current;
   }
 }
 

@@ -20,7 +20,14 @@ import {
   setZarrLayerSelector,
   type ComponentsModules,
 } from "../packages/plugins/src/plugins/maplibre-components.ts";
+import { teardownZarrControl } from "../packages/plugins/src/plugins/components/zarr";
 import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
+import {
+  __resetIcechunkRepositoriesForTests,
+  repositoryKey,
+  shareRepositoryOpen,
+  type ZarrKeyReader,
+} from "../packages/plugins/src/plugins/stac-icechunk";
 
 // `addZarrLayer` lets a plugin render a Zarr store through GeoLibre's own
 // @carbonplan/zarr-layer instance instead of bundling a second copy and adding a
@@ -29,6 +36,7 @@ import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 // for maplibre-gl-components' ZarrLayerControl.
 
 interface StubAddOptions {
+  store?: ZarrKeyReader;
   selector?: Record<string, number | string>;
   clim?: [number, number];
   colormap?: string[];
@@ -52,6 +60,7 @@ const RESOLVED_SPATIAL_REFERENCE = {
 };
 
 const addCalls: { url?: string; variable?: string; options?: StubAddOptions }[] = [];
+const metadataMinimumZooms: (number | undefined)[] = [];
 const opacityCalls: { layerId: string; opacity: number }[] = [];
 const visibilityCalls: { layerId: string; visible: boolean; opacity?: number }[] = [];
 const selectorCalls: Record<string, number | string>[] = [];
@@ -94,6 +103,7 @@ class ZarrLayerControlStub {
   private instances = new Map<
     string,
     {
+      minZoom?: number;
       setSelector: (s: never) => Promise<void>;
       queryData: (
         geometry: unknown,
@@ -151,6 +161,7 @@ class ZarrLayerControlStub {
       },
     });
     this.emit("layeradd", { url, layerId: id, state: { layers: this.layers } });
+    metadataMinimumZooms.push(this.instances.get(id)?.minZoom);
   }
 
   getLayersMap() {
@@ -192,9 +203,35 @@ const app = {
 
 afterEach(() => {
   useAppStore.setState({ layers: [] });
+  __resetIcechunkRepositoriesForTests();
 });
 
 describe("addZarrRasterLayer", () => {
+  it("retains a regional minimum zoom before the first restored metadata fetch", async () => {
+    installStubModule();
+    metadataMinimumZooms.length = 0;
+    const id = await addZarrRasterLayer(app, {
+      url: "https://example.org/regional.zarr",
+      variable: "air",
+      minZoom: 4.95,
+    });
+    assert.equal(metadataMinimumZooms.at(-1), 4.95, "the first add is guarded");
+    const saved = parseProject(serializeProject(projectFromStore(useAppStore.getState())));
+    const layer = saved.layers.find((entry) => entry.id === id)!;
+    assert.equal(
+      layer.source.minZoom,
+      4.95,
+      "the applied threshold survives project serialization",
+    );
+    useAppStore.setState({ layers: [] });
+    useAppStore.setState({ layers: saved.layers });
+    const addsBeforeRestore = addCalls.length;
+    await restoreZarrLayers(app);
+    assert.equal(addCalls.length, addsBeforeRestore + 1, "the project layer was reopened");
+    assert.equal(metadataMinimumZooms.at(-1), 4.95, "restore guards the first metadata fetch too");
+    assert.equal(useAppStore.getState().layers[0].source.minZoom, 4.95);
+  });
+
   it("forwards CRS, colormap, and selector to the renderer and mirrors the layer", async () => {
     installStubModule();
     addCalls.length = 0;
@@ -254,6 +291,58 @@ describe("addZarrRasterLayer", () => {
     assert.ok(getExternalNativePaintBridge(id)?.setOpacity);
   });
 
+  it("goes beneath the layer it is given, or names a layer of the basemap for the map", async () => {
+    installStubModule();
+    const { addGeoJsonLayer } = useAppStore.getState();
+    const empty = { type: "FeatureCollection" as const, features: [] };
+    const roads = addGeoJsonLayer("Roads", empty);
+    const towns = addGeoJsonLayer("Towns", empty);
+
+    const colors = await addZarrRasterLayer(app, {
+      url: "https://example.org/climate.zarr",
+      variable: "tmax",
+      beforeLayerId: towns,
+    });
+    const { layers } = useAppStore.getState();
+    assert.deepEqual(
+      layers.map((layer) => layer.id),
+      [roads, colors, towns],
+    );
+    assert.equal(layers[1].beforeId, undefined, "its place in the list says it all");
+
+    const below = await addZarrRasterLayer(app, {
+      url: "https://example.org/climate.zarr",
+      variable: "tmin",
+      beforeLayerId: "basemap-labels",
+    });
+    const top = useAppStore.getState().layers.at(-1);
+    assert.equal(top?.id, below);
+    assert.equal(top?.beforeId, "basemap-labels");
+
+    // Inserting below a non-first member of a group keeps the new layer
+    // directly beneath it inside the same group rather than pushing it above.
+    const { addLayerGroup } = useAppStore.getState();
+    const groupedA = addGeoJsonLayer("Grouped A", empty);
+    const groupedB = addGeoJsonLayer("Grouped B", empty);
+    const groupId = addLayerGroup("Climate", [groupedA, groupedB]);
+
+    const insideGroup = await addZarrRasterLayer(app, {
+      url: "https://example.org/climate.zarr",
+      variable: "precip",
+      beforeLayerId: groupedB,
+    });
+    const groupedLayers = useAppStore
+      .getState()
+      .layers.filter((layer) => layer.groupId === groupId);
+    assert.deepEqual(
+      groupedLayers.map((layer) => layer.id),
+      [groupedA, insideGroup, groupedB],
+    );
+    const inserted = groupedLayers.find((layer) => layer.id === insideGroup);
+    assert.equal(inserted?.groupId, groupId);
+    assert.equal(inserted?.beforeId, undefined);
+  });
+
   it("records a spatial reference the control resolved without being asked", async () => {
     // The panel's CRS fields and the store's own metadata both reach the layer
     // this way, so a caller that passes no CRS still gets the placement recorded.
@@ -295,6 +384,106 @@ describe("addZarrRasterLayer", () => {
     assert.deepEqual(visibilityCalls.at(-1), { layerId: id, visible: false, opacity: 0.25 });
   });
 
+  it("re-attaches a live ZarrLayer on basemap style swap without re-running onAdd", async () => {
+    let onAddCalls = 0;
+    let invalidateCalls = 0;
+    const mapLayers = new Map<string, { id: string; type: string }>([
+      ["overlay-above", { id: "overlay-above", type: "line" }],
+    ]);
+    const addedCalls: { id: string; beforeId?: string }[] = [];
+    const fakeMap = {
+      getLayer: (layerId: string) => mapLayers.get(layerId),
+      addLayer: (
+        layer: { id: string; type: string; onAdd?: (m: unknown, gl: unknown) => void },
+        beforeId?: string,
+      ) => {
+        mapLayers.set(layer.id, { id: layer.id, type: layer.type });
+        addedCalls.push({ id: layer.id, beforeId });
+        layer.onAdd?.(fakeMap, {});
+      },
+      triggerRepaint: () => {},
+    };
+    const appWithMap = {
+      ...app,
+      getMap: () => fakeMap,
+    } as unknown as GeoLibreAppAPI;
+
+    class FakeZarrCustomLayer {
+      id: string;
+      type = "custom" as const;
+      map: unknown;
+      initPromise: Promise<void>;
+      isRemoved = false;
+      constructor(layerId: string) {
+        this.id = layerId;
+        this.map = fakeMap;
+        this.initPromise = Promise.resolve();
+      }
+      onAdd() {
+        onAddCalls += 1;
+      }
+      invalidate() {
+        invalidateCalls += 1;
+      }
+    }
+
+    let createdInstance: FakeZarrCustomLayer | null = null;
+    class ReattachControlStub extends ZarrLayerControlStub {
+      override async addLayer(url?: string, variable?: string, options?: StubAddOptions) {
+        await super.addLayer(url, variable, options);
+        const layers = super.getLayersMap();
+        const lastId = [...layers.keys()].at(-1)!;
+        createdInstance = new FakeZarrCustomLayer(lastId);
+        layers.set(lastId, createdInstance as never);
+      }
+    }
+
+    teardownZarrControl(appWithMap);
+    __setComponentsModuleLoaderForTests(
+      (): Promise<ComponentsModules> =>
+        Promise.resolve([
+          { ZarrLayerControl: ReattachControlStub } as unknown as NonNullable<ComponentsModules[0]>,
+          null,
+        ]),
+    );
+    try {
+      const zarrId = await addZarrRasterLayer(appWithMap, {
+        url: "https://example.org/climate.zarr",
+        variable: "climate",
+      });
+      assert.ok(createdInstance, "expected custom layer instance to be registered");
+      const bridge = getExternalNativePaintBridge(zarrId);
+      assert.ok(bridge?.restore, "expected Zarr paint bridge to expose restore()");
+
+      // Layer is absent from fakeMap (as after setStyle({ diff: false })).
+      assert.equal(fakeMap.getLayer(zarrId), undefined);
+      bridge.restore("overlay-above");
+
+      assert.ok(fakeMap.getLayer(zarrId), "expected ZarrLayer to be re-attached to the map");
+      assert.deepEqual(addedCalls, [{ id: zarrId, beforeId: "overlay-above" }]);
+      assert.equal(onAddCalls, 0, "must not re-run onAdd on an already-initialized ZarrLayer");
+      assert.equal(invalidateCalls, 1, "expected invalidate() to mark tiles dirty after reattach");
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(createdInstance, "onAdd"),
+        false,
+        "must not leave an own no-op onAdd shadowing the prototype",
+      );
+
+      // Calling restore when already present is a no-op.
+      bridge.restore("overlay-above");
+      assert.equal(addedCalls.length, 1);
+
+      // Second style swap with a missing beforeId falls back to appending on top.
+      mapLayers.delete(zarrId);
+      bridge.restore("missing-before-id");
+      assert.equal(onAddCalls, 0);
+      assert.deepEqual(addedCalls.at(-1), { id: zarrId, beforeId: undefined });
+    } finally {
+      teardownZarrControl(appWithMap);
+      installStubModule();
+    }
+  });
+
   it("rejects with an actionable message when the variable is missing", async () => {
     installStubModule();
     await assert.rejects(
@@ -332,6 +521,218 @@ describe("addZarrRasterLayer", () => {
       addZarrRasterLayer(app, { url: "https://example.org/private.zarr", variable: "t" }),
       /403/,
     );
+  });
+});
+
+describe("addZarrRasterLayer with an Icechunk repository (#3831)", () => {
+  it("opens the repository on main and records a branch-qualified, saveable URL", async () => {
+    installStubModule();
+    const reader: ZarrKeyReader = { get: async () => undefined };
+    await shareRepositoryOpen(
+      repositoryKey("https://example.org/precip.icechunk/", "main"),
+      async () => reader,
+    );
+    addCalls.length = 0;
+
+    const id = await addZarrRasterLayer(app, {
+      url: "https://example.org/precip.icechunk/",
+      name: "Precipitation",
+      variable: "precip",
+      icechunk: {},
+      selector: { t: 0 },
+    });
+
+    const expectedUrl = "https://example.org/precip.icechunk/#icechunk=main";
+    assert.equal(addCalls.at(-1)?.url, expectedUrl);
+    assert.equal(addCalls.at(-1)?.options?.store, reader);
+    const layer = useAppStore.getState().layers.find((entry) => entry.id === id);
+    assert.equal(layer?.source.url, expectedUrl);
+
+    // The saved form reopens the same repository through the restore path.
+    const saved = parseProject(serializeProject(projectFromStore(useAppStore.getState())));
+    assert.equal(saved.layers.find((entry) => entry.id === id)?.source.url, expectedUrl);
+  });
+
+  it("reads the named branch, so two branches are two layers", async () => {
+    installStubModule();
+    const main: ZarrKeyReader = { get: async () => undefined };
+    const dev: ZarrKeyReader = { get: async () => undefined };
+    await shareRepositoryOpen(repositoryKey("https://example.org/repo", "main"), async () => main);
+    await shareRepositoryOpen(repositoryKey("https://example.org/repo", "dev"), async () => dev);
+    addCalls.length = 0;
+
+    await addZarrRasterLayer(app, {
+      url: "https://example.org/repo",
+      variable: "t",
+      icechunk: { branch: "main" },
+    });
+    await addZarrRasterLayer(app, {
+      url: "https://example.org/repo",
+      variable: "t",
+      icechunk: { branch: "dev" },
+    });
+
+    assert.equal(addCalls[0].options?.store, main);
+    assert.equal(addCalls[1].options?.store, dev);
+    assert.equal(addCalls[1].url, "https://example.org/repo#icechunk=dev");
+  });
+
+  it("keeps passing a plain store's trimmed URL to the renderer", async () => {
+    installStubModule();
+    addCalls.length = 0;
+    await addZarrRasterLayer(app, { url: "  https://example.org/plain.zarr  ", variable: "t" });
+    assert.equal(addCalls.at(-1)?.url, "https://example.org/plain.zarr");
+  });
+
+  it("reads the default branch for a null branch from an untyped plugin", async () => {
+    installStubModule();
+    const reader: ZarrKeyReader = { get: async () => undefined };
+    await shareRepositoryOpen(
+      repositoryKey("https://example.org/repo", "main"),
+      async () => reader,
+    );
+    addCalls.length = 0;
+    await addZarrRasterLayer(app, {
+      url: "https://example.org/repo",
+      variable: "t",
+      icechunk: { branch: null as unknown as string },
+    });
+    assert.equal(addCalls.at(-1)?.url, "https://example.org/repo#icechunk=main");
+    await assert.rejects(
+      addZarrRasterLayer(app, {
+        url: "https://example.org/repo",
+        variable: "t",
+        icechunk: { branch: 7 as unknown as string },
+      }),
+      /branch must be a string/,
+    );
+    await assert.rejects(
+      addZarrRasterLayer(app, {
+        url: "https://example.org/repo",
+        variable: "t",
+        icechunk: "dev" as unknown as { branch?: string },
+      }),
+      /must be an object/,
+    );
+    await assert.rejects(
+      addZarrRasterLayer(app, {
+        url: "https://example.org/repo",
+        variable: "t",
+        icechunk: "" as unknown as { branch?: string },
+      }),
+      /must be an object/,
+    );
+  });
+
+  it("does not add a repository's layer to a project opened while it was queued", async () => {
+    installStubModule();
+    const reader: ZarrKeyReader = { get: async () => undefined };
+    await shareRepositoryOpen(
+      repositoryKey("https://example.org/queued", "main"),
+      async () => reader,
+    );
+    addCalls.length = 0;
+    // The first add holds the queue while it loads; the project changes meanwhile.
+    beforeNextAdd = () => useAppStore.getState().newProject();
+    const first = addZarrRasterLayer(app, { url: "https://example.org/first.zarr", variable: "a" });
+    const second = addZarrRasterLayer(app, {
+      url: "https://example.org/queued",
+      variable: "t",
+      icechunk: {},
+    });
+    await first.catch(() => undefined);
+    await assert.rejects(second, /project changed/);
+    assert.equal(addCalls.length, 1, "only the plain add reached the renderer");
+  });
+
+  it("names the repository when it cannot be opened", async () => {
+    installStubModule();
+    await shareRepositoryOpen(repositoryKey("https://example.org/broken", "main"), async () => {
+      throw new Error("404 refs");
+    }).catch(() => undefined);
+    // The failed open was evicted, so seed a fresh failure for this add to meet.
+    void shareRepositoryOpen(repositoryKey("https://example.org/broken", "main"), () =>
+      Promise.reject(new Error("404 refs")),
+    ).catch(() => undefined);
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+      await assert.rejects(
+        addZarrRasterLayer(app, { url: "https://example.org/broken", variable: "t", icechunk: {} }),
+        /https:\/\/example\.org\/broken could not be opened/,
+      );
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  it("takes the branch from a saved layer URL and refuses a conflicting one", async () => {
+    installStubModule();
+    const dev: ZarrKeyReader = { get: async () => undefined };
+    await shareRepositoryOpen(repositoryKey("https://example.org/repo", "dev"), async () => dev);
+    addCalls.length = 0;
+    await addZarrRasterLayer(app, {
+      url: "https://example.org/repo#icechunk=dev",
+      variable: "t",
+      icechunk: {},
+    });
+    assert.equal(addCalls.at(-1)?.options?.store, dev);
+    assert.equal(addCalls.at(-1)?.url, "https://example.org/repo#icechunk=dev");
+    await assert.rejects(
+      addZarrRasterLayer(app, {
+        url: "https://example.org/repo#icechunk=dev",
+        variable: "t",
+        icechunk: { branch: "main" },
+      }),
+      /names Icechunk branch "dev"/,
+    );
+  });
+
+  it("does not add a repository's layer to a project opened while it was opening", async () => {
+    installStubModule();
+    let open!: (reader: ZarrKeyReader) => void;
+    void shareRepositoryOpen(
+      repositoryKey("https://example.org/slow", "main"),
+      () => new Promise<ZarrKeyReader>((resolve) => (open = resolve)),
+    );
+    addCalls.length = 0;
+    const adding = addZarrRasterLayer(app, {
+      url: "https://example.org/slow",
+      variable: "t",
+      icechunk: {},
+    });
+    useAppStore.getState().newProject();
+    open({ get: async () => undefined });
+    await assert.rejects(adding, /project changed/);
+    assert.equal(addCalls.length, 0);
+    assert.equal(useAppStore.getState().layers.length, 0);
+  });
+
+  it("rejects an empty branch, request headers, and a non-HTTP URL before reading", async () => {
+    installStubModule();
+    addCalls.length = 0;
+    await assert.rejects(
+      addZarrRasterLayer(app, {
+        url: "https://example.org/repo",
+        variable: "t",
+        icechunk: { branch: "  " },
+      }),
+      /branch/i,
+    );
+    await assert.rejects(
+      addZarrRasterLayer(app, {
+        url: "https://example.org/repo",
+        variable: "t",
+        icechunk: {},
+        headers: { authorization: "Bearer token" },
+      }),
+      /headers/i,
+    );
+    await assert.rejects(
+      addZarrRasterLayer(app, { url: "s3://bucket/repo", variable: "t", icechunk: {} }),
+      /HTTP/,
+    );
+    assert.equal(addCalls.length, 0);
   });
 });
 
@@ -801,7 +1202,6 @@ describe("restoreZarrLayers", () => {
       layers: [
         savedZarrLayer("saved-sst", "SST"),
         savedZarrLayer("local", "Folder", "local-zarr:cube?1"),
-        savedZarrLayer("icechunk", "Repo", "https://example.org/repo#icechunk=main"),
       ],
     });
     addCalls.length = 0;
@@ -813,7 +1213,106 @@ describe("restoreZarrLayers", () => {
       addCalls.map((call) => call.url),
       [SST_URL],
     );
-    assert.equal(useAppStore.getState().layers.length, 3);
+    assert.equal(useAppStore.getState().layers.length, 2);
+  });
+
+  it("reopens a saved Icechunk branch once with its reader and saved settings", async () => {
+    installStubModule();
+    __resetIcechunkRepositoriesForTests();
+    const url = "https://example.org/repo#icechunk=release%2F2026%20%231%2Btest";
+    const reader: ZarrKeyReader = { get: async () => undefined };
+    await shareRepositoryOpen(
+      repositoryKey("https://example.org/repo", "release/2026 #1+test"),
+      async () => reader,
+    );
+    const initial = savedZarrLayer("saved-ice", "Saved repository", url);
+    const saved = {
+      ...initial,
+      visible: false,
+      source: { ...initial.source, selector: { time: 2 } },
+    };
+    useAppStore.setState({ layers: [saved] });
+    addCalls.length = 0;
+    await Promise.all([restoreZarrLayers(app), restoreZarrLayers(app)]);
+    await restoreZarrLayers(app);
+    assert.equal(addCalls.length, 1);
+    assert.equal(addCalls[0].url, url);
+    assert.equal(addCalls[0].options?.store, reader);
+    assert.deepEqual(addCalls[0].options?.selector, { time: 2 });
+    assert.deepEqual(addCalls[0].options?.clim, [-2, 32]);
+    const restored = useAppStore.getState().layers[0];
+    assert.equal(restored.source.url, url);
+    assert.equal(restored.name, saved.name);
+    assert.equal(restored.visible, false);
+    assert.equal(restored.opacity, saved.opacity);
+    __resetIcechunkRepositoriesForTests();
+  });
+
+  it("does not publish an Icechunk restore into a replacement project with the same source", async () => {
+    installStubModule();
+    __resetIcechunkRepositoriesForTests();
+    let finish!: (reader: ZarrKeyReader) => void;
+    const opening = shareRepositoryOpen(
+      repositoryKey("https://example.org/replaced", "main"),
+      () =>
+        new Promise<ZarrKeyReader>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const url = "https://example.org/replaced#icechunk=main";
+    const layer = savedZarrLayer("same-id", "Old project", url);
+    useAppStore.setState({ layers: [layer] });
+    addCalls.length = 0;
+    const pending = restoreZarrLayers(app);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    useAppStore.getState().newProject({ layers: [{ ...layer, name: "Replacement project" }] });
+    const replacement = restoreZarrLayers(app);
+    finish({ get: async () => undefined });
+    await opening;
+    await pending;
+    await replacement;
+    assert.equal(addCalls.length, 1);
+    assert.equal(useAppStore.getState().layers[0].name, "Replacement project");
+    __resetIcechunkRepositoriesForTests();
+  });
+
+  it("preserves a failed Icechunk placeholder and permits a later retry", async () => {
+    installStubModule();
+    __resetIcechunkRepositoriesForTests();
+    let fail!: (error: Error) => void;
+    const key = repositoryKey("https://example.org/retry", "main");
+    const opening = shareRepositoryOpen(
+      key,
+      () =>
+        new Promise<ZarrKeyReader>((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    void opening.catch(() => {});
+    const layer = savedZarrLayer(
+      "retry",
+      "Keep this layer",
+      "https://example.org/retry#icechunk=main",
+    );
+    useAppStore.setState({ layers: [layer] });
+    addCalls.length = 0;
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      const pending = restoreZarrLayers(app);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      fail(new Error("Repository temporarily unavailable"));
+      await pending;
+      assert.equal(addCalls.length, 0);
+      assert.equal(useAppStore.getState().layers[0], layer);
+      await shareRepositoryOpen(key, async () => ({ get: async () => undefined }));
+      await restoreZarrLayers(app);
+      assert.equal(addCalls.length, 1);
+      assert.equal(useAppStore.getState().layers[0].name, layer.name);
+    } finally {
+      console.warn = warn;
+      __resetIcechunkRepositoriesForTests();
+    }
   });
 
   it("leaves the record in place when the store fails to load", async () => {

@@ -18,9 +18,16 @@ import {
   reportCredentialStorageError,
 } from "../lib/credential-store";
 import {
+  isSecretAssistantField,
   mergeDesktopSettingsSecrets,
   splitDesktopSettingsSecrets,
+  stripDesktopSettingsSecretsForSession,
 } from "../lib/desktop-settings-secrets";
+import {
+  reconcileIncomingDesktopSettingsSync,
+  reconcileOutgoingDesktopSettingsPersist,
+  type DesktopSettingsSyncBaselines,
+} from "../lib/desktop-settings-sync";
 import {
   DEFAULT_CUSTOM_COLOR,
   DEFAULT_THEME_SCHEME,
@@ -37,6 +44,26 @@ import {
 } from "../lib/s3-connections";
 import { ASSISTANT_PROVIDER_IDS } from "../lib/assistant/provider";
 import type { AssistantProfile } from "../lib/assistant/provider";
+import {
+  DEFAULT_TOUCH_UI_MODE,
+  isTouchUiMode,
+  TOUCH_UI_MODES,
+  type TouchUiMode,
+} from "../lib/touch-ui";
+import {
+  DEFAULT_QUICK_ANALYSIS_DEM_SETTINGS,
+  normalizeQuickAnalysisDemSettings,
+  type QuickAnalysisDemSettings,
+  type QuickAnalysisViewshedOutputFormat,
+} from "../lib/quick-analysis-dem-settings";
+
+export {
+  DEFAULT_QUICK_ANALYSIS_DEM_SETTINGS,
+  DEFAULT_TOUCH_UI_MODE,
+  TOUCH_UI_MODES,
+  type QuickAnalysisDemSettings,
+  type TouchUiMode,
+};
 
 /** Notification-granularity options, in order. Single source of truth. */
 export const UPDATE_NOTIFICATION_LEVELS: readonly UpdateNotificationLevel[] = [
@@ -135,6 +162,8 @@ export interface DesktopSettings {
   updates: UpdateSettings;
   /** Native-app project restoration policy. Browser builds ignore this setting. */
   startup: StartupSettings;
+  /** Configurable elevation-data source used by Quick Analysis tools (issue #4166). */
+  quickAnalysisDem: QuickAnalysisDemSettings;
 }
 
 export type StartupProjectMode = "default" | "last" | "specific";
@@ -161,6 +190,11 @@ export interface StartupSettings {
   layers: StartupLayers | null;
   /** Open the S3 Browser panel when the app starts (not in the read-only viewer). */
   openS3Browser: boolean;
+  /**
+   * Start the processing sidecar at launch so its Live MCP relay lets AI agents
+   * (the `live_*` MCP tools) drive the open map. Desktop only.
+   */
+  allowLiveMcp: boolean;
 }
 
 /**
@@ -231,14 +265,42 @@ export interface DesktopLayoutSettings {
    * placemarks) scannable, like the Places tree in Google Earth (#3045).
    */
   compactLayerList: boolean;
+  /** Whether the bottom-center floating `map-glass` contextual action dock is shown. */
+  floatingActionDockVisible: boolean;
+  /** Whether the translucent empty-canvas quick-start launcher is shown when no layers are loaded. */
+  emptyCanvasLauncherVisible: boolean;
   layerPanelVisible: boolean;
   showProjectInfo: boolean;
   stylePanelVisible: boolean;
   toolbarLabels: boolean;
+  /**
+   * Touch interface mode: `"auto"` enables touch sizing on coarse-pointer /
+   * mobile devices and activates the mobile shell on phones, `"touch"` forces
+   * touch UI on any device, and `"desktop"` forces classic desktop chrome.
+   */
+  touchUiMode: TouchUiMode;
 }
 
 /** Experience-level presets offered by the onboarding wizard and Settings. */
 export type ExperienceLevel = "beginner" | "intermediate" | "advanced";
+
+/** Role-focused workspace persona presets built on top of {@link UiProfileSettings}. */
+export type WorkspaceModeId =
+  | "explorer"
+  | "analyst"
+  | "cartographer"
+  | "3d-remote-sensing"
+  | "field"
+  | "developer";
+
+export const WORKSPACE_MODE_IDS: readonly WorkspaceModeId[] = [
+  "explorer",
+  "analyst",
+  "cartographer",
+  "3d-remote-sensing",
+  "field",
+  "developer",
+];
 
 export interface UiProfileSettings {
   /**
@@ -252,6 +314,8 @@ export interface UiProfileSettings {
    * (the user manually toggled an item). Only used to highlight the active preset.
    */
   level: ExperienceLevel | null;
+  /** Active role-focused workspace persona, or null when using a generic/custom profile. */
+  workspaceMode?: WorkspaceModeId | null;
   /** Whether the first-launch onboarding wizard has been completed or dismissed. */
   onboarded: boolean;
   /**
@@ -303,10 +367,13 @@ export const DEFAULT_DESKTOP_LAYOUT_SETTINGS: DesktopLayoutSettings = {
   bottomPanelsUnderMap: true,
   commentsPanelVisible: true,
   compactLayerList: false,
+  floatingActionDockVisible: true,
+  emptyCanvasLauncherVisible: true,
   layerPanelVisible: true,
   showProjectInfo: true,
   stylePanelVisible: true,
   toolbarLabels: true,
+  touchUiMode: DEFAULT_TOUCH_UI_MODE,
 };
 
 export const DEFAULT_UI_PROFILE_SETTINGS: UiProfileSettings = {
@@ -316,6 +383,7 @@ export const DEFAULT_UI_PROFILE_SETTINGS: UiProfileSettings = {
   // curated preset from the Settings dialog.
   enabled: false,
   level: null,
+  workspaceMode: null,
   onboarded: true,
   locked: false,
   hiddenDataSources: [],
@@ -339,6 +407,7 @@ export const DEFAULT_STARTUP_SETTINGS: StartupSettings = {
   layerStyles: null,
   layers: null,
   openS3Browser: false,
+  allowLiveMcp: false,
 };
 
 export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
@@ -364,6 +433,7 @@ const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   uiProfile: DEFAULT_UI_PROFILE_SETTINGS,
   updates: DEFAULT_UPDATE_SETTINGS,
   startup: DEFAULT_STARTUP_SETTINGS,
+  quickAnalysisDem: DEFAULT_QUICK_ANALYSIS_DEM_SETTINGS,
 };
 
 /** The experience-level presets, in order. Single source of truth. */
@@ -409,6 +479,7 @@ export function normalizeDesktopSettings(settings: unknown): DesktopSettings {
     uiProfile: normalizeUiProfileSettings(candidate.uiProfile),
     updates: normalizeUpdateSettings(candidate.updates),
     startup: normalizeStartupSettings(candidate.startup),
+    quickAnalysisDem: normalizeQuickAnalysisDemSettings(candidate.quickAnalysisDem),
   };
 }
 
@@ -441,6 +512,7 @@ function normalizeStartupSettings(startup: unknown): StartupSettings {
     layerStyles: normalizeStartupLayerStyles(candidate.layerStyles),
     layers: normalizeStartupLayers(candidate.layers),
     openS3Browser: candidate.openS3Browser === true,
+    allowLiveMcp: candidate.allowLiveMcp === true,
   };
 }
 
@@ -518,7 +590,27 @@ function normalizeAssistantProfiles(value: unknown, legacyEnv: unknown): Assista
         }
       }
 
-      profiles.push(foldLegacyProfileModelField({ id, name, provider, modelId, fieldValues }));
+      const configuredSecretKeys = Array.isArray(candidate.configuredSecretKeys)
+        ? [
+            ...new Set(
+              candidate.configuredSecretKeys
+                .filter((k): k is string => typeof k === "string")
+                .map((k) => k.trim())
+                .filter((k) => Boolean(k) && isSecretAssistantField(provider, k)),
+            ),
+          ].sort()
+        : [];
+
+      profiles.push(
+        foldLegacyProfileModelField({
+          id,
+          name,
+          provider,
+          modelId,
+          fieldValues,
+          ...(configuredSecretKeys.length > 0 ? { configuredSecretKeys } : {}),
+        }),
+      );
     }
   }
 
@@ -589,6 +681,11 @@ function normalizeUiProfileSettings(profile: unknown): UiProfileSettings {
       EXPERIENCE_LEVELS.includes(candidate.level as ExperienceLevel)
         ? (candidate.level as ExperienceLevel)
         : null,
+    workspaceMode:
+      typeof candidate.workspaceMode === "string" &&
+      WORKSPACE_MODE_IDS.includes(candidate.workspaceMode as WorkspaceModeId)
+        ? (candidate.workspaceMode as WorkspaceModeId)
+        : null,
     onboarded:
       typeof candidate.onboarded === "boolean"
         ? candidate.onboarded
@@ -627,6 +724,14 @@ function normalizeDesktopLayoutSettings(layout: unknown): DesktopLayoutSettings 
       typeof candidate.compactLayerList === "boolean"
         ? candidate.compactLayerList
         : DEFAULT_DESKTOP_LAYOUT_SETTINGS.compactLayerList,
+    floatingActionDockVisible:
+      typeof candidate.floatingActionDockVisible === "boolean"
+        ? candidate.floatingActionDockVisible
+        : DEFAULT_DESKTOP_LAYOUT_SETTINGS.floatingActionDockVisible,
+    emptyCanvasLauncherVisible:
+      typeof candidate.emptyCanvasLauncherVisible === "boolean"
+        ? candidate.emptyCanvasLauncherVisible
+        : DEFAULT_DESKTOP_LAYOUT_SETTINGS.emptyCanvasLauncherVisible,
     layerPanelVisible:
       typeof candidate.layerPanelVisible === "boolean"
         ? candidate.layerPanelVisible
@@ -643,6 +748,9 @@ function normalizeDesktopLayoutSettings(layout: unknown): DesktopLayoutSettings 
       typeof candidate.toolbarLabels === "boolean"
         ? candidate.toolbarLabels
         : DEFAULT_DESKTOP_LAYOUT_SETTINGS.toolbarLabels,
+    touchUiMode: isTouchUiMode(candidate.touchUiMode)
+      ? candidate.touchUiMode
+      : DEFAULT_DESKTOP_LAYOUT_SETTINGS.touchUiMode,
   };
 }
 
@@ -652,25 +760,121 @@ function loadDesktopSettings(): DesktopSettings {
   try {
     const stored = window.localStorage.getItem(DESKTOP_SETTINGS_STORAGE_KEY);
     if (!stored) return DEFAULT_DESKTOP_SETTINGS;
-    return normalizeDesktopSettings(JSON.parse(stored) as unknown);
+    const normalized = normalizeDesktopSettings(JSON.parse(stored) as unknown);
+    return credentialStorageLocation() === "session"
+      ? stripDesktopSettingsSecretsForSession(normalized)
+      : normalized;
   } catch {
     return DEFAULT_DESKTOP_SETTINGS;
   }
 }
 
+// Non-persisted baseline captured while a signed-in group deployment policy
+// overrides `desktopSettings.uiProfile`. Keeping the baseline separate ensures
+// group-policy UI profiles are never written to localStorage and signing out
+// restores the exact pre-sign-in profile without stale state.
+let persistedUiProfileBaseline: UiProfileSettings | null = null;
+
+/** True while a signed-in group deployment policy is overriding the UI profile. */
+export function isGroupPolicyUiProfileActive(): boolean {
+  return persistedUiProfileBaseline !== null;
+}
+
+/**
+ * Install an ephemeral UI profile derived from a signed-in group deployment
+ * policy, or pass null to restore the pre-sign-in baseline UI profile cleanly.
+ */
+export function applyGroupPolicyUiProfile(uiProfile: UiProfileSettings | null): void {
+  const { desktopSettings, setDesktopSettings } = useDesktopSettingsStore.getState();
+  if (uiProfile !== null) {
+    persistedUiProfileBaseline ??= desktopSettings.uiProfile;
+    setDesktopSettings({
+      ...desktopSettings,
+      uiProfile: normalizeUiProfileSettings(uiProfile),
+    });
+    return;
+  }
+  if (persistedUiProfileBaseline === null) return;
+  const restored = persistedUiProfileBaseline;
+  persistedUiProfileBaseline = null;
+  setDesktopSettings({
+    ...desktopSettings,
+    uiProfile: restored,
+  });
+}
+
 /**
  * The localStorage form of `settings`. On desktop the credentials are stripped
  * (they live in the OS credential store), except legacy values whose migration
- * failed this session.
+ * failed this session. In browser session-only mode credentials and secret-key
+ * markers are stripped so nothing secret is written to localStorage. When a
+ * group deployment policy is overriding `uiProfile`, the pre-sign-in baseline
+ * is persisted instead so no identity-scoped policy ever leaks across sessions.
  */
 export function serializeDesktopSettingsForStorage(settings: DesktopSettings): string {
-  if (credentialStorageLocation() === "browser") return JSON.stringify(settings);
-  const { publicSettings } = splitDesktopSettingsSecrets(settings);
+  const toPersist =
+    persistedUiProfileBaseline !== null
+      ? { ...settings, uiProfile: persistedUiProfileBaseline }
+      : settings;
+  const location = credentialStorageLocation();
+  if (location === "browser") return JSON.stringify(toPersist);
+  if (location === "session") {
+    return JSON.stringify(stripDesktopSettingsSecretsForSession(toPersist));
+  }
+  const { publicSettings } = splitDesktopSettingsSecrets(toPersist);
   return JSON.stringify(
     preservedLegacyCredentialSecrets
       ? mergeDesktopSettingsSecrets(publicSettings, preservedLegacyCredentialSecrets)
       : publicSettings,
   );
+}
+
+/**
+ * Rewrites `geolibre.desktopSettings` in localStorage with all credential
+ * fields stripped. Used when entering browser session-only mode or purging
+ * leftover browser credentials at startup. Returns false if localStorage
+ * rejected the cleanup write.
+ */
+export function scrubDesktopSettingsSecretsFromStorage(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const existing = window.localStorage.getItem(DESKTOP_SETTINGS_STORAGE_KEY);
+    if (existing === null) return true;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(existing);
+    } catch {
+      // Unparseable JSON could still contain plaintext credentials; remove it.
+      window.localStorage.removeItem(DESKTOP_SETTINGS_STORAGE_KEY);
+      return true;
+    }
+    const normalized = normalizeDesktopSettings(parsed);
+    window.localStorage.setItem(
+      DESKTOP_SETTINGS_STORAGE_KEY,
+      JSON.stringify(stripDesktopSettingsSecretsForSession(normalized)),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persists the current settings store to localStorage if persistence is enabled.
+ * Returns true when written or intentionally skipped (temporary policy settings),
+ * and false when localStorage rejected the write.
+ */
+export function flushDesktopSettingsToBrowserStorage(): boolean {
+  if (!shouldPersistDesktopSettings() || typeof window === "undefined") return true;
+  try {
+    window.localStorage.setItem(
+      DESKTOP_SETTINGS_STORAGE_KEY,
+      serializeDesktopSettingsForStorage(useDesktopSettingsStore.getState().desktopSettings),
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function saveDesktopSettings(settings: DesktopSettings): void {
@@ -693,6 +897,29 @@ export const useDesktopSettingsStore = create<DesktopSettingsState>((set) => ({
   setDesktopSettings: (settings) => set({ desktopSettings: normalizeDesktopSettings(settings) }),
 }));
 
+/** Update only `layout.touchUiMode` without overwriting other desktop settings. */
+export function setTouchUiMode(mode: TouchUiMode): void {
+  const { desktopSettings, setDesktopSettings } = useDesktopSettingsStore.getState();
+  setDesktopSettings({
+    ...desktopSettings,
+    layout: { ...desktopSettings.layout, touchUiMode: mode },
+  });
+}
+
+/** Update only `quickAnalysisDem.viewshedOutputFormat` without overwriting other desktop settings. */
+export function setQuickAnalysisViewshedOutputFormat(
+  format: QuickAnalysisViewshedOutputFormat,
+): void {
+  const { desktopSettings, setDesktopSettings } = useDesktopSettingsStore.getState();
+  setDesktopSettings({
+    ...desktopSettings,
+    quickAnalysisDem: {
+      ...desktopSettings.quickAnalysisDem,
+      viewshedOutputFormat: format,
+    },
+  });
+}
+
 /** Apply settings supplied by an embed URL without replacing this browser's saved preferences. */
 export function applyTemporaryDesktopSettings(settings: unknown): void {
   desktopSettingsAreTemporary = true;
@@ -711,16 +938,64 @@ export function useDesktopSettingsPersistence() {
     if (!shouldPersistDesktopSettings()) return;
     saveDesktopSettings(useDesktopSettingsStore.getState().desktopSettings);
 
-    return useDesktopSettingsStore.subscribe((state, previous) => {
-      if (state.desktopSettings !== previous.desktopSettings) {
-        saveDesktopSettings(state.desktopSettings);
+    let applyingStorageSync = false;
+    // When another window adds or rotates a keychain-backed AI profile or
+    // access-key S3 connection this window cannot hydrate after boot, withhold
+    // only those specific unreadable items from this window's in-memory list
+    // while keeping the full persisted baseline so unrelated saves and local
+    // edits merge cleanly.
+    let deferredBaselines: DesktopSettingsSyncBaselines = {
+      aiProfiles: null,
+      s3Connections: null,
+    };
+    const unsubscribe = useDesktopSettingsStore.subscribe((state, previous) => {
+      if (state.desktopSettings !== previous.desktopSettings && !applyingStorageSync) {
+        const reconciled = reconcileOutgoingDesktopSettingsPersist(
+          previous.desktopSettings,
+          state.desktopSettings,
+          deferredBaselines,
+        );
+        deferredBaselines = reconciled.baselines;
+
+        saveDesktopSettings(reconciled.toPersist);
         if (credentialStorageLocation() === "keychain" && settingsKeychainWritable) {
+          const prevSecrets = splitDesktopSettingsSecrets(previous.desktopSettings).secrets;
+          const nextSecrets = splitDesktopSettingsSecrets(state.desktopSettings).secrets;
           void queueCredentialChanges(
-            splitDesktopSettingsSecrets(previous.desktopSettings).secrets,
-            splitDesktopSettingsSecrets(state.desktopSettings).secrets,
+            prevSecrets,
+            nextSecrets,
+            reconciled.forceRewriteSecretAccounts.length > 0
+              ? new Set(reconciled.forceRewriteSecretAccounts)
+              : undefined,
           );
         }
       }
     });
+
+    // Synchronize non-secret settings changes made in another open window while
+    // preserving this window's keychain-hydrated secrets and any group policy UI override.
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== DESKTOP_SETTINGS_STORAGE_KEY) return;
+      applyingStorageSync = true;
+      try {
+        const reconciled = reconcileIncomingDesktopSettingsSync({
+          current: useDesktopSettingsStore.getState().desktopSettings,
+          incoming: loadDesktopSettings(),
+          storageLocation: credentialStorageLocation(),
+          persistedUiProfileBaseline,
+        });
+        deferredBaselines = reconciled.baselines;
+        persistedUiProfileBaseline = reconciled.nextPersistedUiProfileBaseline;
+        useDesktopSettingsStore.getState().setDesktopSettings(reconciled.merged);
+      } finally {
+        applyingStorageSync = false;
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener("storage", handleStorage);
+    };
   }, []);
 }

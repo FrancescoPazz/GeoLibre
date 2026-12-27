@@ -10,10 +10,13 @@ export type AddDataKind =
   | "wfs"
   | "wmts"
   | "ogc-features"
+  | "ogc-coverages"
   | "ogc-vector-tiles"
   | "gpx"
+  | "geopdf"
   | "landxml"
   | "indoorgml"
+  | "cityjson"
   | "georss"
   | "geoboundaries"
   | "delimited-text"
@@ -29,6 +32,8 @@ export type AddDataKind =
   | "postgres"
   | "mssql"
   | "iceberg"
+  | "warehouse"
+  | "streaming"
   | "deckgl-viz"
   | "video"
   | "cesium-ion"
@@ -41,6 +46,7 @@ export type GpxMode = FeedMode;
 export type GpxLayerKind = "waypoints" | "tracks" | "trackPoints" | "routes" | "routePoints";
 export type LandXmlMode = FeedMode;
 export type IndoorGmlMode = FeedMode;
+export type CityJsonMode = FeedMode;
 export type GeoRssMode = FeedMode;
 export type DelimitedTextMode = FeedMode;
 export type DelimitedTextDelimiter = "comma" | "tab" | "semicolon" | "pipe" | "custom";

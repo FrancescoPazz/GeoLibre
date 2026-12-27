@@ -27,6 +27,7 @@ const saved = {
   serverUrl: "https://demo.getgeolens.com",
   mapKey: MAP_KEY,
   layerKeys: { "layer-1": DATASET_KEY },
+  uncheckedLayers: ["layer-2"],
 };
 
 afterEach(() => setGeoLensProjectState(undefined));
@@ -106,6 +107,19 @@ describe("GeoLens plugin project state", () => {
 describe("layer key mapping", () => {
   const base = { serverUrl: saved.serverUrl, mapKey: MAP_KEY };
 
+  it("keeps every left-out layer and drops malformed ids", () => {
+    const ids = [...Array.from({ length: 600 }, (_, i) => `layer-${i}`), "x".repeat(300)];
+    const restored = normalizeGeoLensProjectState({
+      ...saved,
+      uncheckedLayers: [...ids, "layer-0", "", 7, null, {}],
+    });
+    assert.deepEqual(restored.uncheckedLayers, ids);
+    for (const bad of ["layer-1", { 0: "layer-1" }, 3, null, []]) {
+      const state = normalizeGeoLensProjectState({ ...saved, uncheckedLayers: bad });
+      assert.ok(!("uncheckedLayers" in state));
+    }
+  });
+
   it("keeps a layer id named __proto__ as data", () => {
     const layerKeys = JSON.parse(`{"__proto__": "${DATASET_KEY}", "layer-1": "${DATASET_KEY}"}`);
     const state = normalizeGeoLensProjectState({ ...base, layerKeys });
@@ -135,13 +149,14 @@ describe("layer key mapping", () => {
 
 describe("Python mirror of the publishable sub-keys", () => {
   it("lists the same sub-keys as the TypeScript entry and the state module", () => {
-    const source = readFileSync(
-      new URL("../python/src/geolibre/project.py", import.meta.url),
-      "utf8",
-    );
-    const match = /"maplibre-gl-geolens": \(([^)]*)\)/.exec(source);
-    assert.ok(match, "the Python entry is missing");
-    const python = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const constants = JSON.parse(
+      readFileSync(
+        new URL("../python/src/geolibre/project-constants.json", import.meta.url),
+        "utf8",
+      ),
+    ) as { PUBLISHABLE_PLUGIN_SETTINGS?: Record<string, string[]> };
+    const python = constants.PUBLISHABLE_PLUGIN_SETTINGS?.[GEOLENS_PLUGIN_ID];
+    assert.ok(Array.isArray(python), "the Python project-constants.json entry is missing");
     assert.deepEqual(python, [...GEOLENS_PROJECT_STATE_KEYS]);
     assert.deepEqual(PUBLISHABLE_PLUGIN_SETTINGS[GEOLENS_PLUGIN_ID], python);
   });

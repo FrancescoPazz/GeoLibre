@@ -5,6 +5,7 @@ import {
   Clock,
   Database,
   Download,
+  ExternalLink,
   File,
   Folder,
   FolderOpen,
@@ -70,6 +71,8 @@ interface BrowserTreeNodeProps {
   onImportLibrary: () => void;
   /** Export the Layer Library as a JSON bundle (the My Data section's ⬇). */
   onExportLibrary: () => void;
+  /** Open a recent project in a separate workspace window (desktop). */
+  onOpenProjectInNewWindow?: (projectPath: string) => void;
 }
 
 /** The leading icon for a node, chosen by kind (and expanded state for groups). */
@@ -182,6 +185,7 @@ export function BrowserTreeNode({
   onForgetPostgresConnection,
   onImportLibrary,
   onExportLibrary,
+  onOpenProjectInNewWindow,
 }: BrowserTreeNodeProps) {
   const { t } = useTranslation();
   // When this row was last activated by a click, so only the repeat clicks of
@@ -253,6 +257,7 @@ export function BrowserTreeNode({
           <button
             type="button"
             disabled={isDisabled}
+            title={node.description ? `${node.label} — ${node.description}` : undefined}
             className={cn(
               "flex min-w-0 flex-1 items-center gap-1.5 rounded px-2 py-1 text-start text-sm",
               "hover:bg-accent hover:text-accent-foreground",
@@ -298,7 +303,14 @@ export function BrowserTreeNode({
             ) : (
               <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             )}
-            <span className="truncate">{node.label}</span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{node.label}</span>
+              {node.description ? (
+                <span className="block truncate text-[11px] font-normal text-muted-foreground">
+                  {node.description}
+                </span>
+              ) : null}
+            </span>
             {node.deployment || node.builtin ? (
               <span className="ms-1 shrink-0 rounded border px-1 text-[10px] uppercase leading-tight text-muted-foreground">
                 {node.deployment ? t("browser.configBadge") : t("browser.builtinBadge")}
@@ -316,6 +328,23 @@ export function BrowserTreeNode({
             ) : null}
           </button>
         )}
+        {node.kind === "recent-project" && node.projectPath && onOpenProjectInNewWindow
+          ? (() => {
+              const projectPath = node.projectPath;
+              return (
+                <button
+                  type="button"
+                  className="me-1 shrink-0 rounded p-1 text-muted-foreground opacity-0 hover:bg-accent hover:text-accent-foreground focus:opacity-100 group-hover:opacity-100"
+                  title={t("toolbar.item.openInNewWindow", { name: node.label })}
+                  aria-label={t("toolbar.item.openInNewWindow", { name: node.label })}
+                  tabIndex={node.id === activeRowId ? 0 : -1}
+                  onClick={() => onOpenProjectInNewWindow(projectPath)}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </button>
+              );
+            })()
+          : null}
         {node.renamable && !isRenaming ? (
           <button
             type="button"
@@ -471,6 +500,7 @@ export function BrowserTreeNode({
                 onForgetPostgresConnection={onForgetPostgresConnection}
                 onImportLibrary={onImportLibrary}
                 onExportLibrary={onExportLibrary}
+                onOpenProjectInNewWindow={onOpenProjectInNewWindow}
               />
             ))}
           </ul>

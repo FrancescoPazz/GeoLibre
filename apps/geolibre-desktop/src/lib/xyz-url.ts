@@ -1,8 +1,21 @@
-import { resolveTileAddress, type GeoLibreLayer, type GeoLibreProject } from "@geolibre/core";
+import {
+  describeWmsTileFailure,
+  isPermanentWmsException,
+  looksLikeImageBytes,
+  resolveTileAddress,
+  type GeoLibreLayer,
+  type GeoLibreProject,
+} from "@geolibre/core";
 import { invoke } from "@tauri-apps/api/core";
+import i18next from "i18next";
 import { addProtocol, type RequestParameters } from "maplibre-gl";
 import { fetchUrlBytes, resolveUrlRedirect } from "./native-http";
-import { isHttpWmsUrl, nativeWmsTileUrl, WMS_TILE_PROTOCOL } from "./native-wms-url";
+import {
+  isHttpWmsUrl,
+  nativeWmsTileUrl,
+  parseNativeWmsTileUrl,
+  WMS_TILE_PROTOCOL,
+} from "./native-wms-url";
 import { geographicTileToMercator, geographicWmsRequest } from "./wms-geographic";
 import { projectedTileToMercator, projectedWmsRequest } from "./wms-projected";
 import { sanitizeAttributionHtml } from "./sanitize-html";
@@ -37,6 +50,8 @@ export function normalizeTileUrlTemplate(url: string): string {
   return url
     .replace(/%7B-y%7D/gi, "{-y}")
     .replace(/\{-y\}/gi, "{-y}")
+    .replace(/%7Bquadkey%7D/gi, "{quadkey}")
+    .replace(/\{quadkey\}/gi, "{quadkey}")
     .replace(/%7B([xyz])%7D/gi, (_, placeholder: string) => {
       return `{${placeholder.toLowerCase()}}`;
     })
@@ -45,19 +60,42 @@ export function normalizeTileUrlTemplate(url: string): string {
     });
 }
 
+/**
+ * Whether a URL is a tile template the XYZ form can draw: `{z}`, `{x}` and
+ * `{y}` (or `{-y}` for a TMS row), or a Bing-style `{quadkey}`, which MapLibre,
+ * Mapbox, the Cesium globe and the ArcGIS view all fill in.
+ *
+ * @param url - A URL already passed through {@link normalizeTileUrlTemplate}.
+ * @returns Whether the URL is a tile template rather than a link to resolve.
+ */
 export function hasXyzTilePlaceholders(url: string): boolean {
   return (
-    url.includes("{z}") && url.includes("{x}") && (url.includes("{y}") || url.includes("{-y}"))
+    url.includes("{quadkey}") ||
+    (url.includes("{z}") && url.includes("{x}") && (url.includes("{y}") || url.includes("{-y}")))
   );
+}
+
+/**
+ * Throws for a template that names `{quadkey}` more than once. MapLibre, the
+ * Cesium globe and the ArcGIS view fill in every one, but Mapbox fills in only
+ * the first, and a layer can move to Mapbox at any time.
+ *
+ * @param tiles - Templates already passed through {@link normalizeTileUrlTemplate}.
+ */
+function assertQuadkeyOnce(tiles: readonly string[]): void {
+  if (tiles.some((tile) => tile.split("{quadkey}").length > 2)) {
+    throw new Error(i18next.t("addData.xyz.errorQuadkeyOnce"));
+  }
 }
 
 export function createXyzTileUrlTemplate(url: string): ResolvedXyzTileUrl {
   const originalUrl = normalizeTileUrlTemplate(url.trim());
   if (!hasXyzTilePlaceholders(originalUrl)) {
-    throw new Error("Enter an XYZ tile URL template with {z}, {x}, and {y} or {-y} placeholders.");
+    throw new Error(i18next.t("addData.xyz.errorTemplatePlaceholders"));
   }
   // {-y} is a row flip, validated here and applied when the layer is drawn.
   resolveTileAddress([originalUrl]);
+  assertQuadkeyOnce([originalUrl]);
 
   return {
     originalUrl,
@@ -88,21 +126,54 @@ export function registerXyzTileProtocol(): void {
   addProtocol(XYZ_TILE_PROTOCOL, async (request, abortController) =>
     fetchNativeTile(parseXyzTileRequest(request), abortController.signal),
   );
-  addProtocol(WMS_TILE_PROTOCOL, async (request, abortController) =>
-    fetchNativeWmsTile(parseWmsTileRequest(request), abortController.signal),
-  );
+  addProtocol(WMS_TILE_PROTOCOL, async (request, abortController) => {
+    const parsed = parseWmsTileRequest(request);
+    return fetchNativeWmsTile(parsed.url, abortController.signal, parsed.nativeCrs);
+  });
+  void import("@geolibre/map")
+    .then(({ setWmtsTileFetcher }) => {
+      setWmtsTileFetcher(async (url, signal) => {
+        signal.throwIfAborted();
+        try {
+          // Use the tile-specific native fetch path to avoid recording every
+          // routine missing tile (HTTP 404/204) in the diagnostics history.
+          const { data } = await fetchNativeTile(url, signal);
+          signal.throwIfAborted();
+          return data.byteLength === 0 ? null : data;
+        } catch (error) {
+          if (signal.aborted || isAbortError(error)) throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          // Match explicit HTTP status codes reported by guarded_http rather
+          // than bare numbers that could appear inside a tile URL path.
+          if (/\bHTTP\s+(404|204)\b/i.test(message) || /\bstatus\s+(404|204)\b/i.test(message)) {
+            return null;
+          }
+          throw error;
+        }
+      });
+    })
+    .catch((error) => {
+      console.warn("[GeoLibre] Failed to register native WMTS tile fetcher", error);
+    });
   protocolRegistered = true;
 }
 
 async function fetchNativeWmsTile(
   url: string,
   signal: AbortSignal,
+  nativeCrs = false,
 ): Promise<{ data: ArrayBuffer }> {
+  // When the map is drawn in a custom CRS (`adaptBboxTemplateToCrs`), MapLibre
+  // already expanded `{bbox}` in that target CRS (e.g. EPSG:2056 metres).
+  // Fetch the tile directly rather than re-projecting it as Web Mercator.
+  if (nativeCrs) {
+    return fetchNativeWmsBytes(url, signal);
+  }
   // A WMS without EPSG:3857 is stored with a geographic SRS/CRS: fetch the
   // tile's lon/lat extent in that CRS and redraw it into Web Mercator.
   const geographic = geographicWmsRequest(url);
   if (geographic) {
-    const { data } = await fetchNativeTile(geographic.url, signal);
+    const { data } = await fetchNativeWmsBytes(geographic.url, signal);
     return { data: await geographicTileToMercator(data, geographic) };
   }
   // A projected CRS (UTM, a national grid) is requested over an extent that
@@ -112,12 +183,51 @@ async function fetchNativeWmsTile(
   // converted (an unknown EPSG code, a degenerate BBOX) is sent as is, so the
   // server's own exception reaches the diagnostics panel instead of a
   // client-side guess.
-  if (!projected) return fetchNativeTile(url, signal);
-  const { data } = await fetchNativeTile(projected.url, signal);
+  if (!projected) return fetchNativeWmsBytes(url, signal);
+  const { data } = await fetchNativeWmsBytes(projected.url, signal);
   return { data: await projectedTileToMercator(data, projected) };
 }
 
-async function fetchNativeTile(url: string, signal: AbortSignal): Promise<{ data: ArrayBuffer }> {
+/**
+ * Fetches one WMS tile natively, retrying once with `Cache-Control: no-cache`
+ * when a 200 OK response is not a raster image (for example, a reverse proxy
+ * serving a cached MapServer `ServiceExceptionReport` under `image/png`).
+ */
+export async function fetchNativeWmsBytes(
+  url: string,
+  signal: AbortSignal,
+  fetchBytes: (
+    targetUrl: string,
+    abortSignal: AbortSignal,
+    options?: { noCache?: boolean },
+  ) => Promise<{ data: ArrayBuffer }> = fetchNativeTile,
+): Promise<{ data: ArrayBuffer }> {
+  const first = await fetchBytes(url, signal);
+  if (first.data.byteLength === 0 || looksLikeImageBytes(first.data)) {
+    return first;
+  }
+  if (isPermanentWmsException(first.data) || signal.aborted) {
+    throw new Error(describeWmsTileFailure(first.data));
+  }
+  let retry: { data: ArrayBuffer };
+  try {
+    retry = await fetchBytes(url, signal, { noCache: true });
+  } catch (retryError) {
+    if (signal.aborted || isAbortError(retryError)) throw retryError;
+    const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+    throw new Error(`${describeWmsTileFailure(first.data)} (retry failed: ${retryMessage})`);
+  }
+  if (retry.data.byteLength === 0 || looksLikeImageBytes(retry.data)) {
+    return retry;
+  }
+  throw new Error(describeWmsTileFailure(retry.data));
+}
+
+async function fetchNativeTile(
+  url: string,
+  signal: AbortSignal,
+  options?: { noCache?: boolean },
+): Promise<{ data: ArrayBuffer }> {
   // This handler runs once per tile, so — unlike the one-shot native calls
   // routed through native-http — it deliberately calls `invoke` directly and
   // is NOT recorded in diagnostics: a fast pan over a tile server's coverage
@@ -125,10 +235,14 @@ async function fetchNativeTile(url: string, signal: AbortSignal): Promise<{ data
   // per tile and evict more relevant entries from the 500-record ring buffer.
   // A transient 5xx or 429 is retried: MapLibre would not ask for the tile
   // again until the view changes.
+  const payload = options?.noCache ? { url, noCache: true } : { url };
   const bytes = await fetchTileWithRetry(
-    () => invoke<number[] | Uint8Array>("fetch_url_bytes", { url }),
+    () => invoke<ArrayBuffer | Uint8Array | number[]>("fetch_url_bytes", payload),
     { signal },
   );
+  if (bytes instanceof ArrayBuffer) {
+    return { data: bytes };
+  }
   const array = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   return { data: array.slice().buffer };
 }
@@ -249,12 +363,8 @@ function parseXyzTileRequest(request: RequestParameters): string {
     .replace(/\{y\}/g, parts[2]);
 }
 
-function parseWmsTileRequest(request: RequestParameters): string {
-  const url = new URL(request.url).searchParams.get("url");
-  if (!url || !isHttpWmsUrl(url)) {
-    throw new Error("Invalid WMS tile URL.");
-  }
-  return url;
+function parseWmsTileRequest(request: RequestParameters): { url: string; nativeCrs: boolean } {
+  return parseNativeWmsTileUrl(request.url);
 }
 
 function isHttpUrl(url: string): boolean {
@@ -275,7 +385,7 @@ async function resolveShortXyzUrl(url: string, signal?: AbortSignal): Promise<Re
   // extent. Read the document first so desktop CORS fallback keeps TileJSON.
   const bytes = await fetchUrlBytes(url, { context: "XYZ TileJSON" });
   signal?.throwIfAborted();
-  const text = new TextDecoder().decode(new Uint8Array(bytes)).trim();
+  const text = new TextDecoder().decode(bytes).trim();
   if (text.startsWith("{") || text.startsWith("[") || text.startsWith('"') || isHttpUrl(text)) {
     // `fetch_url_bytes` follows redirects internally but returns only bytes, so
     // the document URL is unknowable here and `url` stands in for it. A TileJSON
@@ -364,7 +474,7 @@ export function parseXyzTileJson(value: unknown): XyzTileJsonSource {
     if (typeof tile !== "string") throw new Error("Invalid TileJSON tile URL.");
     const url = normalizeTileUrlTemplate(tile.trim());
     if (!isHttpUrl(url) || !hasXyzTilePlaceholders(url)) {
-      throw new Error("TileJSON tile URLs must use HTTP(S) and contain {z}, {x}, and {y} or {-y}.");
+      throw new Error(i18next.t("addData.xyz.errorTileJsonTileUrl"));
     }
     // Check syntax as well as the protocol prefix.
     try {
@@ -378,6 +488,7 @@ export function parseXyzTileJson(value: unknown): XyzTileJsonSource {
   // The stored tiles and scheme stay as written. "tms" and {-y} are two flips
   // and cancel to an XYZ row when the layer is drawn.
   resolveTileAddress(tiles, record.scheme === "tms" ? "tms" : "xyz");
+  assertQuadkeyOnce(tiles);
   const source: XyzTileJsonSource = { tiles };
   const bounds = record.bounds;
   if (

@@ -15,10 +15,12 @@ import {
   useAppStore,
   documentLocale,
   resolveLabelNumberLocale,
+  runQuietly,
 } from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
 import type { PropertyValueSpecification } from "maplibre-gl";
 import type { VectorLayerInfo, VectorLayerOptions, VectorLayerStyle } from "maplibre-gl-vector";
+import { getGeometryEditTargetLayerId } from "../geo-editor-state";
 import { stacAssetAccessFromLayer, STAC_ASSET_ACCESS_METADATA_KEY } from "./stac-signing";
 
 export const VECTOR_SOURCE_KIND = "maplibre-gl-vector";
@@ -276,9 +278,9 @@ const declinedAdoptions = new Map<string, string>();
  *
  * A layer stays with the control when it is tiled, streamed, over
  * {@link VECTOR_ADOPTION_MAX_FEATURES}, carries KML icons, or its data cannot
- * be read back. The swap does not join the undo history, since it changes who
- * draws the layer rather than the layer itself, and it leaves the dirty flag
- * alone, since a restore adopts too.
+ * be read back. The swap is no undo step of its own, since it changes who draws
+ * the layer rather than the layer itself, and undoing an earlier edit does not
+ * take it back. It leaves the dirty flag alone, since a restore adopts too.
  *
  * @param control - The vector control holding the layers.
  * @param options - `skip` excludes ids whose load is still in flight, so a
@@ -287,7 +289,10 @@ const declinedAdoptions = new Map<string, string>();
  */
 export async function adoptVectorControlLayers(
   control: VectorAdoptionControl,
-  options: { skip?: (id: string) => boolean } = {},
+  options: {
+    skip?: (id: string) => boolean;
+    canAdopt?: (layer: GeoLibreLayer) => boolean;
+  } = {},
 ): Promise<string[]> {
   const candidates = control
     .getLayers()
@@ -317,6 +322,17 @@ export async function adoptVectorControlLayers(
         }
         const layer = findAdoptionTarget(info.id);
         if (!layer) return;
+        // Always evaluate the caller's guard before checking local edits so any
+        // one-shot replay guard is consumed even when local edits short-circuit.
+        const adoptionAllowed = options.canAdopt?.(layer) !== false;
+        if (hasAdoptionBlockingEdits(layer) || !adoptionAllowed) {
+          if (isAdoptedVectorLayer(layer)) {
+            runWithVectorStoreSyncSuspended(() => {
+              control.removeLayer(info.id);
+            });
+          }
+          return;
+        }
         runQuietly(() => {
           runWithVectorStoreSyncSuspended(() => {
             // Drop the control's copy first: if its cleanup throws, the record
@@ -339,6 +355,19 @@ export async function adoptVectorControlLayers(
     }),
   );
   return adopted;
+}
+
+/**
+ * True when an adopted vector layer currently has local or in-progress edits
+ * that a replayed adoption must not overwrite.
+ */
+function hasAdoptionBlockingEdits(layer: GeoLibreLayer): boolean {
+  if (!isAdoptedVectorLayer(layer)) return false;
+  return (
+    layer.metadata.geometryEdited === true ||
+    getGeometryEditTargetLayerId() === layer.id ||
+    Boolean(useAppStore.getState().ui.attributeTableDrafts[layer.id])
+  );
 }
 
 /**
@@ -367,23 +396,6 @@ function isAdoptableCollection(value: FeatureCollection | null): value is Featur
   }
   if (value.features.length > VECTOR_ADOPTION_MAX_FEATURES) return false;
   return !value.features.some((feature) => feature?.properties?.[KML_ICON_PROPERTY] != null);
-}
-
-/**
- * Runs a store write with the undo history paused and the dirty flag kept.
- *
- * @param callback - The store write.
- */
-function runQuietly(callback: () => void): void {
-  const history = useAppStore.temporal.getState();
-  const wasDirty = useAppStore.getState().isDirty;
-  history.pause();
-  try {
-    callback();
-  } finally {
-    history.resume();
-  }
-  if (!wasDirty) useAppStore.setState({ isDirty: false });
 }
 
 /**
@@ -569,6 +581,9 @@ export function syncVectorLayersToStore(
         existing.metadata.vectorSource !== metadata.vectorSource;
       if (!sourceChanged && existing.metadata.geometryEdited === true) {
         metadata = { ...metadata, geometryEdited: true };
+      }
+      if (!sourceChanged && existing.metadata.crsTransform !== undefined) {
+        metadata = { ...metadata, crsTransform: existing.metadata.crsTransform };
       }
 
       if (

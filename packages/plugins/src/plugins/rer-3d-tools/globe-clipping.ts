@@ -1,6 +1,11 @@
 import type { BoundingSphere, Cartesian3 } from "@cesium/core";
 import type { Cesium3DTileset, Scene } from "@cesium/engine";
-import { cesiumIonAssetId, useAppStore, type GeoLibreLayer } from "@geolibre/core";
+import {
+  cesiumIonAssetId,
+  materializeLayerGeoJson,
+  useAppStore,
+  type GeoLibreLayer,
+} from "@geolibre/core";
 import type { CesiumSceneHandle } from "@geolibre/map";
 import type { Feature, Geometry, Position } from "geojson";
 import type { GeoLibreAppAPI } from "../../types";
@@ -199,7 +204,9 @@ function sphereForLayer(layer: GeoLibreLayer): BoundingSphere | null {
     return tileset.boundingSphere;
   }
   if (layer.type === "geojson") {
-    const features = hostApp?.getLayerFeatures?.(layer.id) ?? layer.geojson?.features ?? [];
+    // The host API does not see a large layer's features, which stay out of the store.
+    const features =
+      materializeLayerGeoJson(layer)?.features ?? hostApp?.getLayerFeatures?.(layer.id) ?? [];
     return featuresBoundingSphere(C, features as Feature<Geometry | null>[]);
   }
   return null;

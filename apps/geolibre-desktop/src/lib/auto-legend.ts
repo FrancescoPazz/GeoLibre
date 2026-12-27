@@ -16,8 +16,10 @@
 import {
   effectiveVectorRules,
   heatmapRampColors,
+  interpolateRampColors,
   isHexColor,
   proportionalSizeRange,
+  renderBivariateLegendSvg,
   styleValue,
   type GeoLibreLayer,
   type LayerStyle,
@@ -72,6 +74,10 @@ export interface AutoLegendRow {
   marker?: LegendMarker;
   /** Circle radius or line width in px for proportional-size rows. */
   size?: number;
+  /** Opacity of the row's symbol, when it differs from the entry's. */
+  opacity?: number;
+  /** Set on rows for the geometry generator's shapes, which some exports do not draw. */
+  generated?: true;
   /** Hidden by a user override; the panel dims it in edit mode. */
   hidden: boolean;
 }
@@ -108,6 +114,8 @@ export interface AutoLegendEntry {
   classification?: AutoLegendClassification;
   rows: AutoLegendRow[];
   gradient: AutoLegendGradient | null;
+  /** Rendered 2D bivariate SVG legend markup when the layer uses bivariate choropleth styling. */
+  bivariateLegendSvg?: string;
   /** Compound opacity applied to this entry's swatches. */
   opacity: number;
   /** Entry comes from {@link LegendConfig.customEntries}. */
@@ -137,6 +145,8 @@ export interface AutoLegendOptions {
   resolveColormapColors?: (name: string) => readonly string[] | null;
   /** Localized names for derived centroid / polygon legend rows. */
   geometryGeneratorLabels?: Partial<GeometryGeneratorLegendLabels>;
+  /** Cap applied by the active renderer (e.g. ArcGIS's 99 px marker limit). */
+  maxArrowLength?: number;
 }
 
 /** Prefix for standalone custom-section ids (not tied to a layer). */
@@ -160,6 +170,32 @@ export function formatLegendNumber(value: number, locale?: string): string {
   if (abs >= 10_000) return `${(value / 1_000).toLocaleString(locale, one)}K`;
   if (Number.isInteger(value)) return value.toLocaleString(locale);
   return value.toLocaleString(locale, { maximumFractionDigits: 2 });
+}
+
+/**
+ * Labels for the two ends of a range, with more digits where both would read the
+ * same: precipitation from 0 to 0.002 as "0" and "0.002", not "0" and "0". As
+ * the MCP app's legend does it.
+ */
+function formatDistinctLegendPair(
+  [low, high]: readonly [number, number],
+  locale?: string,
+): [string, string] {
+  const zero = (0).toLocaleString(locale);
+  const negZero = (-0).toLocaleString(locale);
+  const sameLabel = (a: string, b: string) =>
+    (a === negZero ? zero : a) === (b === negZero ? zero : b);
+  const compact: [string, string] = [
+    formatLegendNumber(low, locale),
+    formatLegendNumber(high, locale),
+  ];
+  if (low === high || !sameLabel(compact[0], compact[1])) return compact;
+  for (const maximumFractionDigits of [0, 2, 4, 6]) {
+    const lowFull = low.toLocaleString(locale, { maximumFractionDigits });
+    const highFull = high.toLocaleString(locale, { maximumFractionDigits });
+    if (!sameLabel(lowFull, highFull)) return [lowFull, highFull];
+  }
+  return [String(low), String(high)];
 }
 
 /**
@@ -190,6 +226,8 @@ interface RawRow {
   shape: LayerSwatchShape;
   marker?: LegendMarker;
   size?: number;
+  opacity?: number;
+  generated?: true;
   caption?: string;
 }
 
@@ -296,6 +334,7 @@ function expressionProperty(expression: unknown): string | undefined {
 
 type ExpressionParts = {
   rows: RawRow[];
+  supplementalRows?: RawRow[];
   gradient: AutoLegendGradient | null;
   fieldLabel?: string;
 };
@@ -565,6 +604,23 @@ function sampleColors(anchors: readonly string[], count: number): string[] {
   return out;
 }
 
+/**
+ * Layer types whose pixels come pre-rendered from a tile or map server, so
+ * they have no value scale for the legend to show.
+ */
+const SERVER_RENDERED_RASTER_TYPES = new Set<GeoLibreLayer["type"]>([
+  "wms",
+  "wmts",
+  "xyz",
+  "arcgis",
+  "mbtiles",
+]);
+
+/** Whether a `metadata.rasterState` value is a usable record. */
+function isRasterStateRecord(raw: unknown): raw is Record<string, unknown> {
+  return Boolean(raw) && typeof raw === "object" && !Array.isArray(raw);
+}
+
 /** Reads `metadata.rasterState` fields the legend needs, defensively. */
 function readRasterRenderState(layer: GeoLibreLayer): {
   mode: "single" | "rgb" | "index";
@@ -572,12 +628,7 @@ function readRasterRenderState(layer: GeoLibreLayer): {
   reversed: boolean;
   rescale: [number, number] | null;
 } {
-  const raw =
-    layer.metadata.rasterState &&
-    typeof layer.metadata.rasterState === "object" &&
-    !Array.isArray(layer.metadata.rasterState)
-      ? (layer.metadata.rasterState as Record<string, unknown>)
-      : {};
+  const raw = isRasterStateRecord(layer.metadata.rasterState) ? layer.metadata.rasterState : {};
   const first = Array.isArray(raw.rescale) ? raw.rescale[0] : null;
   const rescale =
     Array.isArray(first) &&
@@ -594,14 +645,61 @@ function readRasterRenderState(layer: GeoLibreLayer): {
   };
 }
 
+/** The colors and range a Zarr layer is drawn with, which it keeps on its source. */
+function readZarrColors({ colormap, clim }: GeoLibreLayer["source"]): {
+  anchors: readonly string[];
+  range: [number, number] | null;
+} {
+  const colors = Array.isArray(colormap)
+    ? colormap.filter((color) => typeof color === "string" && color.trim().length > 0)
+    : typeof colormap === "string" && colormap.trim()
+      ? interpolateRampColors(colormap.trim(), GRADIENT_SAMPLES)
+      : [];
+  const known =
+    Array.isArray(clim) && clim.length === 2 && clim.every(Number.isFinite) && clim[1] > clim[0];
+  return {
+    anchors: colors.length > 0 ? colors : GRAYSCALE,
+    range: known ? [clim[0], clim[1]] : null,
+  };
+}
+
+/** A gradient bar of a ramp, labelled with the range it spans when that is known. */
+function rampGradient(
+  anchors: readonly string[],
+  range: readonly [number, number] | null,
+  locale: string | undefined,
+  preserveShort = false,
+): AutoLegendGradient {
+  const [minLabel, maxLabel] = range ? formatDistinctLegendPair(range, locale) : [null, null];
+  const colors =
+    preserveShort && anchors.length >= 2 && anchors.length < GRADIENT_SAMPLES
+      ? [...anchors]
+      : sampleColors(anchors, GRADIENT_SAMPLES);
+  return { colors, minLabel, maxLabel };
+}
+
 /** Raster entry parts: RAT / classified class rows, or a continuous gradient. */
 function rasterParts(
   layer: GeoLibreLayer,
   locale: string | undefined,
   resolve: (name: string) => readonly string[] | null,
 ): { rows: RawRow[]; gradient: AutoLegendGradient | null; fieldLabel?: string } {
-  const state = readRasterRenderState(layer);
   const symbology = savedRasterSymbology(layer);
+  // Tile and map-service imagery (WMS, WMTS, XYZ tiles, imagery basemaps) is
+  // drawn by its server, so a value ramp would be meaningless for it: a plain
+  // heading row, unless the raster control's state or symbology was saved on it.
+  if (
+    SERVER_RENDERED_RASTER_TYPES.has(layer.type) &&
+    !isRasterStateRecord(layer.metadata.rasterState) &&
+    !symbology
+  ) {
+    return { rows: [], gradient: null };
+  }
+  if (layer.type === "zarr") {
+    const { anchors, range } = readZarrColors(layer.source);
+    return { rows: [], gradient: rampGradient(anchors, range, locale, true) };
+  }
+  const state = readRasterRenderState(layer);
 
   if (symbology?.classified) {
     // Class labels: prefer the Raster Attribute Table's names (land-cover
@@ -644,14 +742,7 @@ function rasterParts(
   if ((state.mode === "single" && state.colormap !== "palette") || state.mode === "index") {
     const anchors = rasterRampColors(symbology, state.colormap, state.reversed, resolve);
     const rescale = state.rescale ?? (state.mode === "index" ? [-1, 1] : null);
-    return {
-      rows: [],
-      gradient: {
-        colors: sampleColors(anchors, GRADIENT_SAMPLES),
-        minLabel: rescale ? formatLegendNumber(rescale[0], locale) : null,
-        maxLabel: rescale ? formatLegendNumber(rescale[1], locale) : null,
-      },
-    };
+    return { rows: [], gradient: rampGradient(anchors, rescale, locale) };
   }
 
   return { rows: [], gradient: null };
@@ -663,8 +754,10 @@ function vectorParts(
   shape: LayerSwatchShape,
   locale: string | undefined,
   geometryGeneratorLabels: Partial<GeometryGeneratorLegendLabels> | undefined,
+  maxArrowLength?: number,
 ): {
   rows: RawRow[];
+  supplementalRows?: RawRow[];
   gradient: AutoLegendGradient | null;
   headerSwatch: { color: string; marker?: LegendMarker } | null;
   fieldLabel?: string;
@@ -681,12 +774,19 @@ function vectorParts(
   const generated = geometryGeneratorLegendParts(layer, {
     labels: geometryGeneratorLabels,
     formatValue: (value) => formatLegendNumber(value, locale),
+    locale,
+    maxArrowLength,
   });
+  // The fill's opacity does not apply to arrows on the map either.
+  const arrows = styleValue(style, "geometryGenerator") === "arrow";
   const generatorRows: RawRow[] = generated
     ? generated.swatches.map((swatch, index) => ({
         label: generated.fieldLabel ? (swatch.label ?? "") : generated.label,
         color: swatch.color,
         shape: generated.shape,
+        generated: true,
+        ...(swatch.marker ? { marker: swatch.marker } : {}),
+        ...(arrows ? { opacity: entryOpacity(layer, false) } : {}),
         ...(swatch.size !== undefined ? { size: swatch.size } : {}),
         ...(index === 0 && generated.fieldLabel
           ? { caption: `${generated.label} · ${generated.fieldLabel}` }
@@ -781,22 +881,23 @@ function vectorParts(
   if (mode === "expression") {
     const parts = expressionLegendParts(styleValue(style, "vectorStyleExpression"), shape, locale);
     if (parts) {
+      const supplementalRows: RawRow[] = [
+        ...(sizeRange
+          ? proportionalSizeRows(
+              sizeRange,
+              sizeRampColor(parts.rows, style),
+              shape,
+              locale,
+              sizeRange.property === parts.fieldLabel ? undefined : sizeRange.property,
+              sizeMarker,
+            )
+          : []),
+        ...diagrams,
+        ...generatorRows,
+      ];
       return {
-        rows: [
-          ...parts.rows,
-          ...(sizeRange
-            ? proportionalSizeRows(
-                sizeRange,
-                sizeRampColor(parts.rows, style),
-                shape,
-                locale,
-                sizeRange.property === parts.fieldLabel ? undefined : sizeRange.property,
-                sizeMarker,
-              )
-            : []),
-          ...diagrams,
-          ...generatorRows,
-        ],
+        rows: [...parts.rows, ...supplementalRows],
+        supplementalRows,
         gradient: parts.gradient,
         headerSwatch: null,
         fieldLabel: parts.fieldLabel,
@@ -821,8 +922,10 @@ function vectorParts(
     ? { color: marker.color, marker: marker.marker }
     : { color: styleValue(style, "fillColor") || NEUTRAL };
   const fieldLabel = sizeRange ? sizeRange.property : undefined;
+  const supplementalRows = [...sizeRows, ...diagrams, ...generatorRows];
   return {
-    rows: [...sizeRows, ...diagrams, ...generatorRows],
+    rows: supplementalRows,
+    supplementalRows,
     gradient: null,
     headerSwatch,
     fieldLabel,
@@ -842,10 +945,10 @@ function customRows(entry: LegendCustomEntry): RawRow[] {
   }));
 }
 
-/** Compound swatch opacity for a layer (layer opacity × fill opacity). */
-function entryOpacity(layer: GeoLibreLayer): number {
+/** Compound swatch opacity for a layer (layer opacity × fill opacity, for symbols with a fill). */
+function entryOpacity(layer: GeoLibreLayer, hasFill = isVectorStyledLayer(layer)): number {
   const layerOpacity = typeof layer.opacity === "number" ? layer.opacity : 1;
-  const fillOpacity = isVectorStyledLayer(layer) ? styleValue(layer.style, "fillOpacity") : 1;
+  const fillOpacity = hasFill ? styleValue(layer.style, "fillOpacity") : 1;
   const compound = layerOpacity * (typeof fillOpacity === "number" ? fillOpacity : 1);
   return Math.min(1, Math.max(0.15, compound));
 }
@@ -898,6 +1001,7 @@ export function buildAutoLegend(
     let headerSwatch: { color: string; marker?: LegendMarker } | null = null;
     let fieldLabel: string | undefined;
     let classification: AutoLegendClassification | undefined;
+    let bivariateLegendSvg: string | undefined;
     let defaultName = layer.name;
 
     if (custom) {
@@ -909,12 +1013,72 @@ export function buildAutoLegend(
       gradient = parts.gradient;
       fieldLabel = parts.fieldLabel;
     } else {
-      const parts = vectorParts(layer, shape, locale, options.geometryGeneratorLabels);
-      rows = parts.rows;
-      gradient = parts.gradient;
-      headerSwatch = parts.headerSwatch;
-      fieldLabel = parts.fieldLabel;
-      classification = parts.classification;
+      const rawBiv = layer.metadata?.bivariateChoropleth as
+        | {
+            matrix?: unknown;
+            xLabel?: unknown;
+            yLabel?: unknown;
+            xField?: unknown;
+            yField?: unknown;
+            expression?: unknown;
+          }
+        | undefined;
+      const validMatrix =
+        rawBiv &&
+        Array.isArray(rawBiv.matrix) &&
+        (rawBiv.matrix.length === 3 || rawBiv.matrix.length === 4) &&
+        rawBiv.matrix.every(
+          (row): row is readonly string[] =>
+            Array.isArray(row) &&
+            row.length === (rawBiv.matrix as unknown[]).length &&
+            row.every((cell) => typeof cell === "string" && cell.trim().length > 0),
+        )
+          ? (rawBiv.matrix as readonly (readonly string[])[])
+          : null;
+      const currentExpr = styleValue(layer.style, "vectorStyleExpression");
+      const expressionMatches =
+        !rawBiv || typeof rawBiv.expression !== "string" || rawBiv.expression === currentExpr;
+      const isHeatmap =
+        shape === "circle" && styleValue(layer.style, "pointRenderer") === "heatmap";
+      const parts = vectorParts(
+        layer,
+        shape,
+        locale,
+        options.geometryGeneratorLabels,
+        options.maxArrowLength,
+      );
+      if (
+        !isHeatmap &&
+        styleValue(layer.style, "vectorStyleMode") === "expression" &&
+        validMatrix &&
+        expressionMatches
+      ) {
+        // Replace only color-class rows with the bivariate matrix while keeping
+        // all proportional-size, diagram, and geometry-generator rows intact.
+        rows = parts.supplementalRows ?? [];
+        gradient = null;
+        headerSwatch = null;
+        const xLabel =
+          (typeof rawBiv?.xLabel === "string" && rawBiv.xLabel) ||
+          (typeof rawBiv?.xField === "string" && rawBiv.xField) ||
+          "X";
+        const yLabel =
+          (typeof rawBiv?.yLabel === "string" && rawBiv.yLabel) ||
+          (typeof rawBiv?.yField === "string" && rawBiv.yField) ||
+          "Y";
+        fieldLabel = `${xLabel} × ${yLabel}`;
+        bivariateLegendSvg = renderBivariateLegendSvg(validMatrix, {
+          xLabel,
+          yLabel,
+          cellSize: validMatrix.length >= 4 ? 18 : 22,
+        });
+      } else {
+        rows = parts.rows;
+        gradient = parts.gradient;
+        headerSwatch = parts.headerSwatch;
+        fieldLabel = parts.fieldLabel;
+        classification = parts.classification;
+      }
     }
 
     entries.push(
@@ -924,6 +1088,7 @@ export function buildAutoLegend(
         standalone: false,
         opacity: custom ? 1 : entryOpacity(layer),
         classification,
+        bivariateLegendSvg,
       }),
     );
   }
@@ -969,6 +1134,7 @@ function finishEntry(
     standalone: boolean;
     opacity: number;
     classification?: AutoLegendClassification;
+    bivariateLegendSvg?: string;
   },
 ): AutoLegendEntry {
   const { config } = context;
@@ -981,6 +1147,7 @@ function finishEntry(
     headerSwatch,
     ...(fieldLabel ? { fieldLabel } : {}),
     ...(context.classification ? { classification: context.classification } : {}),
+    ...(context.bivariateLegendSvg ? { bivariateLegendSvg: context.bivariateLegendSvg } : {}),
     rows: rows.map((row, index) => {
       const key = legendRowKey(id, index);
       const override = config.overrides[key];
@@ -993,6 +1160,8 @@ function finishEntry(
         shape: row.shape,
         ...(row.marker ? { marker: row.marker } : {}),
         ...(row.size !== undefined ? { size: row.size } : {}),
+        ...(row.opacity !== undefined ? { opacity: row.opacity } : {}),
+        ...(row.generated ? { generated: true } : {}),
         hidden: Boolean(override?.hidden),
       };
     }),
@@ -1073,6 +1242,7 @@ export function serializeLegend(entries: AutoLegendEntry[], title: string): stri
               },
             }
           : {}),
+        ...(entry.bivariateLegendSvg ? { bivariateLegendSvg: entry.bivariateLegendSvg } : {}),
       })),
   };
   return JSON.stringify(payload, null, 2);

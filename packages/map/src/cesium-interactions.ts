@@ -7,6 +7,8 @@ import {
   isPopupHoverEnabled,
   resolvePopupMaxWidth,
   useAppStore,
+  type GeoLibreLayer,
+  type PopupRank,
 } from "@geolibre/core";
 import type { Cartesian2 } from "@cesium/core";
 import type { CesiumWidget } from "@cesium/engine";
@@ -15,9 +17,30 @@ import type { CesiumEngine } from "./cesium-engine";
 import {
   createHoverTooltipElement,
   createIdentifyPopupElement,
+  DEFAULT_POPUP_RANK_LABELS,
+  rankPopupHits,
   resolveIdentifyPopupFooter,
   type IdentifyPopupExtras,
+  type PopupRankLabels,
 } from "./feature-popup";
+import {
+  isPixelIdentifyLayer,
+  pixelIdentifyProperties,
+  timeSliderBridge,
+} from "./identify-sources";
+import type { IdentifiedFeature } from "./map-engine";
+
+/**
+ * A globe hit as the GeoJSON feature popup expressions read.
+ *
+ * @param hit - A feature the globe picked.
+ * @returns The feature, or `null` when the hit carries no geometry.
+ */
+function hitFeature(hit: IdentifiedFeature): Feature | null {
+  return hit.geometry
+    ? { type: "Feature", properties: hit.properties, geometry: hit.geometry }
+    : null;
+}
 
 /** Globe input uses the same popup field, expression and sanitization path as 2D. */
 export function installCesiumInteractions(
@@ -25,6 +48,7 @@ export function installCesiumInteractions(
   viewer: CesiumWidget,
   engine: CesiumEngine,
   closeLabel: () => string = () => "Close",
+  rankLabels: () => PopupRankLabels = () => DEFAULT_POPUP_RANK_LABELS,
   popupExtras: () => IdentifyPopupExtras | undefined = () => undefined,
 ): () => void {
   const handler = new C.ScreenSpaceEventHandler(viewer.canvas);
@@ -36,6 +60,7 @@ export function installCesiumInteractions(
   let hover: HTMLElement | null = null;
   // Layer the hover tooltip shows, so hiding it clears the tooltip too.
   let hoverLayerId: string | null = null;
+  let pixelAbort: AbortController | null = null;
   let pending: Cartesian2 | null = null;
   // Where the cursor last rested over the canvas. Outlives `pending`, which a
   // camera move clears, so the readout can be restored once the move settles.
@@ -63,6 +88,8 @@ export function installCesiumInteractions(
     hoverLayerId = null;
   };
   const clearPopup = () => {
+    pixelAbort?.abort();
+    pixelAbort = null;
     popupResizeObserver?.disconnect();
     popupResizeObserver = null;
     popup?.remove();
@@ -167,7 +194,7 @@ export function installCesiumInteractions(
       hover?.remove();
       hover = null;
       hoverLayerId = null;
-      if (!point || moving || state.identifyLayerId || !state.hoverTooltipsEnabled) return;
+      if (!point || moving || !state.hoverTooltipsEnabled) return;
       if (!state.layers.some((layer) => isPopupHoverEnabled(layer.popup))) return;
       for (const hit of engine.identifyAtScreen(point)) {
         const layer = state.layers.find((item) => item.id === hit.layerId);
@@ -208,6 +235,7 @@ export function installCesiumInteractions(
     // Several layers can answer one click on the globe, so the box takes the
     // widest width any of them asked for.
     let widest: number | undefined;
+    const shown: { hit: IdentifiedFeature; layer: GeoLibreLayer }[] = [];
     for (const hit of hits) {
       const layer = state.layers.find((item) => item.id === hit.layerId);
       if (!layer || !isPopupClickEnabled(layer.popup)) continue;
@@ -216,10 +244,31 @@ export function installCesiumInteractions(
         !identifyAllIncludes(layer.id, state.identifyLayerIds)
       )
         continue;
+      shown.push({ hit, layer });
+      if (target !== IDENTIFY_ALL_LAYERS_ID) break;
+    }
+    // Read the camera only for a click that opens a popup.
+    const zoom = shown.length > 0 ? engine.readView().zoom : 0;
+    // Identify-all can list many features of one layer: rank each layer's
+    // features in one pass over it rather than one pass per feature.
+    const standings = new Map<IdentifiedFeature, Map<string, PopupRank>>();
+    const byLayer = new Map<GeoLibreLayer, IdentifiedFeature[]>();
+    for (const { hit, layer } of shown) {
+      const group = byLayer.get(layer);
+      if (group) group.push(hit);
+      else byLayer.set(layer, [hit]);
+    }
+    for (const [layer, group] of byLayer) {
+      const ranked = rankPopupHits(
+        group.map((hit) => ({ properties: hit.properties, feature: hitFeature(hit) })),
+        layer,
+        zoom,
+      );
+      ranked?.forEach((standing, index) => standings.set(group[index], standing));
+    }
+    for (const { hit, layer } of shown) {
       const configured = resolvePopupMaxWidth(layer.popup);
-      const feature: Feature | null = hit.geometry
-        ? { type: "Feature", properties: hit.properties, geometry: hit.geometry }
-        : null;
+      const feature = hitFeature(hit);
       if (configured !== undefined) widest = Math.max(widest ?? configured, configured);
       popupLayerIds.push(layer.id);
       content.append(
@@ -227,7 +276,8 @@ export function installCesiumInteractions(
           popup: layer.popup,
           fieldVisibility: layer.fieldVisibility,
           feature,
-          zoom: engine.readView().zoom,
+          zoom,
+          rank: { layer, labels: rankLabels(), standings: standings.get(hit) },
           footer: resolveIdentifyPopupFooter(
             popupExtras(),
             location,
@@ -242,10 +292,86 @@ export function installCesiumInteractions(
         state.selectLayer(layer.id);
         state.selectFeature(hit.featureId);
       }
-      if (target !== IDENTIFY_ALL_LAYERS_ID) break;
     }
-    if (content.childElementCount) popup = place(content, event.position, false, widest);
-    else state.selectFeature(null);
+    const pos = { x: event.position.x, y: event.position.y } as Cartesian2;
+    if (content.childElementCount) {
+      popup = place(content, pos, false, widest);
+    } else {
+      state.selectFeature(null);
+    }
+    const shouldQueryPixels = target === IDENTIFY_ALL_LAYERS_ID || content.childElementCount === 0;
+    if (!shouldQueryPixels) return;
+    const identifyPixelAt = timeSliderBridge()?.identifyPixelAt;
+    if (!pointer || !identifyPixelAt) return;
+    const candidates =
+      target === IDENTIFY_ALL_LAYERS_ID
+        ? [...state.layers]
+            .reverse()
+            .filter(
+              (l) =>
+                effectiveLayerRenderState(l, state.layerGroups).visible &&
+                isPopupClickEnabled(l.popup) &&
+                identifyAllIncludes(l.id, state.identifyLayerIds) &&
+                isPixelIdentifyLayer(l),
+            )
+        : state.layers.filter(
+            (l) => l.id === target && isPopupClickEnabled(l.popup) && isPixelIdentifyLayer(l),
+          );
+    if (!candidates.length) return;
+    const controller = new AbortController();
+    pixelAbort = controller;
+    void Promise.all(
+      candidates.map((pixelLayer) =>
+        identifyPixelAt(pixelLayer.id, pointer.coordinates, { signal: controller.signal })
+          .then((result) => (result ? { layer: pixelLayer, result } : null))
+          .catch((error) => {
+            if (!controller.signal.aborted) {
+              console.warn("[GeoLibre] Cesium pixel identify failed:", error);
+            }
+            return null;
+          }),
+      ),
+    ).then((settled) => {
+      if (controller.signal.aborted) return;
+      if (pixelAbort === controller) pixelAbort = null;
+      const latest = useAppStore.getState();
+      const pixelHits = settled.filter(
+        (
+          item,
+        ): item is {
+          layer: (typeof candidates)[number];
+          result: NonNullable<Awaited<ReturnType<typeof identifyPixelAt>>>;
+        } => {
+          if (item === null) return false;
+          const liveLayer = latest.layers.find((l) => l.id === item.layer.id);
+          return (
+            liveLayer !== undefined &&
+            !layerHidden(latest, liveLayer.id) &&
+            isPopupClickEnabled(liveLayer.popup) &&
+            (target !== IDENTIFY_ALL_LAYERS_ID ||
+              identifyAllIncludes(liveLayer.id, latest.identifyLayerIds))
+          );
+        },
+      );
+      if (!pixelHits.length) return;
+      for (const { layer: pixelLayer, result } of pixelHits) {
+        const liveLayer = latest.layers.find((l) => l.id === pixelLayer.id) ?? pixelLayer;
+        const configured = resolvePopupMaxWidth(liveLayer.popup);
+        if (configured !== undefined) widest = Math.max(widest ?? configured, configured);
+        popupLayerIds.push(liveLayer.id);
+        content.append(
+          createIdentifyPopupElement(liveLayer.name, pixelIdentifyProperties(result), undefined, {
+            popup: liveLayer.popup,
+            fieldVisibility: liveLayer.fieldVisibility,
+            zoom: engine.readView().zoom,
+          }),
+        );
+      }
+      popupResizeObserver?.disconnect();
+      popupResizeObserver = null;
+      popup?.remove();
+      popup = place(content, pos, false, widest);
+    });
   }, C.ScreenSpaceEventType.LEFT_CLICK);
   // Highlight only: CesiumCanvas owns the zoom-to-selection fit, including
   // suppressing it when an Identify restore reselects a feature.
@@ -286,9 +412,9 @@ export function installCesiumInteractions(
         state.identifyLayerId !== IDENTIFY_ALL_LAYERS_ID &&
         !state.layers.some((layer) => layer.id === state.identifyLayerId))
     ) {
-      clearHover();
       clearPopup();
-    } else if (
+    }
+    if (
       hoverLayerId &&
       (state.layers !== prev.layers || state.layerGroups !== prev.layerGroups) &&
       layerHidden(state, hoverLayerId)

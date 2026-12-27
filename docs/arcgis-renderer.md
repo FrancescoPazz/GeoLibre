@@ -87,7 +87,10 @@ override draws Esri World Imagery instead.
   features: the **inverted fill** as a world mask with the polygons cut out
   (clamped to the Web Mercator latitude limit, as on Mapbox), the **geometry
   generator** (centroids, bounding boxes, convex hulls, buffers) in its own
-  fill, stroke and proportional circle size, and **line decorations** as a CIM
+  fill, stroke and proportional circle size, or its value arrows as picture
+  markers (capped at 99 px to stay within the SDK's 200 px marker size limit
+  while keeping lengths proportional; a scene turns arrows with a bearing once
+  its camera settles, and does not lay them flat when tilted), and **line decorations** as a CIM
   marker line that repeats the shape at the style's spacing and turns arrows
   to follow the line (a flat `MapView` only; the SDK draws no CIM line symbols
   in a scene). **Label de-duplication** labels the aggregated points from a
@@ -201,10 +204,12 @@ override draws Esri World Imagery instead.
 - **USGS NLDI** and **Reverse Geocode**, whose popups are placed through the
   control map's `project()` (`map-popup.ts` in the plugins package) in place of
   MapLibre's `Popup`, which needs a MapLibre map.
+- **Timelapse**, drawn from its store layer, which carries the active year's
+  tile template; recording to video needs a MapLibre or Mapbox map.
 - **Controls** menu entries and plugins whose plugin needs a MapLibre, Mapbox
   or Cesium map (Atmospheric Effects, Sun, Route Animation, Flight Simulator,
-  Directions, the Geo Editor, Annotations, Swipe, Street View,
-  Timelapse and others) are greyed out with the reason while ArcGIS is the
+  Directions, the Geo Editor, Annotations, Swipe, Street View
+  and others) are greyed out with the reason while ArcGIS is the
   primary renderer.
 - If the SDK cannot be loaded from the CDN, the map's banner offers **Retry**,
   which reloads the page: the browser keeps a failed module import for the life
@@ -361,7 +366,8 @@ source; enable only the layers needed for the current view.
 **Add Data → Zarr** loads numeric Zarr v2/v3 variables through native tiled
 imagery. The reader supports regularly spaced, one-dimensional spatial axes,
 ascending or descending latitude, 0–360° longitude, CF scale/offset and fill
-values, and integer selectors for other dimensions. The Time Slider uses the
+values, and index selectors for other dimensions
+(`{ selected: 0, type: "index" }` or a bare integer). The Time Slider uses the
 same selector path. Projected grids require a CRS or proj4 definition through
 the import API. Curvilinear coordinates and automatic multiscale selection are
 not supported; a pyramid level can be selected by its variable path. The plugin
@@ -454,7 +460,8 @@ experimental alignment and depth limitations described above.
 `tests/arcgis-renderer.test.ts` covers the project format, settings and loader
 boundaries. None of them touch the network. `e2e/arcgis-renderer.spec.ts` is
 the opt-in browser check against Esri's real CDN: set `ARCGIS_API_KEY` for
-the full suite, or `ARCGIS_E2E=1` for keyless coordinate and H3 search coverage.
+the full suite, or `ARCGIS_E2E=1` for what needs no key: coordinate and H3
+search, and the extent that a project reports when it opens.
 With `ARCGIS_E2E=1`, `e2e/arcgis-offline.spec.ts` also verifies a fresh keyless
 boot under the production Tauri CSP, cached SDK/inline-data startup with the
 browser offline, and a visible error when the CDN is unavailable on first use.

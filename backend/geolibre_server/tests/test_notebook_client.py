@@ -9,9 +9,13 @@ it used and whether it warned.
 
 from __future__ import annotations
 
+import ast
 import io
 import json
+import math
+import os
 import urllib.error
+from pathlib import Path
 
 import pytest
 
@@ -124,6 +128,7 @@ def test_add_raster_sends_base64_and_display_options(relay, displays):
             "data": "SUkqAA==",
             "options": {"colormap": "magma", "rescaleMin": 0.0, "rescaleMax": 45.0},
         },
+        "timeoutSeconds": 120.0,
     }
 
 
@@ -255,6 +260,93 @@ def test_is_connected_without_a_relay_follows_the_kernel_kind(monkeypatch):
 # -- payloads ----------------------------------------------------------------
 
 
+def test_fit_bounds_unwraps_antimeridian_crossings(relay, displays):
+    host = notebook_client.HostMap()
+
+    host.fit_bounds([170, -10, -170, 10])
+    # Compare endpoints directly: float64 addition rounds this just above 180.
+    host.fit_bounds([180, 0, -179.99999999999997, 1])
+
+    messages = [json.loads(call.data) for call in relay.calls]
+    assert [message["params"]["bounds"] for message in messages] == [
+        [170.0, -10.0, 190.0, 10.0],
+        [180.0, 0.0, 180.00000000000003, 1.0],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("bounds", "message"),
+    [
+        ([0, 1, 2], "contain"),
+        ([float("nan"), 0, 1, 1], "finite numbers"),
+        ([0, 0, float("inf"), 1], "finite numbers"),
+        ([0, 10, 1, 0], "south <= north"),
+        ([190, -10, -170, 10], "antimeridian"),
+        ([170, -10, -181, 10], "antimeridian"),
+        ([180, -10, -180, 10], "antimeridian"),
+    ],
+)
+def test_fit_bounds_rejects_invalid_bounds_before_sending(bounds, message, relay, displays):
+    with pytest.raises(ValueError, match=message):
+        notebook_client.HostMap().fit_bounds(bounds)
+
+    assert relay.calls == []
+
+
+_MAP_VIEW = Path(__file__).resolve().parents[3] / "python" / "src" / "geolibre" / "_map_view.py"
+
+
+def _package_validate_bounds():
+    """Load the ``geolibre`` package's ``validate_bounds`` without importing the package.
+
+    Returns:
+        The ``validate_bounds`` function compiled from ``_map_view.py``'s source.
+    """
+    if not _MAP_VIEW.is_file():
+        # CI always checks out python/, so a missing file there is a real error.
+        if os.environ.get("CI"):
+            pytest.fail(f"{_MAP_VIEW} is missing, so bounds parity is unverified")
+        pytest.skip("python/src/geolibre is not in this checkout")
+    tree = ast.parse(_MAP_VIEW.read_text(encoding="utf-8"))
+    func = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "validate_bounds"
+    )
+    module = ast.Module(body=[func], type_ignores=[])
+    namespace: dict[str, object] = {"math": math}
+    exec(compile(module, str(_MAP_VIEW), "exec"), namespace)  # noqa: S102 - repo source
+    return namespace["validate_bounds"]
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        [0, 0, 1, 1],
+        [170, -10, -170, 10],
+        [180, 0, -179.99999999999997, 1],
+        [-180, -90, 180, 90],
+        [0, 1, 2],
+        [float("nan"), 0, 1, 1],
+        [0, 10, 1, 0],
+        [190, -10, -170, 10],
+        [170, -10, -181, 10],
+        [180, -10, -180, 10],
+    ],
+)
+def test_validate_bounds_matches_the_python_package(bounds):
+    """The standalone copy must agree with ``geolibre._map_view.validate_bounds``."""
+    package_validate = _package_validate_bounds()
+
+    def outcome(validate):
+        try:
+            return validate(bounds)
+        except ValueError as exc:
+            return ("ValueError", str(exc))
+
+    assert outcome(notebook_client._validate_bounds) == outcome(package_validate)
+
+
 def test_add_geojson_wraps_a_bare_geometry(relay, displays):
     layer_id = notebook_client.HostMap().add_geojson(
         {"type": "Point", "coordinates": [1, 2]}, name="Pin"
@@ -355,6 +447,8 @@ def test_add_geojson_does_not_resend_after_a_result_timeout(relay, displays):
 
     assert layer_id is None
     assert displays == []
+    assert len(relay.calls) == 1
+    assert json.loads(relay.calls[0].data)["timeoutSeconds"] == 60.0
     # The warning must blame the caller's line, not notebook_client's internals,
     # so it points at the user's cell and repeats per cell.
     assert caught[0].filename == __file__
@@ -445,3 +539,55 @@ def test_read_back_reports_an_unreachable_relay_as_such(relay):
 
     with pytest.raises(RuntimeError, match="could not be reached"):
         notebook_client.HostMap().list_layers()
+
+
+def test_notebook_budgets_match_relay():
+    """Standalone kernels and both relay hosts use the same command budgets."""
+    from geolibre_server import relay_protocol
+
+    assert (
+        notebook_client._METHOD_RESULT_TIMEOUT_SECONDS
+        == relay_protocol.METHOD_RESULT_TIMEOUT_SECONDS
+    )
+    assert notebook_client._RELAY_TIMEOUT_SECONDS == relay_protocol.DEFAULT_RESULT_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "listLayers",
+        "getLayerFeatures",
+        "toImage",
+        "toLightweightHtml",
+        "addGeoJsonLayer",
+        "addRasterBytes",
+        "runAlgorithm",
+        "runModelBuilder",
+    ],
+)
+def test_correlated_request_socket_outlasts_result_budget(monkeypatch, method):
+    """Long-running commands receive their full budget before the socket expires.
+
+    Args:
+        monkeypatch: The pytest patch fixture.
+        method: A read-back or long-running scripting command.
+    """
+    waits = []
+
+    def respond(request, timeout):
+        """Record the command budget and simulate a successful response.
+
+        Args:
+            request: The outgoing relay request.
+            timeout: The socket deadline in seconds.
+
+        Returns:
+            A valid relay response carrying the command result.
+        """
+        waits.append((json.loads(request.data)["timeoutSeconds"], timeout))
+        return FakeResponse(b'{"delivered":1,"ok":true,"value":"result"}')
+
+    monkeypatch.setattr(notebook_client.urllib.request, "urlopen", respond)
+    assert notebook_client._request_from_relay("http://127.0.0.1/relay", method) == "result"
+    expected = notebook_client._METHOD_RESULT_TIMEOUT_SECONDS.get(method, 5.0)
+    assert waits == [(expected, expected + 1)]

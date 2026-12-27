@@ -16,7 +16,7 @@ import {
   type MicrozonationFilters,
   type MicrozonationProjects,
   type MicrozonationRecord,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/microzonation";
 import { Button } from "@geolibre/ui";
 import { Activity, ExternalLink, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
@@ -476,7 +476,9 @@ function MicrozonationCard({
                               <th className={th} onClick={() => sortBy("endDate")}>
                                 {t("toolbar.microzonation.docEnd")}
                               </th>
-                              <th className={th} />
+                              <th className={th}>
+                                <span className="sr-only">{t("toolbar.microzonation.download")}</span>
+                              </th>
                             </tr>
                           </thead>
                           <tbody>

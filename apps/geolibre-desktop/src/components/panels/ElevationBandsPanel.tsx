@@ -11,7 +11,7 @@ import {
   subscribeElevationBands,
   updateElevationBand,
   type ElevationBandsState,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/rer-3d-tools";
 import { Button, Slider } from "@geolibre/ui";
 import { Eraser, Mountain, Plus, Trash2, TriangleAlert, X } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useState, useSyncExternalStore } from "react";

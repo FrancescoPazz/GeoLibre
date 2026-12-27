@@ -16,6 +16,7 @@
 //   - classic NetCDF-3 (`CDF\x01`)   -> netcdfjs (pure JS)
 
 import type { NetCDFReader } from "netcdfjs";
+import { LocalizedError } from "../localized-error";
 import type { KerchunkRefs } from "./kerchunk-reference-store";
 
 // h5wasm's structural types, kept minimal so this module does not need the
@@ -69,6 +70,10 @@ interface Nc3Variable {
   attributes: Array<{ name: string; value: unknown }>;
   /** netcdfjs type tag: byte/char/short/int/float/double. */
   type: string;
+  /** Byte offset of the variable's values, or of its first record's. */
+  offset: number;
+  /** Whether the variable runs over the unlimited (record) dimension. */
+  record: boolean;
 }
 
 /** HDF5 datatype classes we can render (numeric grids only). */
@@ -215,7 +220,11 @@ export interface LocalNetcdfImage {
   pixels: Uint8ClampedArray<ArrayBuffer>;
   /** Geographic extent `[west, south, east, north]`. */
   bounds: [number, number, number, number];
-  /** Image-source corners in MapLibre order: NW, NE, SE, SW. */
+  /**
+   * Image-source corners in MapLibre order: NW, NE, SE, SW. Their latitudes stop
+   * at Web Mercator's limit, and the rows between them are evenly spaced in
+   * Mercator y.
+   */
   coordinates: [number, number][];
 }
 
@@ -875,32 +884,82 @@ class Hdf5NetcdfFile implements LocalNetcdfFile {
 }
 
 /**
- * A local classic NetCDF-3 file backed by netcdfjs (pure JS).
+ * A local classic NetCDF-3 file. netcdfjs (pure JS) parses its header, and
+ * `readValues` copies the values out.
  */
 class Netcdf3File implements LocalNetcdfFile {
   /**
    * Decoded variables, kept so repeated plane and profile reads decode once.
-   * netcdfjs has no hyperslab read, so every read otherwise decodes and copies
-   * the whole variable again — which the identify path would pay on each click.
+   * {@link readValues} decodes a whole variable, so every read would otherwise
+   * decode all of it again — which the identify path would pay on each click.
    */
   private readonly decoded = new Map<string, TypedArrayLike>();
 
-  private constructor(private readonly reader: NetCDFReader) {}
+  /**
+   * @param reader The parsed file.
+   * @param bytes The file's bytes, which `reader` reads from too.
+   */
+  private constructor(
+    private readonly reader: NetCDFReader,
+    private readonly bytes: Uint8Array,
+  ) {}
 
   /** The whole variable as a typed array, decoded at most once. */
   private fullVariable(v: Nc3Variable, info: (typeof NC3_DTYPES)[string]): TypedArrayLike {
     let cached = this.decoded.get(v.name);
     if (!cached) {
-      cached = info.make(this.reader.getDataVariable(v.name) as number[]);
+      cached = this.readValues(v, info);
       this.decoded.set(v.name, cached);
     }
     return cached;
   }
 
+  /**
+   * Decode a whole variable into one flat array, in C order.
+   *
+   * The values are copied out of the file rather than read with netcdfjs. As of
+   * 4.0.0 that fills a plain array first, which takes several times the variable's
+   * size and fails past 2^27 values in V8, and for a byte variable it builds an
+   * array per value. It also returns a variable over the unlimited dimension as an
+   * array per record, and reads the bytes that pad byte or short data to a multiple
+   * of 4 as extra values. So this copies exactly the values the shape calls for: a
+   * run per record, or a single run for a variable without records.
+   */
+  private readValues(v: Nc3Variable, info: (typeof NC3_DTYPES)[string]): TypedArrayLike {
+    const shape = this.shape(v);
+    const runs = v.record ? shape[0] : 1;
+    const runLength = shape.slice(v.record ? 1 : 0).reduce((count, size) => count * size, 1);
+    const values = makeLike(info.make([]), runs * runLength);
+    const width = values.BYTES_PER_ELEMENT;
+    const size = runLength * width;
+    // A record holds one padded run of every variable over the dimension, and
+    // netcdfjs adds those up as the step to the next. But the format leaves the
+    // padding out when there is only one such variable.
+    const sharers = this.variables().filter((other) => other.record).length;
+    const step = sharers > 1 ? this.reader.recordDimension.recordStep : size;
+    if (step === undefined) throw new Error("netcdfjs did not report the size of a record.");
+    const out = new Uint8Array(values.buffer);
+    for (let run = 0; run < runs; run++) {
+      const start = this.bytes.byteOffset + v.offset + run * step;
+      out.set(new Uint8Array(this.bytes.buffer, start, size), run * size);
+    }
+    // The file is big-endian, while typed arrays are little-endian wherever the app
+    // runs (NC3_DTYPES relies on that too). So reverse the bytes of each value.
+    for (let at = 0; width > 1 && at < out.length; at += width) {
+      for (let low = at, high = at + width - 1; low < high; low++, high--) {
+        const byte = out[low];
+        out[low] = out[high];
+        out[high] = byte;
+      }
+    }
+    return values;
+  }
+
   static async open(buffer: ArrayBuffer): Promise<Netcdf3File> {
     const { NetCDFReader } = await import("netcdfjs");
     try {
-      return new Netcdf3File(new NetCDFReader(new Uint8Array(buffer)));
+      const bytes = new Uint8Array(buffer);
+      return new Netcdf3File(new NetCDFReader(bytes), bytes);
     } catch (err) {
       throw new Error(
         `Could not read the file as NetCDF-3. (${
@@ -1072,7 +1131,7 @@ class Netcdf3File implements LocalNetcdfFile {
     const row = clampIndex(options.row, ny);
     const column = clampIndex(options.column, nx);
 
-    // netcdfjs has no hyperslab read, so index the whole variable in JS.
+    // The variable is decoded whole, so index it in JS.
     const full = this.fullVariable(v, info);
     const size = shape[axisPosition];
     const raw = info.make(new Array(size).fill(0));
@@ -1131,7 +1190,7 @@ class Netcdf3File implements LocalNetcdfFile {
   ): TypedArrayLike {
     const ny = shape[shape.length - 2];
     const nx = shape[shape.length - 1];
-    // netcdfjs reads the whole variable; slice the selected 2-D plane in JS.
+    // The variable is decoded whole; slice the selected 2-D plane in JS.
     const full = this.fullVariable(v, info);
     let lead = 0; // C-order flattening of the leading (non-spatial) indices
     for (let i = 0; i < shape.length - 2; i++) {
@@ -1143,7 +1202,11 @@ class Netcdf3File implements LocalNetcdfFile {
     // already decoded whole), so the window is a pure crop-and-decimate of the
     // plane, applied here so both backends return the same shape.
     if (view.row === 0 && view.column === 0 && view.rows === ny && view.columns === nx) {
-      return decimatePlane(plane, view);
+      // A copy rather than the view itself, so the caller owns the buffer as it
+      // does an HDF5 read: the remote reader's worker transfers a grid's buffers
+      // to the page, and transferring this view's would detach the decoded
+      // variable cached above, leaving every later read of it empty.
+      return view.step === 1 ? plane.slice() : decimatePlane(plane, view);
     }
     const cropped = makeLike(plane, view.rows * view.columns);
     for (let y = 0; y < view.rows; y++) {
@@ -1165,7 +1228,7 @@ class Netcdf3File implements LocalNetcdfFile {
     if (shape.length !== 1 || shape[0] !== size) return null;
     const info = NC3_DTYPES[v.type];
     if (!info) return null;
-    const raw = info.make(this.reader.getDataVariable(v.name) as number[]);
+    const raw = this.readValues(v, info);
     const scale = nc3NumericAttr(v, "scale_factor");
     const offset = nc3NumericAttr(v, "add_offset");
     const scaled =
@@ -1195,7 +1258,7 @@ class Netcdf3File implements LocalNetcdfFile {
       ) {
         continue;
       }
-      const raw = info.make(this.reader.getDataVariable(v.name) as number[]);
+      const raw = this.readValues(v, info);
       const accepted = acceptCoordinate(
         raw,
         info.dtype,
@@ -1231,11 +1294,28 @@ export async function openLocalNetcdf(buffer: ArrayBuffer): Promise<LocalNetcdfF
 }
 
 /**
- * Open a **remote** HDF5/NetCDF-4 file over HTTP without downloading it, reading
- * only the byte ranges the caller actually touches.
+ * How many leading bytes a remote file is first fetched for: enough to tell a
+ * classic NetCDF-3 file (`CDF` and its version byte) from anything else.
+ */
+const SIGNATURE_LENGTH = 4;
+
+/**
+ * The largest remote classic NetCDF-3 file {@link openRemoteNetcdf} downloads.
  *
- * Backed by emscripten's lazy filesystem, which faults in 1 MiB ranges on
- * demand. Two consequences the caller has to live with:
+ * A classic file is read from one buffer holding all of it, which stays in
+ * memory beside every variable decoded from it. So a file with every variable
+ * read takes about twice its size for as long as it is open, and one much larger
+ * than this could exhaust the tab rather than open.
+ */
+const MAX_REMOTE_CLASSIC_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Open a **remote** NetCDF/HDF file over HTTP, reading it in the way its first
+ * bytes call for (see {@link probeRemoteNetcdf}).
+ *
+ * An **HDF5/NetCDF-4** file is not downloaded: only the byte ranges the caller
+ * actually touches are read, through emscripten's lazy filesystem, which faults
+ * in 1 MiB ranges on demand. Two consequences the caller has to live with:
  *
  * - It uses **synchronous** `XMLHttpRequest`, which browsers forbid on the main
  *   thread, so this only runs inside a Web Worker. It throws a clear error
@@ -1249,35 +1329,72 @@ export async function openLocalNetcdf(buffer: ArrayBuffer): Promise<LocalNetcdfF
  *
  * The server must send `Accept-Ranges: bytes` and permit the origin via CORS;
  * without byte serving emscripten silently falls back to fetching everything, so
- * {@link assertByteServing} checks for it up front rather than letting a 1 GB
- * cube download itself one blocking chunk at a time.
+ * the probe checks for it up front rather than letting a 1 GB cube download
+ * itself one blocking chunk at a time.
+ *
+ * A **classic NetCDF-3** file has no partial reader, so it is downloaded whole,
+ * up to {@link MAX_REMOTE_CLASSIC_BYTES}, and opened exactly as a local file is.
+ * That needs only CORS: neither byte serving nor a worker. It is decoded on the
+ * calling thread, so the app opens it from its netcdf-remote worker.
  *
  * @param url The file's URL.
- * @param name A filesystem name for the mount, unique per open.
+ * @param name A filesystem name for an HDF5 mount, unique per open.
+ * @param onProgress Told how much of a classic file has arrived as it downloads.
  * @returns An open {@link LocalNetcdfFile}, identical in behaviour to a local one.
- * @throws If called outside a worker, the server does not serve byte ranges, or
- *   the file is not readable as HDF5.
+ * @throws If the URL is unreachable, the file is HDF5 and is opened outside a
+ *   worker or from a server that does not serve byte ranges, the file is classic
+ *   and cannot be downloaded, or it is not readable as either format.
  */
-export async function openRemoteNetcdf(url: string, name?: string): Promise<LocalNetcdfFile> {
-  // `WorkerGlobalScope` is absent on the main thread, where the sync XHR below
-  // would abort the whole WASM module rather than throw something catchable.
+export async function openRemoteNetcdf(
+  url: string,
+  name?: string,
+  onProgress?: RemoteNetcdfProgress,
+): Promise<LocalNetcdfFile> {
+  const probe = await probeRemoteNetcdf(url, MAX_REMOTE_CLASSIC_BYTES, onProgress);
+  if (probe.format === "netcdf3") return Netcdf3File.open(probe.buffer);
+  // Checked after the probe, which is what tells whether the file needs a worker:
+  // a classic one doesn't. `WorkerGlobalScope` is absent on the main thread, where
+  // the sync XHR below would abort the whole WASM module rather than throw
+  // something catchable.
   if (typeof WorkerGlobalScope === "undefined") {
     throw new Error(
       "Reading a NetCDF/HDF file over HTTP without downloading it needs a Web Worker (it uses synchronous range requests).",
     );
   }
-  await assertByteServing(url);
   return Hdf5NetcdfFile.openLazy(url, name ?? `geolibre-remote-${fileCounter++}.h5`);
 }
 
 /**
- * Reject a URL whose server will not serve byte ranges, before anything mounts it.
+ * Called as a classic file downloads, after each piece of it arrives.
  *
- * The lazy filesystem has no way to report this: a server that ignores `Range`
- * answers with the whole entity, which emscripten accepts, so the "read only what
- * you look at" mount quietly becomes a full download — issued as blocking
- * synchronous requests, which for a 1 GB cube is an unresponsive worker with no
- * error and no progress. One 1-byte request up front turns that into a message.
+ * @param received The bytes downloaded so far.
+ * @param total The file's size from `Content-Length`, or null when the server
+ *   did not declare one or the body runs past it, as a compressed one can.
+ */
+export type RemoteNetcdfProgress = (received: number, total: number | null) => void;
+
+/** How {@link openRemoteNetcdf} reads a remote file, as its first bytes decided. */
+export type RemoteNetcdfProbe =
+  /** A classic NetCDF-3 file, downloaded whole. */
+  | { format: "netcdf3"; buffer: ArrayBuffer }
+  /** Anything else, to be read in place as HDF5 from a server that serves byte ranges. */
+  | { format: "hdf5" };
+
+/**
+ * Fetch a remote file's first bytes and decide from them how to read it.
+ *
+ * - A classic NetCDF-3 file is downloaded whole. When the server ignored the
+ *   range, the answer already is the whole file, so it is kept rather than
+ *   fetched again. A CDF-5 (`CDF\x05`) file is refused before it downloads,
+ *   since netcdfjs reads only CDF-1 and CDF-2.
+ * - Anything else goes to the HDF5 reader, as a local file with an unknown
+ *   signature does, and its server must serve byte ranges. The lazy filesystem
+ *   has no way to report that it doesn't: a server that ignores `Range` answers
+ *   with the whole entity, which emscripten accepts, so the "read only what you
+ *   look at" mount quietly becomes a full download — issued as blocking
+ *   synchronous requests, which for a 1 GB cube is an unresponsive worker with
+ *   no error and no progress. This small request up front turns that into a
+ *   message.
  *
  * The status is the check that matters: `206` cannot be faked by a server that
  * ignored the header, and unlike `Content-Range` it is readable cross-origin
@@ -1286,12 +1403,94 @@ export async function openRemoteNetcdf(url: string, name?: string): Promise<Loca
  * the response actually carries it.
  *
  * @param url The file's URL.
- * @throws If the URL is unreachable, errors, or answers a range request whole.
+ * @param maxClassicBytes The largest classic file to download.
+ * @param onProgress Told how much of a classic file has arrived as it downloads.
+ * @returns A classic file's bytes, or that the file is to be read as HDF5.
+ * @throws If the URL is unreachable or answers an error status; if the file is
+ *   not classic and its server answers the range request whole or with another
+ *   range; or if the file is CDF-5, larger than `maxClassicBytes`, or its
+ *   download breaks off.
  */
-export async function assertByteServing(url: string): Promise<void> {
+export async function probeRemoteNetcdf(
+  url: string,
+  maxClassicBytes = MAX_REMOTE_CLASSIC_BYTES,
+  onProgress?: RemoteNetcdfProgress,
+): Promise<RemoteNetcdfProbe> {
+  // A single range like this is a CORS-safelisted header, so the browser sends no
+  // preflight and the server doesn't have to allow `Range`.
+  const response = await fetchRemoteFile(url, {
+    headers: { Range: `bytes=0-${SIGNATURE_LENGTH - 1}` },
+  });
+  const reader = response.body?.getReader() ?? null;
+  const start = await readBodyStart(url, reader, SIGNATURE_LENGTH);
+  const signature = leadingBytes(start.chunks, SIGNATURE_LENGTH);
+
+  if (isNetcdf3Signature(signature)) {
+    if (signature[3] === 5) {
+      cancelBody(reader);
+      throw new LocalizedError(
+        "addData.netcdf.errors.cdf5Unsupported",
+        "{{url}} is a CDF-5 (64-bit data) NetCDF file, which GeoLibre cannot read. Convert it to NetCDF-4, for example with nccopy -k nc4.",
+        { url },
+      );
+    }
+    if (response.status !== 206) {
+      // The server ignored the range, so this answer is already the whole file.
+      return {
+        format: "netcdf3",
+        buffer: await downloadClassic(url, response, reader, start, maxClassicBytes, onProgress),
+      };
+    }
+    cancelBody(reader);
+    const whole = await fetchRemoteFile(url);
+    const nothingRead: BodyStart = { chunks: [], length: 0, done: false };
+    return {
+      format: "netcdf3",
+      buffer: await downloadClassic(
+        url,
+        whole,
+        whole.body?.getReader() ?? null,
+        nothingRead,
+        maxClassicBytes,
+        onProgress,
+      ),
+    };
+  }
+
+  // A server that ignored the range is answering with the entire file; drop the
+  // rest of the body rather than let it stream.
+  cancelBody(reader);
+  if (response.status !== 206) {
+    throw new Error(
+      `${url} cannot be read in place: the server ignored a byte-range request (answered ${response.status}, not 206). Download the file and open it locally instead.`,
+    );
+  }
+  const contentRange = response.headers.get("content-range");
+  // The range starts at 0 and ends at most at the last byte asked for: sooner
+  // only for a file shorter than that.
+  const servedEnd = contentRange ? /^\s*bytes\s+0-(\d+)\//i.exec(contentRange)?.[1] : undefined;
+  if (contentRange && !(servedEnd !== undefined && Number(servedEnd) < SIGNATURE_LENGTH)) {
+    throw new Error(
+      `${url} cannot be read in place: the server answered a byte-range request with an unexpected range ("${contentRange}").`,
+    );
+  }
+  return { format: "hdf5" };
+}
+
+/**
+ * Fetch a remote file, turning a failed request or an error status into a
+ * message that names the URL.
+ *
+ * @param url The file's URL.
+ * @param init The request's options.
+ * @returns The response, with its body unread.
+ * @throws If the request fails (unreachable, or refused by CORS) or answers an
+ *   error status.
+ */
+async function fetchRemoteFile(url: string, init?: RequestInit): Promise<Response> {
   let response: Response;
   try {
-    response = await fetch(url, { headers: { Range: "bytes=0-0" } });
+    response = await fetch(url, init);
   } catch (err) {
     throw new Error(
       `Could not reach ${url}. The server must allow cross-origin requests. (${
@@ -1299,23 +1498,175 @@ export async function assertByteServing(url: string): Promise<void> {
       })`,
     );
   }
-  // A server that ignored the range is answering with the entire file; drop the
-  // body before it streams rather than after.
-  void response.body?.cancel().catch(() => {});
   if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
     throw new Error(`The server answered ${response.status} ${response.statusText} for ${url}.`);
   }
-  if (response.status !== 206) {
-    throw new Error(
-      `${url} cannot be read in place: the server ignored a byte-range request (answered ${response.status}, not 206). Download the file and open it locally instead.`,
+  return response;
+}
+
+/** The start of a response body, read while the rest is still unread. */
+interface BodyStart {
+  /** The chunks read so far, in order. */
+  chunks: Uint8Array[];
+  /** Their total length in bytes. */
+  length: number;
+  /** Whether the body ended within them. */
+  done: boolean;
+}
+
+/**
+ * Read a body until at least `count` bytes are in hand, or it ends.
+ *
+ * @param url The file's URL, for the message if the read breaks off.
+ * @param reader The body's reader, or null for a response without a body.
+ * @param count How many bytes to read at least.
+ * @returns The chunks read, which may run past `count`.
+ * @throws If the body fails partway.
+ */
+async function readBodyStart(
+  url: string,
+  reader: ReadableStreamDefaultReader<Uint8Array> | null,
+  count: number,
+): Promise<BodyStart> {
+  const start: BodyStart = { chunks: [], length: 0, done: false };
+  while (!start.done && start.length < count) {
+    const chunk = await readBodyChunk(url, reader);
+    if (chunk) {
+      start.chunks.push(chunk);
+      start.length += chunk.byteLength;
+    } else {
+      start.done = true;
+    }
+  }
+  return start;
+}
+
+/**
+ * Read a classic file's whole body into one buffer, refusing one larger than
+ * `maxBytes`.
+ *
+ * `Content-Length`, which is readable cross-origin, refuses a declared oversize
+ * before anything more streams. It also sizes the buffer, so the bytes are
+ * written straight into it and the file is never held twice. A body that declares
+ * no length or understates it, as a compressed one does, is counted as it arrives
+ * and joined at the end instead.
+ *
+ * @param url The file's URL, for the messages.
+ * @param response The response the body belongs to.
+ * @param reader The body's reader, or null for a response without a body.
+ * @param start The part of the body already read.
+ * @param maxBytes The largest file to accept.
+ * @param onProgress Told the running byte count after each chunk.
+ * @returns The file's bytes.
+ * @throws If the file is too large, or the body fails partway.
+ */
+async function downloadClassic(
+  url: string,
+  response: Response,
+  reader: ReadableStreamDefaultReader<Uint8Array> | null,
+  start: BodyStart,
+  maxBytes: number,
+  onProgress?: RemoteNetcdfProgress,
+): Promise<ArrayBuffer> {
+  const declared = Number(response.headers.get("content-length"));
+  // A compressed body declares its encoded length, not the file's, so it gives
+  // the progress no total. Cross-origin the encoding is usually unreadable; the
+  // count passing the declared length then drops the total instead.
+  const encoded =
+    (response.headers.get("content-encoding") ?? "identity").toLowerCase() !== "identity";
+  const declaredTooLarge = declared > maxBytes;
+  const bytes = new Uint8Array(declared > 0 && !declaredTooLarge ? declared : 0);
+  // The chunks that did not fit in `bytes`, and how much of it the others fill.
+  const excess: Uint8Array[] = [];
+  let filled = 0;
+  let length = 0;
+  const keep = (chunk: Uint8Array) => {
+    length += chunk.byteLength;
+    if (excess.length === 0 && length <= bytes.length) {
+      bytes.set(chunk, filled);
+      filled = length;
+    } else {
+      excess.push(chunk);
+    }
+  };
+  start.chunks.forEach(keep);
+  let done = start.done;
+  while (!declaredTooLarge && !done && length <= maxBytes) {
+    const chunk = await readBodyChunk(url, reader);
+    if (chunk) {
+      keep(chunk);
+      onProgress?.(length, !encoded && declared > 0 && length <= declared ? declared : null);
+    } else {
+      done = true;
+    }
+  }
+  if (declaredTooLarge || length > maxBytes) {
+    cancelBody(reader);
+    throw new LocalizedError(
+      "addData.netcdf.errors.classicTooLarge",
+      "{{url}} is a classic NetCDF-3 file larger than {{limit}} MB, and a classic file has to be downloaded whole to be read from a URL. Download it and open it with Local file (NetCDF / HDF5), or convert it to NetCDF-4, which is read by range request, for example with nccopy -k nc4.",
+      { url, limit: Math.round(maxBytes / (1024 * 1024)) },
     );
   }
-  const contentRange = response.headers.get("content-range");
-  if (contentRange && !/^\s*bytes\s+0-0\//i.test(contentRange)) {
-    throw new Error(
-      `${url} cannot be read in place: the server answered a byte-range request with an unexpected range ("${contentRange}").`,
+  if (length === bytes.length) return bytes.buffer;
+  const joined = new Uint8Array(length);
+  let offset = 0;
+  for (const part of [bytes.subarray(0, filled), ...excess]) {
+    joined.set(part, offset);
+    offset += part.byteLength;
+  }
+  return joined.buffer;
+}
+
+/**
+ * Read a body's next chunk.
+ *
+ * @param url The file's URL, for the message if the read breaks off.
+ * @param reader The body's reader, or null for a response without a body.
+ * @returns The chunk, or null once the body has ended.
+ * @throws If the body fails partway, as when the connection drops.
+ */
+async function readBodyChunk(
+  url: string,
+  reader: ReadableStreamDefaultReader<Uint8Array> | null,
+): Promise<Uint8Array | null> {
+  if (!reader) return null;
+  try {
+    const { done, value } = await reader.read();
+    return done ? null : value;
+  } catch (err) {
+    throw new LocalizedError(
+      "addData.netcdf.errors.readInterrupted",
+      "Reading {{url}} stopped partway through. ({{detail}})",
+      { url, detail: err instanceof Error ? err.message : String(err) },
     );
   }
+}
+
+/** Stop reading a body, so the rest of it is not downloaded. */
+function cancelBody(reader: ReadableStreamDefaultReader<Uint8Array> | null): void {
+  void reader?.cancel().catch(() => {});
+}
+
+/**
+ * The first `count` bytes across a body's chunks, or all of them when shorter.
+ *
+ * @param chunks The chunks, in order.
+ * @param count How many bytes to take.
+ * @returns A copy of the leading bytes.
+ */
+function leadingBytes(chunks: Uint8Array[], count: number): Uint8Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const out = new Uint8Array(Math.min(count, total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    if (offset >= out.length) break;
+    const part = chunk.subarray(0, out.length - offset);
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
 }
 
 /** Whether the bytes start with the HDF5 signature. */
@@ -1611,6 +1962,7 @@ export function buildInlineZarrStore(grid: InlineZarrGrid): {
   const rolled = rollLongitude(grid);
   const data = rolled?.data ?? grid.data;
   const lon = rolled?.lon ?? grid.lon;
+  const nx = rolled?.lon.length ?? grid.nx;
   const lonDtype = rolled ? "<f8" : grid.lonDtype;
 
   const attrs: Record<string, unknown> = {
@@ -1620,8 +1972,8 @@ export function buildInlineZarrStore(grid: InlineZarrGrid): {
   if (grid.addOffset !== undefined) attrs.add_offset = grid.addOffset;
 
   writeZarrArray(refs, grid.variable, {
-    shape: axis ? [steps, grid.ny, grid.nx] : [grid.ny, grid.nx],
-    ...(axis ? { chunks: [1, grid.ny, grid.nx] } : {}),
+    shape: axis ? [steps, grid.ny, nx] : [grid.ny, nx],
+    ...(axis ? { chunks: [1, grid.ny, nx] } : {}),
     dtype: grid.dtype,
     data: typedArrayBytes(data),
     fillValue: grid.fillValue ?? null,
@@ -1642,7 +1994,7 @@ export function buildInlineZarrStore(grid: InlineZarrGrid): {
     attrs: { _ARRAY_DIMENSIONS: ["lat"] },
   });
   writeZarrArray(refs, "lon", {
-    shape: [grid.nx],
+    shape: [nx],
     dtype: lonDtype,
     data: typedArrayBytes(lon),
     attrs: { _ARRAY_DIMENSIONS: ["lon"] },
@@ -1723,12 +2075,12 @@ function centresToEdges(values: ArrayLike<number>): [number, number] {
 /**
  * Move a grid whose longitude runs 0..360 (or crosses the antimeridian) onto
  * the map's -180..180 layout — see {@link planLongitudeAxis} — rotating the
- * data columns of every plane when the plan calls for it. Returns null (no
- * change) for grids already drawable as they are.
+ * data columns of every plane, and leaving out repeated ones, when the plan
+ * calls for it. Returns null (no change) for grids already drawable as they are.
  *
  * @param grid The grid to inspect; `data` may hold several stacked planes.
- * @returns The (possibly rotated) data and new longitude, or null if no change
- *   is needed.
+ * @returns The (possibly rotated) data and new longitude, which gives the new
+ *   row length, or null if no change is needed.
  */
 function rollLongitude(grid: InlineZarrGrid): { data: TypedArrayLike; lon: Float64Array } | null {
   const { nx } = grid;
@@ -1737,17 +2089,19 @@ function rollLongitude(grid: InlineZarrGrid): { data: TypedArrayLike; lon: Float
   // A shift renames the columns without moving them.
   if (plan.split === 0) return { data: grid.data, lon: plan.lon };
 
-  const { split } = plan;
+  const { split, lon } = plan;
+  const columns = lon.length;
   const src = grid.data;
-  const dst = emptyLike(src);
   // Every row of every plane rotates the same way.
   const rows = Math.floor(src.length / nx);
+  const dst = makeLike(src, rows * columns);
   for (let r = 0; r < rows; r++) {
-    const row = r * nx;
-    for (let j = 0; j < nx - split; j++) dst[row + j] = src[row + split + j];
-    for (let j = 0; j < split; j++) dst[row + nx - split + j] = src[row + j];
+    const from = r * nx;
+    const to = r * columns;
+    for (let j = 0; j < columns - split; j++) dst[to + j] = src[from + split + j];
+    for (let j = 0; j < split; j++) dst[to + columns - split + j] = src[from + j];
   }
-  return { data: dst, lon: plan.lon };
+  return { data: dst, lon };
 }
 
 /**
@@ -1755,7 +2109,9 @@ function rollLongitude(grid: InlineZarrGrid): { data: TypedArrayLike; lon: Float
  * contiguous, evenly spaced quad on a -180..180 map.
  *
  * `split` is the column the data rotates about (0 for none) and `lon` the new
- * cell centres, in the rotated column order.
+ * cell centres, in the rotated column order. `lon` is shorter than the grid's
+ * axis when the last columns repeat the first: they are left out, and only the
+ * columns before them rotate.
  */
 interface LongitudePlan {
   split: number;
@@ -1772,7 +2128,8 @@ interface LongitudePlan {
  * - **0..360, wholly east of 180** (NCEP's 200E..330E): shifted by -360, no
  *   reordering. Before this, the west edge read 198.75 against an east edge
  *   clamped to 180, and the layer drew nothing at all.
- * - **0..360, global**: rotated about 180 so it runs -180..180.
+ * - **0..360, global**: rotated about 180 so it runs -180..180. Columns that
+ *   repeat the first ones (360 on an axis that starts at 0) are left out.
  * - **0..360, regional across 180** (150E..250E): kept contiguous. Rotating it
  *   would butt its two halves against opposite edges of the map with the gap
  *   between them painted over, so the quad keeps one run of longitudes that
@@ -1780,8 +2137,7 @@ interface LongitudePlan {
  * - **-180..180, across the antimeridian** (170..180, -180..-170): the columns
  *   after the jump get +360 so the axis is contiguous again, as above.
  *
- * Anything else (a non-finite entry, a decreasing axis, an inclusive 0..360
- * axis whose 0/360 seam column would need de-duplicating) is left untouched.
+ * Anything else (a non-finite entry, a decreasing axis) is left untouched.
  *
  * @param lon The longitude cell centres.
  * @param nx Their count.
@@ -1811,20 +2167,21 @@ function planLongitudeAxis(lon: ArrayLike<number>, nx: number): LongitudePlan | 
     if (min >= 180 && max <= 360) {
       return { split: 0, lon: Float64Array.from({ length: nx }, (_, i) => Number(lon[i]) - 360) };
     }
-    // Grids that reach exactly 360 (an inclusive 0..360 axis, sometimes with a
-    // duplicated 0/360 seam column) are left alone: placing them correctly
-    // needs seam handling that is out of scope here.
-    if (min < 0 || max <= 180 || max >= 360) return null;
+    if (min < 0 || max <= 180) return null;
     const step = (max - min) / (nx - 1);
-    // Global: the axis plus one cell closes the circle. Half a cell of slack
-    // absorbs float32 coordinate noise.
-    if (max - min + step >= 360 - step / 2) {
+    // Half a cell of slack absorbs float32 coordinate noise.
+    const fullCircle = 360 - step / 2;
+    // Global: the axis plus one cell closes the circle.
+    if (max - min + step >= fullCircle) {
+      // A column a full circle past the first one repeats it.
+      let columns = nx;
+      while (Number(lon[columns - 1]) - min >= fullCircle) columns--;
       let split = 0;
-      while (split < nx && Number(lon[split]) < 180) split++;
-      if (split === 0 || split >= nx) return null;
-      const rolled = new Float64Array(nx);
-      for (let j = 0; j < nx - split; j++) rolled[j] = Number(lon[split + j]) - 360;
-      for (let j = 0; j < split; j++) rolled[nx - split + j] = Number(lon[j]);
+      while (split < columns && Number(lon[split]) < 180) split++;
+      if (split === 0 || split >= columns) return null;
+      const rolled = new Float64Array(columns);
+      for (let j = 0; j < columns - split; j++) rolled[j] = Number(lon[split + j]) - 360;
+      for (let j = 0; j < split; j++) rolled[columns - split + j] = Number(lon[j]);
       return { split, lon: rolled };
     }
     // Regional across 180: already contiguous, so only its world copy can
@@ -1868,12 +2225,6 @@ function centredOnMap(lon: Float64Array): LongitudePlan {
     for (let i = 0; i < lon.length; i++) lon[i] -= 360;
   }
   return { split: 0, lon };
-}
-
-/** Allocate a new, zero-filled typed array of the same kind and length. */
-function emptyLike(a: TypedArrayLike): TypedArrayLike {
-  const Ctor = a.constructor as { new (length: number): TypedArrayLike };
-  return new Ctor(a.length);
 }
 
 interface ZarrArraySpec {
@@ -2031,6 +2382,11 @@ export interface RgbComposition {
   stretchPercent?: number;
   /** Longest output edge; a larger grid is decimated to fit (default 4096). */
   maxSize?: number;
+  /**
+   * False spaces the rows evenly in latitude over the grid's whole extent, for a
+   * map drawn in another CRS. By default they are evenly spaced in Web Mercator.
+   */
+  mercatorRows?: boolean;
 }
 
 /**
@@ -2138,6 +2494,11 @@ export interface ColormapComposition {
   stretchPercent?: number;
   /** Longest output edge; a larger grid is decimated to fit (default 4096). */
   maxSize?: number;
+  /**
+   * False spaces the rows evenly in latitude over the grid's whole extent, for a
+   * map drawn in another CRS. By default they are evenly spaced in Web Mercator.
+   */
+  mercatorRows?: boolean;
 }
 
 /**
@@ -2254,10 +2615,62 @@ function axisDescends(values: TypedArrayLike, count: number): boolean {
 }
 
 /**
+ * The farthest latitude Web Mercator reaches, where its square world ends. An
+ * `image` source corner past it projects to an infinite tile coordinate, and
+ * MapLibre then draws nothing at all.
+ */
+const MAX_MERCATOR_LATITUDE = 85.0511287798066;
+
+/** Web Mercator's y for a latitude in degrees, in radians of the unit sphere. */
+function mercatorY(latitude: number): number {
+  return Math.log(Math.tan(Math.PI / 4 + (latitude * Math.PI) / 360));
+}
+
+/** The latitude in degrees at a Web Mercator y; the inverse of {@link mercatorY}. */
+function mercatorLatitude(y: number): number {
+  return (Math.atan(Math.sinh(y)) * 180) / Math.PI;
+}
+
+/**
+ * The latitudes where a grid's rows meet, from its north edge to its south one.
+ *
+ * Rows meet halfway between their centres, which need not be evenly spaced: an
+ * ocean model's can be finer toward the poles or near the equator. If a centre is
+ * missing or out of order, the rows share the extent evenly instead.
+ */
+function rowEdges(lat: TypedArrayLike, ny: number): Float64Array {
+  const [south, north] = centresToEdges(lat);
+  const descending = axisDescends(lat, ny);
+  const centres = Array.from({ length: ny }, (_, row) =>
+    Number(lat[descending ? row : ny - 1 - row]),
+  );
+  const ordered = centres.every((centre, row) => row === 0 || centre < centres[row - 1]);
+  return Float64Array.from({ length: ny + 1 }, (_, row) => {
+    if (row === ny) return south;
+    if (row > 0 && ordered) return (centres[row - 1] + centres[row]) / 2;
+    return north - (row * (north - south)) / ny;
+  });
+}
+
+/**
  * The output size and the source-index mapping shared by both image composers:
  * decimation to `maxSize`, the 0..360 longitude roll, and the row/column flips
  * that make the result north-up and west-first (an `image` source's corners are
  * fixed points and cannot express a flipped axis).
+ *
+ * MapLibre stretches an `image` source evenly in Web Mercator, so the rows are
+ * resampled to be evenly spaced in Mercator y, not in latitude. Otherwise a value
+ * would draw at the wrong latitude away from the equator: on a 15 to 75 degree
+ * grid the 43 degree row would land near 53.6. The corners stop at
+ * {@link MAX_MERCATOR_LATITUDE}, so a grid reaching the poles still draws, minus
+ * the caps Web Mercator cannot show. `bounds` keeps the grid's full extent.
+ *
+ * A map drawn in another CRS stretches the image evenly in that CRS instead, and
+ * can show the poles. With `mercatorRows` false the rows are evenly spaced in
+ * latitude over the whole extent, which is exact on a plate carrée map.
+ *
+ * Either way each image row draws the grid row it falls in, by the grid's own
+ * latitudes ({@link rowEdges}), so unevenly spaced rows land right too.
  */
 function imageLayout(input: {
   ny: number;
@@ -2265,6 +2678,7 @@ function imageLayout(input: {
   lat: TypedArrayLike;
   lon: TypedArrayLike;
   maxSize?: number;
+  mercatorRows?: boolean;
 }): {
   width: number;
   height: number;
@@ -2276,38 +2690,118 @@ function imageLayout(input: {
   // the image does not land in the wrong hemisphere (or nowhere at all).
   const plan = planLongitudeAxis(input.lon, nx);
   const split = plan?.split ?? 0;
-  const columnOf = (x: number): number => (split === 0 ? x : (x + split) % nx);
+  // Fewer than the grid has when the plan leaves out repeated ones.
+  const columns = plan?.lon.length ?? nx;
+  const columnOf = (x: number): number => (split === 0 ? x : (x + split) % columns);
   const rolledLon = plan?.lon ?? input.lon;
 
   const latDescending = axisDescends(input.lat, ny);
-  const lonDescending = axisDescends(rolledLon, nx);
+  const lonDescending = axisDescends(rolledLon, columns);
 
   const step = Math.max(
     1,
-    Math.ceil(Math.max(ny, nx) / Math.max(1, input.maxSize ?? DEFAULT_MAX_IMAGE_SIZE)),
+    Math.ceil(Math.max(ny, columns) / Math.max(1, input.maxSize ?? DEFAULT_MAX_IMAGE_SIZE)),
   );
-  const height = Math.ceil(ny / step);
-  const width = Math.ceil(nx / step);
+  const width = Math.ceil(columns / step);
+
+  const edges = rowEdges(input.lat, ny);
+  const bounds = gridBounds(input.lat, rolledLon);
+  // The axis the map stretches the image along, and the farthest it can show.
+  const mercator = input.mercatorRows !== false;
+  const toY = mercator ? mercatorY : (latitude: number) => latitude;
+  const toLatitude = mercator ? mercatorLatitude : (y: number) => y;
+  const limit = mercator ? MAX_MERCATOR_LATITUDE : 90;
+  // What the map can show of the grid. A grid entirely beyond Web Mercator's
+  // limit collapses to a zero-height band there rather than inverting, which
+  // draws nothing: Web Mercator cannot show it.
+  const top = Math.min(Math.max(bounds[3], -limit), limit);
+  const bottom = Math.min(Math.max(bounds[1], -limit), top);
+  const yTop = toY(top);
+  const extent = yTop - toY(bottom);
+
+  // As many rows as give the thinnest grid row a pixel of its own, and at least
+  // one for every grid row in view: a row centred on a pole is half cut off.
+  let thinnest = extent;
+  let inView = 0;
+  // Every row that must get a pixel, north to south: one wholly in view, or one
+  // cut off at the edge with its centre still in view. `thinnestShown` measures a
+  // cut-off row by its visible part, for when rounding alone would lose it.
+  const shown = new Uint8Array(ny);
+  let thinnestShown = extent;
+  for (let row = 0; row < ny; row++) {
+    const centre = Number(input.lat[row]);
+    if (centre <= top && centre >= bottom) inView++;
+    const north = edges[row];
+    const south = edges[row + 1];
+    const whole = north <= top && south >= bottom;
+    if (whole) thinnest = Math.min(thinnest, toY(north) - toY(south));
+    // `edges` runs north to south, `input.lat` in file order.
+    const own = Number(input.lat[latDescending ? row : ny - 1 - row]);
+    if (!whole && !(own <= top && own >= bottom)) continue;
+    shown[row] = 1;
+    const visible = toY(Math.min(north, top)) - toY(Math.max(south, bottom));
+    if (visible > 0) thinnestShown = Math.min(thinnestShown, visible);
+  }
+  const maxSize = input.maxSize ?? DEFAULT_MAX_IMAGE_SIZE;
+  const needed = thinnest > 0 ? Math.max(extent / thinnest, inView) / step : 1;
+
+  /** The source row (counted from the north) under each of `count` output rows' centres. */
+  const mapRows = (count: number): Int32Array => {
+    const rows = new Int32Array(count);
+    let source = 0;
+    for (let row = 0; row < count; row++) {
+      const latitude = toLatitude(yTop - ((row + 0.5) * extent) / count);
+      while (source < ny - 1 && latitude < edges[source + 1]) source++;
+      rows[row] = source;
+    }
+    return rows;
+  };
+  /** Whether a shown source row has no output row centred in it. */
+  const skipsARow = (rows: Int32Array): boolean => {
+    const hit = new Uint8Array(ny);
+    for (const source of rows) hit[source] = 1;
+    return shown.some((isShown, row) => isShown === 1 && hit[row] === 0);
+  };
+
+  // Rounded, so a grid Mercator barely stretches keeps one output row per grid
+  // row. That can skip a row, though: the rounded-up count is the one that
+  // gives every row a pixel centre, so it is used when rounding skips one and
+  // nothing is being decimated anyway.
+  let height = Math.max(1, Math.min(Math.round(needed), maxSize));
+  let rowFromNorth = mapRows(height);
+  const roundedUp = Math.max(1, Math.min(Math.ceil(needed - 1e-9), maxSize));
+  if (step === 1 && roundedUp > height && skipsARow(rowFromNorth)) {
+    height = roundedUp;
+    rowFromNorth = mapRows(height);
+  }
+  // A thin row cut off at the map's edge can still miss every pixel centre:
+  // size by its visible part then, so it is not drawn over by its neighbour.
+  if (step === 1 && thinnestShown > 0 && skipsARow(rowFromNorth)) {
+    const byShown = Math.min(Math.ceil(extent / thinnestShown - 1e-9), maxSize);
+    if (byShown > height) {
+      height = byShown;
+      rowFromNorth = mapRows(height);
+    }
+  }
 
   return {
     width,
     height,
     sourceIndex: (row, col) => {
-      const sourceRow = latDescending ? row * step : ny - 1 - row * step;
-      const sourceCol = lonDescending ? nx - 1 - col * step : col * step;
+      const sourceRow = latDescending ? rowFromNorth[row] : ny - 1 - rowFromNorth[row];
+      const sourceCol = lonDescending ? columns - 1 - col * step : col * step;
       return sourceRow * nx + columnOf(sourceCol);
     },
     frame: () => {
-      const bounds = gridBounds(input.lat, rolledLon);
-      const [west, south, east, north] = bounds;
+      const [west, , east] = bounds;
       return {
         bounds,
         // MapLibre image-source order: top-left, top-right, bottom-right, bottom-left.
         coordinates: [
-          [west, north],
-          [east, north],
-          [east, south],
-          [west, south],
+          [west, top],
+          [east, top],
+          [east, bottom],
+          [west, bottom],
         ],
       };
     },
@@ -2359,12 +2853,18 @@ export interface GridPixel {
  * @returns The cell, or null when the click is outside the grid.
  */
 export function gridPixelAt(grid: LocalNetcdfGrid, lng: number, lat: number): GridPixel | null {
-  const row = nearestIndex(grid.lat, lat);
+  // Rows are checked against the grid's edges rather than by distance: where they
+  // are unevenly spaced, a click can be far from the centre of the cell it is in.
+  const [south, north] = centresToEdges(grid.lat);
+  const row =
+    south === north || (lat >= south && lat <= north) ? closestIndex(grid.lat, lat) : null;
   // A grid written on a 0..360 axis keeps those longitudes even though the map
-  // reports the click in -180..180, so try the wrapped value too.
+  // reports the click in -180..180, so try the wrapped values too. A click just
+  // east of 0 wraps forward as well: a column at 360 covers half a cell there.
   const column =
     nearestIndex(grid.lon, lng) ??
-    (lng < 0 ? nearestIndex(grid.lon, lng + 360) : nearestIndex(grid.lon, lng - 360));
+    nearestIndex(grid.lon, lng + 360) ??
+    nearestIndex(grid.lon, lng - 360);
   if (row === null || column === null) return null;
 
   return {
@@ -2411,12 +2911,9 @@ export function gridValueAt(grid: LocalNetcdfGrid, row: number, column: number):
   return Number.isFinite(value) ? value : null;
 }
 
-/**
- * Index of the coordinate nearest `target`, or null when `target` falls more
- * than half a cell outside the axis (the click missed the grid).
- */
-function nearestIndex(coordinates: ArrayLike<number>, target: number): number | null {
-  let best = -1;
+/** Index of the coordinate nearest `target`, or null when none is a number. */
+function closestIndex(coordinates: ArrayLike<number>, target: number): number | null {
+  let best: number | null = null;
   let bestDistance = Infinity;
   for (let i = 0; i < coordinates.length; i++) {
     const distance = Math.abs(Number(coordinates[i]) - target);
@@ -2425,7 +2922,16 @@ function nearestIndex(coordinates: ArrayLike<number>, target: number): number | 
       best = i;
     }
   }
-  if (best < 0) return null;
+  return best;
+}
+
+/**
+ * Index of the coordinate nearest `target`, or null when `target` falls more
+ * than half a cell outside the axis (the click missed the grid).
+ */
+function nearestIndex(coordinates: ArrayLike<number>, target: number): number | null {
+  const best = closestIndex(coordinates, target);
+  if (best === null) return null;
   // Half a cell of tolerance past the edge, so a click on the outermost row
   // still reads it while a click well outside reports a miss.
   const span =
@@ -2433,7 +2939,8 @@ function nearestIndex(coordinates: ArrayLike<number>, target: number): number | 
       ? Math.abs(Number(coordinates[coordinates.length - 1]) - Number(coordinates[0])) /
         (coordinates.length - 1)
       : 0;
-  return bestDistance <= span / 2 + Number.EPSILON || span === 0 ? best : null;
+  const distance = Math.abs(Number(coordinates[best]) - target);
+  return distance <= span / 2 + Number.EPSILON || span === 0 ? best : null;
 }
 
 /** Index of the leading dimension named `axis`, or a thrown explanation. */

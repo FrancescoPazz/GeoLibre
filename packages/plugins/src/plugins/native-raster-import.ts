@@ -6,7 +6,12 @@ import {
 } from "@geolibre/core";
 import type { GeoLibreAppAPI } from "../types";
 import type { addRasterToMap, LocalRasterFileReader } from "./maplibre-raster";
-import { RASTER_SOURCE_KIND } from "./raster-layer-sync";
+import {
+  isLocalScopeDeniedError,
+  markRasterLayersDeferred,
+  RASTER_SOURCE_KIND,
+} from "./raster-layer-sync";
+import { embeddedRasterFile, MAX_EMBEDDED_RASTER_BYTES } from "./raster-project-data";
 
 /** Keep a browser file readable until its store layer is removed or replaced. */
 function retainFile(id: string, url: string): void {
@@ -36,7 +41,8 @@ export async function addNativeRaster(
   const { openCog } = tiler;
   const cog = await openCog(source);
   const bandCount = cog.levels[0]?.bands ?? 1;
-  const id = crypto.randomUUID();
+  options.signal?.throwIfAborted();
+  const id = options.id ?? crypto.randomUUID();
   const file = typeof source !== "string";
   const local = file || !!options.localPath;
   const url = file ? URL.createObjectURL(source) : source;
@@ -57,6 +63,7 @@ export async function addNativeRaster(
       opacity: options.state?.opacity ?? 1,
       style: { ...DEFAULT_LAYER_STYLE },
       metadata: {
+        ...(options.metadata ?? {}),
         sourceKind: RASTER_SOURCE_KIND,
         externalNativeLayer: true,
         customLayerType: "raster",
@@ -77,8 +84,8 @@ export async function addNativeRaster(
 }
 
 /**
- * Restore desktop file references without mounting the MapLibre raster control
- * (see {@link addNativeRaster}).
+ * Restore embedded GeoTIFFs and desktop file references without mounting the
+ * MapLibre raster control (see {@link addNativeRaster}).
  *
  * @param reader - The host's local-path reader; `null` in the browser.
  * @returns The names of local rasters whose data could not be reloaded: no
@@ -86,9 +93,14 @@ export async function addNativeRaster(
  */
 export async function restoreNativeRasterFiles(
   reader: LocalRasterFileReader | null,
+  skipPaths?: ReadonlySet<string>,
+  onlyPaths?: ReadonlySet<string>,
+  onScopeDenied?: (paths: string[]) => void,
 ): Promise<string[]> {
   const unrestorable: string[] = [];
+  const scopeDeniedEntries: Array<{ layerId: string; path: string }> = [];
   const generation = useAppStore.getState().projectGeneration;
+  let remainingEmbeddedBytes = MAX_EMBEDDED_RASTER_BYTES;
   for (const layer of useAppStore.getState().layers) {
     const path = layer.metadata.localFilePath;
     if (
@@ -98,9 +110,22 @@ export async function restoreNativeRasterFiles(
       layer.metadata.localBytesUrl
     )
       continue;
+    if (onlyPaths && (typeof path !== "string" || !onlyPaths.has(path))) continue;
     // An earlier iteration's read may have let the user replace the project.
     const current = () =>
       useAppStore.getState().layers.find((candidate) => candidate.id === layer.id) === layer;
+    if (!current()) continue;
+    const embedded = embeddedRasterFile(layer, remainingEmbeddedBytes);
+    if (embedded) {
+      const url = URL.createObjectURL(embedded);
+      useAppStore.getState().updateLayer(layer.id, {
+        metadata: { ...layer.metadata, localBytesUrl: url },
+      });
+      retainFile(layer.id, url);
+      remainingEmbeddedBytes -= embedded.size;
+      continue;
+    }
+    if (skipPaths && typeof path === "string" && skipPaths.has(path)) continue;
     if (!reader || typeof path !== "string" || !path) {
       if (current()) unrestorable.push(layer.name);
       continue;
@@ -115,9 +140,33 @@ export async function restoreNativeRasterFiles(
       if (typeof source !== "string") retainFile(layer.id, url);
     } catch (error) {
       console.warn(`[GeoLibre] Could not reopen raster ${layer.name}`, error);
+      if (current() && isLocalScopeDeniedError(error)) {
+        markRasterLayersDeferred([layer.id]);
+        scopeDeniedEntries.push({ layerId: layer.id, path });
+        continue;
+      }
       // Not for a layer the user removed (or a project they replaced) while
       // the read was pending: the warning would describe the wrong project.
       if (current()) unrestorable.push(layer.name);
+    }
+  }
+  if (scopeDeniedEntries.length > 0 && useAppStore.getState().projectGeneration === generation) {
+    // Only report paths still needed by a live layer (skipping layers deleted
+    // by the user while later COG reads were in flight).
+    const liveLayers = useAppStore.getState().layers;
+    const activePaths = Array.from(
+      new Set(
+        scopeDeniedEntries
+          .filter(({ layerId, path }) =>
+            liveLayers.some(
+              (candidate) => candidate.id === layerId && candidate.metadata.localFilePath === path,
+            ),
+          )
+          .map(({ path }) => path),
+      ),
+    );
+    if (activePaths.length > 0) {
+      onScopeDenied?.(activePaths);
     }
   }
   // A project opened while a read was pending is not the one these names

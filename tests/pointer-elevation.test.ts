@@ -12,6 +12,7 @@ import { describe, it } from "node:test";
 import {
   createPointerElevationResolver,
   POINTER_ELEVATION_CACHE_LIMIT,
+  sampleMapTerrain,
   sampleMapTerrainPoint,
   type FetchLike,
   type TerrainMapLike,
@@ -45,6 +46,115 @@ describe("sampleMapTerrainPoint", () => {
 
   it("returns null when terrain is off", () => {
     assert.equal(sampleMapTerrainPoint({ getTerrain: () => null }, [0, 0]), null);
+  });
+});
+
+/** A MapLibre 6.22 style stub: queryTerrainElevation gives 0 where the DEM is not loaded. */
+function demMap(
+  elevation: number,
+  demState: "loaded" | "loading" | "none",
+  seen: { zoom?: number; lngLat?: unknown; calls: number } = { calls: 0 },
+): TerrainMapLike {
+  return {
+    getTerrain: () => ({ exaggeration: 1 }),
+    queryTerrainElevation: () => elevation,
+    getZoom: () => 12.7,
+    terrain: {
+      getElevationAndDEMStateForLngLat: (lngLat, tileZoom) => {
+        seen.calls += 1;
+        seen.zoom = tileZoom;
+        seen.lngLat = lngLat;
+        return { elevation, demState };
+      },
+    },
+  };
+}
+
+describe("sampleMapTerrain with DEM state", () => {
+  it("returns null, not 0, where the DEM tile has not loaded", () => {
+    assert.deepEqual(sampleMapTerrain(demMap(0, "loading"), [[1, 2]]), [null]);
+    assert.deepEqual(sampleMapTerrain(demMap(0, "none"), [[1, 2]]), [null]);
+  });
+
+  it("keeps a real 0 m where the DEM has loaded", () => {
+    assert.deepEqual(sampleMapTerrain(demMap(0, "loaded"), [[1, 2]]), [0]);
+  });
+
+  it("does not ask for the DEM state when the elevation is not 0", () => {
+    const seen = { calls: 0 };
+    assert.deepEqual(sampleMapTerrain(demMap(840, "loading", seen), [[1, 2]]), [840]);
+    assert.equal(seen.calls, 0);
+  });
+
+  it("passes the tile zoom (zoom rounded down) and a lng/lat", () => {
+    const seen: { zoom?: number; lngLat?: unknown; calls: number } = { calls: 0 };
+    sampleMapTerrain(demMap(0, "loaded", seen), [[1, 2]]);
+    assert.equal(seen.zoom, 12);
+    assert.deepEqual(
+      { lng: (seen.lngLat as { lng: number }).lng, lat: (seen.lngLat as { lat: number }).lat },
+      { lng: 1, lat: 2 },
+    );
+  });
+
+  it("falls back to the plain value when the map has no DEM state API", () => {
+    assert.deepEqual(sampleMapTerrain(terrainMap(0), [[1, 2]]), [0]);
+  });
+
+  it("reports no data, not 0 m, when the DEM state call throws", () => {
+    const map = {
+      ...terrainMap(0),
+      terrain: {
+        getElevationAndDEMStateForLngLat: () => {
+          throw new Error("no wrap()");
+        },
+      },
+    };
+    assert.deepEqual(sampleMapTerrain(map, [[1, 2]]), [null]);
+  });
+});
+
+describe("sampleMapTerrain drawnOnly", () => {
+  const drawnMap = (drawn: (lng: number) => number | undefined): TerrainMapLike => ({
+    ...demMap(3000, "loaded"),
+    terrain: {
+      getElevationAndDEMStateForLngLat: () => ({ elevation: 3000, demState: "loaded" }),
+      getDrawnElevationForLngLat: (lngLat, ownDemOnly) => {
+        assert.equal(ownDemOnly, true);
+        return drawn((lngLat as { lng: number }).lng);
+      },
+    },
+  });
+
+  it("counts only points under a drawn tile with its own DEM", () => {
+    const map = drawnMap((lng) => (lng < 5 ? 1200 : undefined));
+    assert.deepEqual(
+      sampleMapTerrain(
+        map,
+        [
+          [1, 0],
+          [9, 0],
+        ],
+        { drawnOnly: true },
+      ),
+      [1200, null],
+    );
+    // The plain answer still comes from MapLibre's fallback.
+    assert.deepEqual(
+      sampleMapTerrain(map, [
+        [1, 0],
+        [9, 0],
+      ]),
+      [3000, 3000],
+    );
+  });
+
+  it("divides the exaggeration back out", () => {
+    const map = { ...drawnMap(() => 3000), getTerrain: () => ({ exaggeration: 3 }) };
+    assert.deepEqual(sampleMapTerrain(map, [[1, 0]], { drawnOnly: true }), [1000]);
+  });
+
+  it("falls back to the plain answer on a map without the drawn-elevation method", () => {
+    assert.deepEqual(sampleMapTerrain(terrainMap(700), [[1, 0]], { drawnOnly: true }), [700]);
   });
 });
 
@@ -392,5 +502,47 @@ describe("pointer elevation resolver", () => {
     await tick(60);
     assert.equal(calls(), 0, "a lookup for a pointer that already left is wasted work");
     resolver.dispose();
+  });
+
+  it("serves cached elevations but skips remote fetches while offline (#4140)", async () => {
+    const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let online = true;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      get: () => ({ onLine: online }),
+    });
+    const emitted: (number | null)[] = [];
+    const { fetch, calls } = stubFetch(712);
+    const resolver = createPointerElevationResolver({
+      getMap: () => ({ getTerrain: () => null }),
+      isEarth: () => true,
+      emit: (v) => emitted.push(v),
+      fetchImpl: fetch,
+      debounceMs: 5,
+    });
+    try {
+      // Populate one cell while online.
+      resolver.update([8, 8]);
+      await tick(25);
+      assert.equal(calls(), 1);
+      assert.equal(emitted.at(-1), 712);
+
+      // Go offline: uncached cell skips network fetch, cached cell still resolves.
+      online = false;
+      resolver.update([9, 9]);
+      await tick(25);
+      assert.equal(calls(), 1, "must not fire remote fetch while offline");
+      assert.equal(emitted.at(-1), null);
+
+      resolver.update([8, 8]);
+      assert.equal(emitted.at(-1), 712, "cached elevation must still work offline");
+    } finally {
+      resolver.dispose();
+      if (originalNavigator) {
+        Object.defineProperty(globalThis, "navigator", originalNavigator);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+    }
   });
 });

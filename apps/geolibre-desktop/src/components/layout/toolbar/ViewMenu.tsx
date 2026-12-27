@@ -13,7 +13,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@geolibre/ui";
-import { useAppStore } from "@geolibre/core";
+import { hasSecondaryPaneOverrides, useAppStore } from "@geolibre/core";
 import {
   ArrowLeft,
   ArrowRight,
@@ -24,18 +24,26 @@ import {
   Eye,
   LayoutGrid,
   Link2,
+  Lock,
+  Map as MapOverviewIcon,
   MapIcon,
   Mountain,
   Palette,
   RotateCcw,
+  Smartphone,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ParseKeys } from "i18next";
-import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
+import {
+  setTouchUiMode,
+  TOUCH_UI_MODES,
+  useDesktopSettingsStore,
+} from "../../../hooks/useDesktopSettings";
 import type { ViewportHistory } from "../../../hooks/useViewportHistory";
+import { closeOverviewMapPanel } from "../../../lib/overview-map-control";
 import { isMenuItemVisible, isMenuVisible } from "../../../lib/ui-profile";
 import type { ToolbarChrome } from "./constants";
 import { CVD_MODE_LABEL_KEYS, useCvdPreviewStore } from "../../../lib/cvd-preview-store";
@@ -111,11 +119,20 @@ export function ViewMenu({
 }: ViewMenuProps) {
   const { t } = useTranslation();
   const uiProfile = useDesktopSettingsStore((s) => s.desktopSettings.uiProfile);
+  const touchUiMode = useDesktopSettingsStore((s) => s.desktopSettings.layout.touchUiMode);
   const mapLayout = useAppStore((s) => s.mapLayout);
   const setMapGrid = useAppStore((s) => s.setMapGrid);
   const setSyncView = useAppStore((s) => s.setSyncView);
+  const setSyncLayers = useAppStore((s) => s.setSyncLayers);
+  const mirrorPrimaryLayersToAllPanes = useAppStore((s) => s.mirrorPrimaryLayersToAllPanes);
+  const hasAnySecondaryOverrides = useAppStore((s) =>
+    s.secondaryMapViews.some((pane) => hasSecondaryPaneOverrides(pane)),
+  );
+  const overviewMapVisible = useAppStore((s) => s.overviewMap.visible);
+  const setOverviewMap = useAppStore((s) => s.setOverviewMap);
   const primaryRenderer = useAppStore((s) => s.primaryRenderer);
   const setPrimaryRenderer = useAppStore((s) => s.setPrimaryRenderer);
+  const offscreenFeatureArrows = useAppStore((s) => s.preferences.map.offscreenFeatureArrows);
   const cvdMode = useCvdPreviewStore((s) => s.mode);
   const setCvdMode = useCvdPreviewStore((s) => s.setMode);
   // Camera snapshot taken when the menu opens. The dropdown blocks map
@@ -150,13 +167,18 @@ export function ViewMenu({
     (!showResetPitchBearing || (bearingIsNorth && pitchIsFlat));
   const showSetView = show("view.setView");
   const showSplitView = show("view.splitView");
+  const showOverviewMap = !menuHiddenByProfile && isMenuItemVisible(uiProfile, "controls.minimap");
   // A CSS filter on the map canvases, so it works on every renderer.
   const showColorVision = show("view.colorVision");
+  const showOffscreenArrows = show("view.offscreenFeatureArrows");
   // Always offered while the globe owns the primary map, whatever the UI
   // profile says: this submenu is the only way back to the 2D map, and hiding
   // it there would strand a user on a renderer whose tools are all disabled.
   // eslint-disable-next-line local/no-renderer-kind-checks -- the renderer picker's way back to MapLibre
   const showRenderingEngine = show("view.renderingEngine") || primaryRenderer !== "maplibre";
+  // Keep Touch interface reachable whenever the user forced Desktop mode so a
+  // phone/tablet user who switched to desktop layout always has a way back.
+  const showTouchUi = show("view.touchUi") || touchUiMode === "desktop";
   // Zoom, viewport history, orientation, Set View, and the Google Maps/Earth
   // hand-offs read or animate the camera — which every engine has. They were
   // greyed out on the globe only because there was no engine behind the ref to
@@ -177,8 +199,11 @@ export function ViewMenu({
     !showReset &&
     !showSetView &&
     !showSplitView &&
+    !showOverviewMap &&
     !showColorVision &&
+    !showOffscreenArrows &&
     !showRenderingEngine &&
+    !showTouchUi &&
     !showExternal
   )
     return null;
@@ -328,10 +353,47 @@ export function ViewMenu({
                 <Link2 className="me-2 h-3.5 w-3.5 shrink-0" />
                 <span className="whitespace-nowrap">{t("toolbar.item.splitViewSync")}</span>
               </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={Boolean(mapLayout.syncLayers)}
+                disabled={paneCount <= 1}
+                onCheckedChange={(checked: boolean) => setSyncLayers(Boolean(checked))}
+                onSelect={(event: Event) => event.preventDefault()}
+              >
+                <Lock className="me-2 h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">{t("toolbar.item.splitViewSyncLayers")}</span>
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuItem
+                disabled={
+                  paneCount <= 1 || Boolean(mapLayout.syncLayers) || !hasAnySecondaryOverrides
+                }
+                onSelect={() => mirrorPrimaryLayersToAllPanes()}
+              >
+                <RotateCcw className="me-2 h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">{t("toolbar.item.splitViewMirrorLayers")}</span>
+              </DropdownMenuItem>
             </DropdownMenuSubContent>
           </DropdownMenuSub>
         )}
-        {(showZoom || showNavigation || showReset || showSetView || showSplitView) &&
+        {showOverviewMap && (
+          <DropdownMenuCheckboxItem
+            checked={overviewMapVisible}
+            onCheckedChange={(checked: boolean) => {
+              if (checked) setOverviewMap({ visible: true, collapsed: false });
+              // Closing resets overview options to match docs/plugin-api.md;
+              // use the overview's Collapse button to hide it while keeping settings.
+              else closeOverviewMapPanel(true);
+            }}
+          >
+            <MapOverviewIcon className="me-2 h-3.5 w-3.5 shrink-0" />
+            <span className="whitespace-nowrap">{t("toolbar.item.overviewMap")}</span>
+          </DropdownMenuCheckboxItem>
+        )}
+        {(showZoom ||
+          showNavigation ||
+          showReset ||
+          showSetView ||
+          showSplitView ||
+          showOverviewMap) &&
           showColorVision && <DropdownMenuSeparator />}
         {showColorVision && (
           <DropdownMenuSub>
@@ -356,12 +418,28 @@ export function ViewMenu({
             </DropdownMenuSubContent>
           </DropdownMenuSub>
         )}
+        {showOffscreenArrows && (
+          <DropdownMenuCheckboxItem
+            checked={offscreenFeatureArrows}
+            onCheckedChange={(checked: boolean) => {
+              const { preferences, setPreferences } = useAppStore.getState();
+              setPreferences({
+                ...preferences,
+                map: { ...preferences.map, offscreenFeatureArrows: Boolean(checked) },
+              });
+            }}
+          >
+            <span className="whitespace-nowrap">{t("toolbar.item.offscreenFeatureArrows")}</span>
+          </DropdownMenuCheckboxItem>
+        )}
         {(showZoom ||
           showNavigation ||
           showReset ||
           showSetView ||
           showSplitView ||
-          showColorVision) &&
+          showOverviewMap ||
+          showColorVision ||
+          showOffscreenArrows) &&
           showRenderingEngine && <DropdownMenuSeparator />}
         {showRenderingEngine && (
           <DropdownMenuSub>
@@ -406,6 +484,41 @@ export function ViewMenu({
           showSplitView ||
           showColorVision ||
           showRenderingEngine) &&
+          showTouchUi && <DropdownMenuSeparator />}
+        {showTouchUi && (
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>
+              <Smartphone className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap">{t("settings.layout.touchUi")}</span>
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              <DropdownMenuRadioGroup
+                value={touchUiMode}
+                onValueChange={(value: string) => {
+                  if (value === "auto" || value === "touch" || value === "desktop") {
+                    setTouchUiMode(value);
+                  }
+                }}
+              >
+                {TOUCH_UI_MODES.map((mode) => (
+                  <DropdownMenuRadioItem key={mode} value={mode}>
+                    <span className="whitespace-nowrap">
+                      {t(`settings.layout.touchUiMode.${mode}`)}
+                    </span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        )}
+        {(showZoom ||
+          showNavigation ||
+          showReset ||
+          showSetView ||
+          showSplitView ||
+          showColorVision ||
+          showRenderingEngine ||
+          showTouchUi) &&
           showExternal && <DropdownMenuSeparator />}
         {showGoogleMaps && (
           <DropdownMenuItem onSelect={onViewInGoogleMaps}>

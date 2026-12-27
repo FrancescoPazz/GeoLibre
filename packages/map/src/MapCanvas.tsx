@@ -11,14 +11,19 @@ import {
   createPointerElevationResolver,
   effectiveLayerRenderState,
   getActiveEllipsoid,
+  getGeoArrowColumnValue,
+  getGeoArrowFeature,
   IDENTIFY_ALL_LAYERS_ID,
   identifyAllIncludes,
   isDuckDBQueryLayer,
   isMapClickClaimed,
   isPopupClickEnabled,
-  isPopupHoverEnabled,
+  MAP_CRS_CHANGE_EVENT,
+  comparePinFor,
+  wantsHoverTooltip,
   NETCDF_IMAGE_SOURCE_KIND,
   resolveLayerCapabilities,
+  resolveLayerGeoArrow,
   resolvePopupMaxWidth,
   useAppStore,
   type GeoLibreLayer,
@@ -28,16 +33,21 @@ import * as maplibregl from "maplibre-gl";
 import type { Feature } from "geojson";
 import { memo, useEffect, useMemo, useRef } from "react";
 import { circleLayerId, markerLayerId } from "./geojson-loader";
+import { getActiveMapCrs } from "./active-map-crs";
+import { keepNearestHiddenPoints } from "./hidden-points";
 import { identifyStyleLayerIds } from "./identify-layer-ids";
 import {
   attachFeatureSelection,
   FEATURE_SELECTION_BEGIN_EVENT,
   type FeatureSelectionMap,
 } from "./map-feature-selection";
+import { queryIdentifyFeatures } from "./touch-identify";
 import { isGlobeControlToggleClick } from "./globe-control-toggle";
 import { createGlobalIdentifyHitDeduper } from "./identify-all";
 import {
   duckDBBridge,
+  elevation3dBridge,
+  isElevation3dVectorLayer,
   fetchServiceIdentifyProperties,
   isAbortError,
   isBridgedRasterIdentifyLayer,
@@ -75,7 +85,12 @@ import {
 } from "./map-identify-lifecycle";
 import { applySelectionHighlight, resolveHighlightIds, selectionFitKey } from "./map-selection";
 import { createMapResizeScheduler } from "./map-resize";
-import { type MapDiagnosticEvent, summarizeDiagnosticTile } from "./map-diagnostic";
+import { useBasemapLabelLanguage } from "./use-basemap-label-language";
+import {
+  type MapDiagnosticEvent,
+  summarizeDiagnosticError,
+  summarizeDiagnosticTile,
+} from "./map-diagnostic";
 import "maplibre-gl/dist/maplibre-gl.css";
 import "maplibre-gl-layer-control/style.css";
 import "./layer-control-overrides.css";
@@ -126,18 +141,29 @@ function setMapLibreIdentifyCursor(map: maplibregl.Map, active: boolean): void {
   map.getCanvas().style.cursor = cursor;
 }
 
-/** The store's own copy of a feature, when the layer keeps its features inline. */
+/** The store's own copy of a feature, inline or in the layer's GeoArrow dataset. */
 function storedFeature(
   layer: GeoLibreLayer,
   featureId: string | number | undefined,
 ): Feature | null {
-  if (featureId === undefined || !layer.geojson?.features) return null;
+  if (featureId === undefined) return null;
   const wanted = String(featureId);
-  return (
-    layer.geojson.features.find(
-      (f, index) => String(f.id ?? f.properties?.id ?? index) === wanted,
-    ) ?? null
-  );
+  if (layer.geojson) {
+    return (
+      layer.geojson.features.find(
+        (f, index) => String(f.id ?? f.properties?.id ?? index) === wanted,
+      ) ?? null
+    );
+  }
+  const batch = resolveLayerGeoArrow(layer);
+  if (!batch) return null;
+  for (let index = 0; index < batch.featureCount; index++) {
+    if (String(batch.featureIds?.[index] ?? index) === wanted) {
+      const feature = getGeoArrowFeature(batch, index);
+      return feature?.geometry ? { ...feature, geometry: feature.geometry } : null;
+    }
+  }
+  return null;
 }
 
 function createIdentifyMessagePopupElement(layerName: string, message: string): HTMLElement {
@@ -146,16 +172,56 @@ function createIdentifyMessagePopupElement(layerName: string, message: string): 
 
 function findFeatureId(layer: GeoLibreLayer, feature: maplibregl.MapGeoJSONFeature): string | null {
   if (feature.id != null) return String(feature.id);
-  if (!layer.geojson) return null;
-
   const properties = feature.properties ?? {};
   const propertyKeys = Object.keys(properties);
-  const index = layer.geojson.features.findIndex((candidate) => {
-    const candidateProperties = candidate.properties ?? {};
-    return propertyKeys.every((key) => candidateProperties[key] === properties[key]);
-  });
 
-  return index >= 0 ? String(layer.geojson.features[index].id ?? index) : null;
+  if (layer.geojson) {
+    const index = layer.geojson.features.findIndex((candidate) => {
+      const candidateProperties = candidate.properties ?? {};
+      return propertyKeys.every((key) => candidateProperties[key] === properties[key]);
+    });
+
+    return index >= 0 ? String(layer.geojson.features[index].id ?? index) : null;
+  }
+
+  const batch = resolveLayerGeoArrow(layer);
+  if (!batch) return null;
+  if (batch.columns) {
+    const colIndex = new Map<string, number>();
+    for (let i = 0; i < batch.columns.names.length; i++) {
+      colIndex.set(batch.columns.names[i], i);
+    }
+    const matchedCols = propertyKeys.map((key) => {
+      const idx = colIndex.get(key);
+      return [key, idx !== undefined ? batch.columns!.columns[idx] : undefined] as const;
+    });
+    for (let index = 0; index < batch.featureCount; index++) {
+      let matched = true;
+      for (let c = 0; c < matchedCols.length; c++) {
+        const [key, column] = matchedCols[c];
+        const value = column ? getGeoArrowColumnValue(column, index) : undefined;
+        if (value !== properties[key]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const rawId = batch.featureIds ? batch.featureIds[index] : undefined;
+        return String(rawId ?? index);
+      }
+    }
+    return null;
+  }
+  if (batch.properties) {
+    for (let index = 0; index < batch.featureCount; index++) {
+      const candidateProperties = batch.properties[index] ?? {};
+      if (propertyKeys.every((key) => candidateProperties[key] === properties[key])) {
+        const rawId = batch.featureIds ? batch.featureIds[index] : undefined;
+        return String(rawId ?? index);
+      }
+    }
+  }
+  return null;
 }
 
 function recordFromUnknown(value: unknown): Record<string, unknown> | null {
@@ -223,7 +289,7 @@ function mapErrorDiagnosticEvent(event: maplibregl.ErrorEvent): MapDiagnosticEve
       dataType: eventRecord?.dataType,
       sourceDataType: eventRecord?.sourceDataType,
       tile: summarizeDiagnosticTile(eventRecord?.tile),
-      error: event.error,
+      error: summarizeDiagnosticError(event.error),
     }),
     source,
     status,
@@ -256,10 +322,12 @@ export const MapCanvas = memo(function MapCanvas({
   const basemapVisible = useAppStore((s) => s.basemapVisible);
   const basemapOpacity = useAppStore((s) => s.basemapOpacity);
   const blankBackgroundColor = useAppStore((s) => s.blankBackgroundColor);
+  const basemapLabelLanguage = useBasemapLabelLanguage();
   const mapPreferences = useAppStore((s) => s.preferences.map);
   const mapView = useAppStore((s) => s.mapView);
   const layers = useAppStore((s) => s.layers);
   const hoverTooltipsEnabled = useAppStore((s) => s.hoverTooltipsEnabled);
+  const comparePinLayerId = useAppStore((s) => s.comparePin?.layerId ?? null);
   const layerGroups = useAppStore((s) => s.layerGroups);
   const layerGroupsRef = useRef(layerGroups);
   // Read by the photo-popup effect, which rebinds only on photo-layer changes.
@@ -274,6 +342,7 @@ export const MapCanvas = memo(function MapCanvas({
   const selectedFeatureIds = useAppStore((s) => s.selectedFeatureIds);
   const identifyLayerId = useAppStore((s) => s.identifyLayerId);
   const zoomToSelectedFeature = useAppStore((s) => s.ui.zoomToSelectedFeature);
+  const showEdgeLengths = useAppStore((s) => s.ui.showEdgeLengths);
   const selectFeature = useAppStore((s) => s.selectFeature);
   const selectLayer = useAppStore((s) => s.selectLayer);
   const setMapView = useAppStore((s) => s.setMapView);
@@ -287,6 +356,18 @@ export const MapCanvas = memo(function MapCanvas({
   // without re-creating the map when the consent flag changes.
   const canUseRemoteElevationRef = useRef<() => boolean>(() => true);
   canUseRemoteElevationRef.current = canUseRemoteElevation ?? (() => false);
+
+  const restoreAfterStyleLoad = (target: MapController | null) => {
+    if (!target) return;
+    const state = useAppStore.getState();
+    target.setBasemapVisible(state.basemapVisible);
+    target.setBasemapOpacity(state.basemapOpacity);
+    target.highlightFeature(
+      state.layers.find((layer) => layer.id === state.selectedLayerId),
+      resolveHighlightIds(state),
+    );
+    onControllerReadyRef.current?.();
+  };
 
   // loadProject resets the readout, but a lookup already in flight for the
   // previous project would repaint it a moment later -- including Earth to
@@ -340,6 +421,9 @@ export const MapCanvas = memo(function MapCanvas({
       styleUrl: basemapStyleUrl,
       mapView,
       mapPreferences,
+      onBasemapStyleRecovered: () => {
+        restoreAfterStyleLoad(mc);
+      },
     });
     controller.current = mc;
     if (controllerRef) controllerRef.current = mc;
@@ -431,15 +515,8 @@ export const MapCanvas = memo(function MapCanvas({
     };
     map.getContainer().addEventListener("click", handleProjectionControlClick);
     map.on("load", () => {
-      const state = useAppStore.getState();
-      mc.setBasemapVisible(state.basemapVisible);
-      mc.setBasemapOpacity(state.basemapOpacity);
-      mc.highlightFeature(
-        state.layers.find((layer) => layer.id === state.selectedLayerId),
-        resolveHighlightIds(state),
-      );
       updateView();
-      onControllerReadyRef.current?.();
+      restoreAfterStyleLoad(mc);
     });
 
     const disposeResizeScheduler = createMapResizeScheduler({
@@ -447,7 +524,38 @@ export const MapCanvas = memo(function MapCanvas({
       container: containerRef.current,
     });
 
+    // When `mapCrs` changes (e.g. switching to or from EPSG:2056), MapController
+    // swaps the map style directly without changing `basemapStyleUrl`. Notify
+    // `onControllerReady` once the replacement style finishes loading so plugin
+    // raster/vector/effect layers are restored onto the new style instead of
+    // disappearing. If a basemap change happens concurrently, both `style.load`
+    // listeners may fire for the same swap, which is idempotent.
+    let lastCrsId = getActiveMapCrs(map)?.id ?? null;
+    let crsStyleLoadPending = false;
+    const handleCrsStyleLoad = () => {
+      if (!crsStyleLoadPending) return;
+      crsStyleLoadPending = false;
+      restoreAfterStyleLoad(mc);
+    };
+    const handleMapCrsChange = () => {
+      // Only react when this map instance's own active CRS ID changed.
+      const nextCrsId = getActiveMapCrs(map)?.id ?? null;
+      if (nextCrsId === lastCrsId) return;
+      lastCrsId = nextCrsId;
+      crsStyleLoadPending = true;
+      map.off("style.load", handleCrsStyleLoad);
+      map.once("style.load", handleCrsStyleLoad);
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener(MAP_CRS_CHANGE_EVENT, handleMapCrsChange);
+    }
+
     return () => {
+      crsStyleLoadPending = false;
+      if (typeof window !== "undefined") {
+        window.removeEventListener(MAP_CRS_CHANGE_EVENT, handleMapCrsChange);
+      }
+      map.off("style.load", handleCrsStyleLoad);
       disposeResizeScheduler();
       pointerElevation.dispose();
       map.getContainer().removeEventListener("click", handleProjectionControlClick);
@@ -466,14 +574,7 @@ export const MapCanvas = memo(function MapCanvas({
     if (!map || prevBasemap.current === basemapStyleUrl) return;
     prevBasemap.current = basemapStyleUrl;
     map.once("style.load", () => {
-      const state = useAppStore.getState();
-      controller.current?.setBasemapVisible(state.basemapVisible);
-      controller.current?.setBasemapOpacity(state.basemapOpacity);
-      controller.current?.highlightFeature(
-        state.layers.find((layer) => layer.id === state.selectedLayerId),
-        resolveHighlightIds(state),
-      );
-      onControllerReadyRef.current?.();
+      restoreAfterStyleLoad(controller.current);
     });
     controller.current?.setStyle(basemapStyleUrl);
     // Switching the active body without moving the camera -- the planet switcher
@@ -494,6 +595,10 @@ export const MapCanvas = memo(function MapCanvas({
   useEffect(() => {
     controller.current?.setBasemapOpacity(basemapOpacity);
   }, [basemapOpacity]);
+
+  useEffect(() => {
+    controller.current?.setBasemapLabelLanguage(basemapLabelLanguage);
+  }, [basemapLabelLanguage]);
 
   useEffect(() => {
     controller.current?.setBlankBackgroundColor(blankBackgroundColor);
@@ -517,28 +622,46 @@ export const MapCanvas = memo(function MapCanvas({
     controller.current?.waitAndSyncLayers(renderLayers);
   }, [renderLayers]);
 
+  const lastPointerTypeRef = useRef<string | null>(null);
+
   useEffect(() => {
     const map = controller.current?.getMap();
     if (!map) return;
-    return attachFeatureSelection(map as unknown as FeatureSelectionMap, {
+    const canvas = map.getCanvas();
+    const recordPointerType = (event: PointerEvent) => {
+      lastPointerTypeRef.current = event.pointerType;
+    };
+    canvas.addEventListener("pointerdown", recordPointerType, { passive: true });
+    const detachSelection = attachFeatureSelection(map as unknown as FeatureSelectionMap, {
       state: {
         active: featureSelectionActive,
         cancel: cancelFeatureSelection,
       },
       featureIdAtPoint: (layer, point) => {
         const queryIds = identifyStyleLayerIds(layer).filter((id) => map.getLayer(id));
-        const rendered = map.queryRenderedFeatures(
-          [
-            [point.x - 4, point.y - 4],
-            [point.x + 4, point.y + 4],
-          ],
-          { layers: queryIds },
+        const rendered = queryIdentifyFeatures(
+          (geometry, options) =>
+            keepNearestHiddenPoints(
+              map.queryRenderedFeatures(
+                geometry as maplibregl.PointLike | [maplibregl.PointLike, maplibregl.PointLike],
+                options,
+              ),
+              map.unproject([point.x, point.y]),
+            ),
+          point,
+          queryIds,
+          lastPointerTypeRef.current,
+          4,
         );
         return rendered[0] ? findFeatureId(layer, rendered[0]) : null;
       },
       onDiagnostic: (event) => onMapDiagnosticEventRef.current?.(event),
       onEnd: () => setMapLibreIdentifyCursor(map, Boolean(useAppStore.getState().identifyLayerId)),
     });
+    return () => {
+      canvas.removeEventListener("pointerdown", recordPointerType);
+      detachSelection();
+    };
   }, []);
 
   // Stable key over just the geotagged-photo layer ids, so the photo-click
@@ -587,6 +710,12 @@ export const MapCanvas = memo(function MapCanvas({
       previousDuckDBSelectionLayerId.current = null;
     }
   }, [layers, selectedLayerId, selectedFeatureId, selectedFeatureIds, zoomToSelectedFeature]);
+
+  // Side lengths of the selected polygons. The controller keeps the highlighted
+  // features, so switching this on labels the current selection immediately.
+  useEffect(() => {
+    controller.current?.setEdgeLengthLabels(showEdgeLengths);
+  }, [showEdgeLengths]);
 
   useEffect(() => {
     const map = controller.current?.getMap();
@@ -644,10 +773,13 @@ export const MapCanvas = memo(function MapCanvas({
         const hits: GlobalIdentifyHit[] = [];
         const acceptHit = createGlobalIdentifyHitDeduper();
         const queryLayerIds = [...owners.keys()];
-        const rendered =
-          queryLayerIds.length === 0
-            ? []
-            : map.queryRenderedFeatures(event.point, { layers: queryLayerIds });
+        const rendered = queryIdentifyFeatures(
+          (geometry, options) =>
+            keepNearestHiddenPoints(map.queryRenderedFeatures(geometry, options), event.lngLat),
+          event.point,
+          queryLayerIds,
+          lastPointerTypeRef.current,
+        );
         for (const feature of rendered) {
           const owner = owners.get(feature.layer.id);
           if (!owner) continue;
@@ -659,6 +791,19 @@ export const MapCanvas = memo(function MapCanvas({
           };
           if (!acceptHit(hit.layer.id, hit.featureId, feature)) continue;
           hits.push(hit);
+        }
+
+        // Nor do vector layers drawn in 3D.
+        for (const candidate of eligibleLayers) {
+          if (!isElevation3dVectorLayer(candidate)) continue;
+          const result = elevation3dBridge()?.identifyLayerAtPoint?.(candidate.id, event.point);
+          if (!result) continue;
+          hits.push({
+            layer: candidate,
+            properties: result.properties,
+            feature: result.feature,
+            featureId: result.featureId,
+          });
         }
 
         // DuckDB query layers draw through deck.gl, so they own no MapLibre
@@ -676,6 +821,30 @@ export const MapCanvas = memo(function MapCanvas({
             properties: result.properties,
             featureId: result.featureId,
           });
+        }
+
+        // Binary GeoArrow layers rendered via the shared deck.gl overlay also
+        // bypass MapLibre style layers; only pick eligible layers actually on the deck host.
+        if ((controller.current?.getGeoArrowDeckDescriptors().length ?? 0) > 0) {
+          const deckPickRadius = lastPointerTypeRef.current === "touch" ? 14 : 5;
+          for (const candidate of eligibleLayers) {
+            if (!controller.current?.isGeoArrowDeckLayer(candidate.id)) continue;
+            const result = controller.current.identifyGeoArrowLayerAtPoint(
+              candidate.id,
+              {
+                x: event.point.x,
+                y: event.point.y,
+              },
+              deckPickRadius,
+            );
+            if (!result) continue;
+            hits.push({
+              layer: candidate,
+              properties: result.properties,
+              feature: result.feature,
+              featureId: result.featureId,
+            });
+          }
         }
 
         const activate = (hit: GlobalIdentifyHit) => {
@@ -747,6 +916,7 @@ export const MapCanvas = memo(function MapCanvas({
             isPixelIdentifyLayer(candidate) ||
             isBridgedRasterIdentifyLayer(candidate) ||
             candidate.type === "cog" ||
+            candidate.type === "zarr" ||
             candidate.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND,
         );
         if (asyncLayers.length === 0) {
@@ -796,7 +966,10 @@ export const MapCanvas = memo(function MapCanvas({
               // NetCDF dialog marks these layers `pixelIdentify` too, and that
               // branch reads through the Time Slider bridge, which knows
               // nothing about a retained NetCDF grid.
-              if (candidate.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND) {
+              if (
+                candidate.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND ||
+                candidate.type === "zarr"
+              ) {
                 const result = await identifyRasterLayerAt?.(
                   candidate,
                   [event.lngLat.lng, event.lngLat.lat],
@@ -891,6 +1064,9 @@ export const MapCanvas = memo(function MapCanvas({
     // Likewise for a NetCDF grid baked to pixels: useNetcdfIdentify reads its
     // retained grid directly, and the image layer has no features to query.
     if (layer.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND) return;
+
+    // And for a Zarr cube: useZarrIdentify reads the value through the renderer.
+    if (layer.type === "zarr") return;
 
     setMapLibreIdentifyCursor(map, true);
 
@@ -1138,15 +1314,60 @@ export const MapCanvas = memo(function MapCanvas({
         return;
       }
 
+      const isGeoArrowDeck = controller.current?.isGeoArrowDeckLayer(layer.id) === true;
+      if (isElevation3dVectorLayer(layer) || isGeoArrowDeck) {
+        const deckPickRadius = lastPointerTypeRef.current === "touch" ? 14 : 5;
+        const result = isGeoArrowDeck
+          ? controller.current?.identifyGeoArrowLayerAtPoint(
+              layer.id,
+              {
+                x: event.point.x,
+                y: event.point.y,
+              },
+              deckPickRadius,
+            )
+          : elevation3dBridge()?.identifyLayerAtPoint?.(layer.id, event.point);
+        if (!result) {
+          clearIdentifyResult();
+          return;
+        }
+        const content = createIdentifyPopupElement(
+          layer.name,
+          result.properties,
+          result.featureId ?? undefined,
+          {
+            popup: layer.popup,
+            fieldVisibility: layer.fieldVisibility,
+            feature: result.feature,
+            zoom: map.getZoom(),
+            rank: { layer, labels: identifyAllLabels.rank },
+          },
+        );
+        const editRow = createIdentifyEditActionsElement(
+          layer,
+          result.featureId,
+          identifyEditActionsRef.current,
+          identifyAllLabels,
+          () => removeIdentifyPopup(),
+        );
+        if (editRow) content.firstElementChild?.after(editRow);
+        showResolvedHitPopup(content, result.featureId);
+        return;
+      }
+
       const queryLayerIds = identifyStyleLayerIds(layer).filter((id) => map.getLayer(id));
       if (queryLayerIds.length === 0) {
         clearIdentifyResult();
         return;
       }
 
-      const [feature] = map.queryRenderedFeatures(event.point, {
-        layers: queryLayerIds,
-      });
+      const [feature] = queryIdentifyFeatures(
+        (geometry, options) =>
+          keepNearestHiddenPoints(map.queryRenderedFeatures(geometry, options), event.lngLat),
+        event.point,
+        queryLayerIds,
+        lastPointerTypeRef.current,
+      );
       if (!feature) {
         clearIdentifyResult();
         return;
@@ -1162,6 +1383,7 @@ export const MapCanvas = memo(function MapCanvas({
           fieldVisibility: layer.fieldVisibility,
           feature,
           zoom: map.getZoom(),
+          rank: { layer, labels: identifyAllLabels.rank },
           footer: resolveIdentifyPopupFooter(
             identifyPopupExtras,
             clickLocation(),
@@ -1200,6 +1422,7 @@ export const MapCanvas = memo(function MapCanvas({
       // Starting a selection gesture turns Identify off, so this cleanup runs
       // after the gesture has already claimed the crosshair — leave its cursor
       // alone rather than resetting it out from under the drawing.
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally reads live ref at cleanup time to check whether a selection gesture claimed the crosshair
       if (!featureSelectionActive.current) setMapLibreIdentifyCursor(map, false);
     };
   }, [
@@ -1319,28 +1542,31 @@ export const MapCanvas = memo(function MapCanvas({
 
   // Hover tooltips (#2113): a lightweight tip following the pointer over the
   // layers whose author turned one on, showing the fields they flagged for
-  // hover. Keyed on the ids AND the popup blocks, so editing the tooltip's
-  // fields in the Style panel rebinds immediately.
-  const hoverTooltipKey = useMemo(
-    () =>
-      !hoverTooltipsEnabled
-        ? ""
-        : layers
-            // Group-aware, like the Identify handler and the selection query: a
-            // layer whose own switch is on can still be hidden by its group, and
-            // binding pointer handlers to it would be binding to something the
-            // user cannot see. `applyGroupEffects` also sets the synced MapLibre
-            // layer's visibility to `none`, so nothing fires today either way —
-            // this keeps the two from drifting if that ever stops being true.
-            .filter(
-              (layer) =>
-                effectiveLayerRenderState(layer, layerGroups).visible &&
-                isPopupHoverEnabled(layer.popup),
-            )
-            .map((layer) => `${layer.id}\u0000${JSON.stringify(layer.popup ?? {})}`)
-            .join("\u0001"),
-    [layers, layerGroups, hoverTooltipsEnabled],
-  );
+  // hover, and over the layer of a feature pinned for comparison, showing how
+  // the hovered feature differs. Keyed on the ids AND the popup blocks, so
+  // editing the tooltip's fields in the Style panel rebinds immediately.
+  const hoverTooltipKey = useMemo(() => {
+    const state = {
+      hoverTooltipsEnabled,
+      comparePin: comparePinLayerId ? useAppStore.getState().comparePin : null,
+    };
+    return (
+      layers
+        // Group-aware, like the Identify handler and the selection query: a
+        // layer whose own switch is on can still be hidden by its group, and
+        // binding pointer handlers to it would be binding to something the
+        // user cannot see. `applyGroupEffects` also sets the synced MapLibre
+        // layer's visibility to `none`, so nothing fires today either way —
+        // this keeps the two from drifting if that ever stops being true.
+        .filter(
+          (layer) =>
+            effectiveLayerRenderState(layer, layerGroups).visible &&
+            wantsHoverTooltip(layer, state),
+        )
+        .map((layer) => `${layer.id}\u0000${JSON.stringify(layer.popup ?? {})}`)
+        .join("\u0001")
+    );
+  }, [layers, layerGroups, hoverTooltipsEnabled, comparePinLayerId]);
 
   useEffect(() => {
     const map = controller.current?.getMap();
@@ -1395,16 +1621,19 @@ export const MapCanvas = memo(function MapCanvas({
       }
       // Read the layer from the store rather than from a captured array, so an
       // edit to the tooltip's fields shows on the very next pointer move.
-      const layer = useAppStore.getState().layers.find((item) => item.id === next.layerId);
-      if (!layer) {
+      const state = useAppStore.getState();
+      const layer = state.layers.find((item) => item.id === next.layerId);
+      if (!layer || !wantsHoverTooltip(layer, state)) {
         removeTooltip();
         return;
       }
+      const pin = comparePinFor(layer.id, state);
       const content = createHoverTooltipElement(layer.name, next.feature.properties ?? {}, {
         popup: layer.popup,
         fieldVisibility: layer.fieldVisibility,
         feature: next.feature,
         zoom: map.getZoom(),
+        compare: pin ? { pin, labels: identifyLabelsRef.current.compare } : null,
       });
       if (!content) {
         removeTooltip();
@@ -1434,14 +1663,14 @@ export const MapCanvas = memo(function MapCanvas({
 
     /** Build the pointer handler for one hovered layer. */
     const moveHandlerFor = (layerId: string) => (event: maplibregl.MapLayerMouseEvent) => {
-      // A selection gesture owns the pointer while it draws, and the Identify
-      // crosshair means the user is about to click for the full popup: neither
-      // wants a tip trailing the cursor.
-      if (featureSelectionActive.current || useAppStore.getState().identifyLayerId) {
+      // A selection gesture owns the pointer while it draws, so it does not
+      // want a tip trailing the cursor. Identify mode still allows hover tips
+      // so users can preview a feature before clicking for the full popup.
+      if (featureSelectionActive.current) {
         removeTooltip();
         return;
       }
-      const feature = event.features?.[0];
+      const [feature] = keepNearestHiddenPoints(event.features ?? [], event.lngLat);
       if (!feature) {
         removeTooltip();
         return;
@@ -1481,26 +1710,31 @@ export const MapCanvas = memo(function MapCanvas({
     };
 
     bind();
+    // Clicking a feature opens its Identify popup, so clear any hover tip on
+    // click instead of leaving it sitting beside the newly opened popup.
+    // Moving off the canvas (e.g. onto an open Identify popup or side panel)
+    // does not always fire layer `mouseleave`, so clear on map `mouseout` too.
+    map.on("click", removeTooltip);
+    map.on("mouseout", removeTooltip);
     // syncLayers creates the style layers and then dispatches this event, so
     // re-bind on it to catch layers that did not exist yet on the first run.
     window.addEventListener("geolibre-layer-labels-change", bind);
-    // A selection gesture takes the pointer the same way Identify does, and can
-    // be armed from a menu with the cursor sitting still on a hovered feature.
+    // A selection gesture takes the pointer and can be armed from a menu with
+    // the cursor sitting still on a hovered feature.
     window.addEventListener(FEATURE_SELECTION_BEGIN_EVENT, removeTooltip);
-    // Identify is armed from the toolbar, with no pointer event to hide a tip
-    // that is already open. `mouseleave` does not fire under a motionless
-    // cursor, so without this the tooltip would sit there while the Identify
-    // popup opened beside it. Same off->on guard as the photo-popup effect:
-    // this listener runs on every store change, so testing the current value
-    // alone would keep clearing a tip the user is still reading.
-    const unsubscribeIdentify = useAppStore.subscribe((state, prev) => {
-      if (state.identifyLayerId && !prev.identifyLayerId) removeTooltip();
+    // A pin change re-keys this effect only when it changes which layers want a
+    // tip, so a comparison could outlive "Stop comparing" (or show the old pin)
+    // under a motionless cursor. Drop it; the next move draws the right tip.
+    const unsubscribeCompare = useAppStore.subscribe((state, prev) => {
+      if (state.comparePin !== prev.comparePin) removeTooltip();
     });
 
     return () => {
+      map.off("click", removeTooltip);
+      map.off("mouseout", removeTooltip);
       window.removeEventListener("geolibre-layer-labels-change", bind);
       window.removeEventListener(FEATURE_SELECTION_BEGIN_EVENT, removeTooltip);
-      unsubscribeIdentify();
+      unsubscribeCompare();
       unbind();
       removeTooltip();
     };
@@ -1509,9 +1743,12 @@ export const MapCanvas = memo(function MapCanvas({
   // applyStoreView, not applyView: the store's echo of a view the map itself
   // wrote on moveend must not jump, or it stops any camera move a plugin or
   // script started since (issue #3083).
+  const mapViewLng = mapView.center[0];
+  const mapViewLat = mapView.center[1];
   useEffect(() => {
     controller.current?.applyStoreView(mapView);
-  }, [mapView.center[0], mapView.center[1], mapView.zoom, mapView.bearing, mapView.pitch]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on camera primitives so equal-valued mapView objects do not re-apply
+  }, [mapViewLng, mapViewLat, mapView.zoom, mapView.bearing, mapView.pitch]);
 
   // The map container sits inside a host element React owns. A control may
   // reparent the container (the Time Slider wraps it in a flex column to dock

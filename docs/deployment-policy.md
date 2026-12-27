@@ -45,8 +45,9 @@ What each section does today:
   whole; fields are not merged. An omitted, empty (`{}`), or invalid interface
   leaves the legacy profile eligible.
 - `plugins.registryUrl` sets the plugin registry. `allowed`, `blocked` and
-  `sideload` gate external plugin loads and installs; `defaultActive` seeds
-  activation in fresh projects.
+  `sideload` gate external plugin loads and installs; `disabledBuiltins` turns
+  built-in plugins off so they stay inactive and are not loaded on startup;
+  `defaultActive` seeds activation in fresh projects.
 - `services`, `sharing`, `geolens`, `osm` and `branding.appName` override the
   matching `GEOLIBRE_*` deployment settings. `sharing.embedOrigins: []` turns
   the embed API off.
@@ -90,6 +91,7 @@ For capability details and Docker route enforcement, see
     "registryUrl": "https://plugins.example.com/registry.json",
     "allowed": ["acme-tools"],
     "blocked": ["bad-plugin"],
+    "disabledBuiltins": ["maplibre-atmosphere-effects", "maplibre-deckgl-viz"],
     "sideload": false,
     "defaultActive": ["acme-tools"]
   },
@@ -113,7 +115,7 @@ For capability details and Docker route enforcement, see
   },
   "geolens": { "url": "same-origin" },
   "osm": { "overpassUrl": "https://overpass.example.com/api/interpreter" },
-  "ai": { "enabled": true, "model": "gpt-5-mini" },
+  "ai": { "enabled": true, "model": "openai/gpt-5.6-luna" },
   "branding": { "appName": "Acme Maps", "welcome": false }
 }
 ```
@@ -156,6 +158,7 @@ An array of the capability names from
 | `registryUrl` | string | Plugin marketplace registry URL, absolute or relative to the app. |
 | `allowed` | string[] | External plugin ids allowed to load. Omit for any; `[]` for none. |
 | `blocked` | string[] | External plugin ids never loaded. |
+| `disabledBuiltins` | string[] | Built-in plugin ids disabled by policy (inactive on startup and project restore, prevented from activating or loading lazily). |
 | `sideload` | boolean | Allow installing from a manifest URL, zip, directory or project file (default true). |
 | `defaultActive` | string[] | Plugin ids active in a fresh project. |
 | `openPanel` | string | Panel id to open automatically on startup in a fresh project. |
@@ -222,7 +225,21 @@ An id in `blocked` is never loaded, even if it is also in `allowed`. When
 The evaluator checks sideload permission first, then `blocked`, then `allowed`.
 Bundled drop-ins under `public/plugins/` are exempt from `allowed` and
 `sideload`, but still honor `blocked`. Built-in plugins are not external plugins
-and are not governed by these load restrictions.
+and are not governed by `allowed`, `blocked`, or `sideload`; use
+`disabledBuiltins` to turn built-in plugins off.
+
+`disabledBuiltins` disables built-in plugins by id (for example
+`maplibre-atmosphere-effects` or `maplibre-deckgl-viz`). Unlike
+`interface.hiddenPlugins` — which only hides menu toggles while leaving
+`activeByDefault` built-ins running — a built-in plugin listed in
+`disabledBuiltins` is not activated in a fresh project, is skipped during
+project restore (preserving any saved project entries for compatible
+deployments), cannot be activated from menus, deep links (`?plugin=`), URL
+parameter handlers, or the AI assistant, and never triggers its lazy module
+import. Non-built-in ids listed in `disabledBuiltins` are ignored. Note that
+disabling `maplibre-layer-control` hides the on-map layer control widget across
+engines while leaving the Layers sidebar intact, and does not remove the shared
+map-controller bundle bytes.
 
 For URL plugins, GeoLibre must fetch `plugin.json` to learn the id. A denied id
 never has its entry or stylesheet fetched or its code imported. Denials appear
@@ -338,6 +355,91 @@ data source.
 Like the rest of the policy this is client-side: it stops GeoLibre from
 requesting those tiles, not a modified client.
 
+## Read-only deployment Layer Library (`layerLibrary`)
+
+A deployment can publish a curated set of preconfigured layers (PMTiles, Zarr, vector/raster tiles, GeoJSON URLs, and other Layer Library entries) by pointing `layerLibrary.url` at a standard `geolibre-layer-library` JSON bundle (the same format exported by **Browser -> My Data**):
+
+```json
+{
+  "version": 1,
+  "layerLibrary": {
+    "url": "/layers/library.json"
+  }
+}
+```
+
+- `url` may be absolute (`https://...`) or relative to the app (such as `/layers/library.json`). `GEOLIBRE_LAYER_LIBRARY_URL` sets the same field on Docker, and `VITE_GEOLIBRE_LAYER_LIBRARY_URL` sets it at build time. The variable on Docker and the field in a group policy accept `https://` URLs, `http://` on loopback hosts, and app-relative URLs. A bundle on another host must allow the app's origin with CORS. A relative URL reads a file served with the web app, so use an absolute URL for the desktop app.
+- A vector PMTiles entry must list its layers in `source.sourceLayers`, and a Zarr entry must name its `source.variable`. GeoLibre fills in the other rendering metadata when an entry leaves it out.
+- GeoLibre fetches the bundle separately after startup so a slow or unreachable bundle never delays initial rendering. If loading or parsing fails, the Browser panel's **Shared layers** section reports the failure and logs details to the console while the rest of the app continues working.
+- Entries appear in the read-only **Shared layers** section of the Browser panel next to **My Data** (without Rename, Delete, or Export actions), are kept separate from IndexedDB persistence, and have their IDs prefixed with `deployment:` so user imports cannot overwrite them.
+- Entries cannot refer to files on the user's machine. GeoLibre removes local path fields such as `sourcePath`, ignores entries whose source is a local file, and, in the desktop app, ignores entries whose URL is relative. Embed the features or use an absolute URL instead. Bundles that users import into **My Data** themselves are not affected.
+- Each entry may include a `capabilities` object of boolean UI flags (for example `{ "export": false }`), which is copied onto layers added from the entry. Capabilities only limit what the UI offers; they are not access control.
+- Plugins can inspect and add entries through `app.listLayerLibrary?.()` and `app.addLayerFromLibrary?.(entryId, options)`.
+
+## Group-specific deployment policies
+
+Organizations running a compatible projects server can assign complete
+`deployment.json` (version 1) policies to GeoLibre groups with an explicit
+integer priority (see [Projects and Identity API: Group deployment policies](server-api.md#group-deployment-policies)).
+
+Lifecycle on both web and desktop:
+
+- **Before sign-in:** GeoLibre applies the normal startup `deployment.json`
+  policy.
+- **After sign-in:** GeoLibre requests `GET /api/deployment-policy/effective`
+  from the configured projects server. The server resolves the user's accepted
+  GeoLibre organization and group memberships (including memberships populated
+  by OIDC group mappings or SCIM) and returns the single highest-priority
+  matching group policy (never merging competing policies).
+- **Dynamic application:** When a valid group policy matches, it replaces the
+  active deployment policy as a complete `deployment.json` document (not merged
+  with the startup policy) across capabilities, interface profile (hidden menus,
+  items, and data-source types), external plugin controls (`allowed`, `blocked`,
+  `sideload`, `registryUrl`, `bundled`, `defaultActive`), curated service
+  catalogs, the shared Layer Library (`layerLibrary`), regional basemaps,
+  branding, and endpoints. Because each group policy is complete:
+  - an explicit `capabilities` list replaces the startup list (allowing a
+    signed-in group such as Analysts to receive wider capabilities than a
+    locked-down pre-sign-in policy), while omitting `capabilities` retains any
+    startup `deployment.json` capability restriction rather than resetting to
+    the default full grant;
+  - plugin controls (`allowed`, `blocked`, `sideload`) come strictly from the
+    group policy's `plugins` section, so any base plugin restriction you want
+    enforced for a group must be declared in that group's policy;
+  - two security invariants are never overridden by remote group policies:
+    `plugins.fileAccess` is always ignored (machine-wide `deployment.json`
+    only), and remote `sharing.shareUrl` overrides are ignored except for
+    `"off"` so group policies cannot redirect member credentials to another
+    host.
+- **Unmatched users or older servers:** When no group assignment matches
+  (`policy: null`) or the server does not implement the endpoint (`404`),
+  GeoLibre keeps the normal startup policy unchanged.
+- **Sign-out and account switching:** GeoLibre immediately restores the normal
+  startup policy before fetching any new identity's policy. Group-policy
+  interface profiles are kept ephemeral in memory and are never persisted to
+  `localStorage`, so no layout, catalog, plugin, or policy state leaks across
+  identities.
+- **Retrieval or validation failure:** If fetching or strictly validating the
+  group policy fails, GeoLibre restores the normal startup policy and displays
+  a warning notification rather than retaining a previous identity's policy.
+
+Group deployment policies are client-side experience controls. They do not
+authorize access to underlying data or services, do not replace project
+permissions, and do not change a container's startup-configured nginx route
+enforcement.
+
+> **Important trust boundary and replacement rules:** Because a matched group
+> policy replaces the startup `deployment.json` as a complete document (rather
+> than merging fields), any startup IT restrictions in `plugins.blocked`,
+> `plugins.allowed`, `plugins.sideload: false`, `services.builtins: false`, or
+> explicit `capabilities` are replaced unless repeated in the group policy
+> (the only exceptions are `plugins.fileAccess`, which is always ignored;
+> `sharing.shareUrl`, where only `"off"` is honoured; and omitted
+> `capabilities`, which keeps the startup list). In addition, organization
+> administrators who configure `plugins.registryUrl` or `plugins.sideload: true`
+> control which third-party plugin code members' clients can fetch and execute,
+> so grant organization-admin policy permissions only to trusted operators.
+
 ## Precedence between sources
 
 The order, highest first, is:
@@ -445,6 +547,7 @@ require rebuilding the image.
 | `GEOLIBRE_CAPABILITIES` | `capabilities`: comma-separated names, or `none` for no grants |
 | `GEOLIBRE_SERVICES_FILE` | `services.catalog` |
 | `GEOLIBRE_BUILTIN_SERVICES=off` | `services.builtins: false` |
+| `GEOLIBRE_LAYER_LIBRARY_URL` | `layerLibrary.url` |
 | `GEOLIBRE_DISABLE_REGIONAL_BASEMAPS` | `basemaps.regional`: `1`/`true` sets `false`, `0`/`false` sets `true` |
 | `GEOLIBRE_SHARE_URL` | `sharing.shareUrl` |
 | `GEOLIBRE_COLLAB_URL` | `sharing.collabUrl` |

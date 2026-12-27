@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { isTauri } from "../lib/is-tauri";
+import { isPrimaryWorkspaceWindow } from "../lib/project-window";
 import {
   UPDATE_DISMISSED_VERSION_STORAGE_KEY,
   UPDATE_LAST_CHECK_STORAGE_KEY,
@@ -93,6 +94,10 @@ export function useStartupUpdateCheck() {
     const settings = useDesktopSettingsStore.getState().desktopSettings.updates;
     if (!settings.checkOnStartup) return;
 
+    // Skip the background GitHub check while offline; lastCheck stays
+    // unstamped so the next online launch checks normally (issue #4141).
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
     // Throttle the network call so frequent relaunches don't burn the GitHub
     // rate limit. The timestamp is stamped only after a definitive response,
     // never up front: an up-front stamp makes React StrictMode's double-invoked
@@ -105,7 +110,9 @@ export function useStartupUpdateCheck() {
 
     void (async () => {
       try {
-        const release = await fetchLatestRelease(controller.signal);
+        // Avoid showing duplicate update prompts in secondary project windows.
+        if (!(await isPrimaryWorkspaceWindow())) return;
+        const release = await fetchLatestRelease(controller.signal, { optional: true });
         if (cancelled) return;
         // GitHub was reached and parsed, so throttle the next launches
         // regardless of the outcome below (up to date, below the chosen level,

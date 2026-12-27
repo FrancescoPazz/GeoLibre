@@ -3,6 +3,7 @@ import { it } from "node:test";
 import {
   ensureGeneratedImageHandler,
   registerGeneratedImage,
+  registerGeneratedImageFamily,
   type GeneratedImageResult,
 } from "../packages/map/src/generated-images";
 
@@ -98,6 +99,84 @@ it("resolves failed asynchronous factories to a transparent fallback", async () 
   }
 });
 
+it("adds an image that finishes loading late only while its map is still there", async () => {
+  // Both Mapbox (event-based) and MapLibre (resolver-based) maps must ignore
+  // images that settle after `remove` so removed maps are never mutated.
+  const image = { width: 1, height: 1, data: new Uint8Array([0, 249, 0, 255]) };
+  for (const mode of ["event", "resolver"] as const) {
+    for (const removed of [false, true]) {
+      const handlers = new Map<string, (event?: { id: string }) => void>();
+      let resolveMissing: ((id: string) => void | Promise<void>) | undefined;
+      const added: string[] = [];
+      const map: Record<string, unknown> = {
+        on: (event: string, handler: (event?: { id: string }) => void) =>
+          handlers.set(event, handler),
+        hasImage: () => false,
+        addImage: (id: string) => added.push(id),
+      };
+      if (mode === "resolver") {
+        map.setMissingStyleImageResolver = (resolver: typeof resolveMissing) => {
+          resolveMissing = resolver;
+        };
+      }
+      const loaded = `test-late-icon-${mode}-${removed}`;
+      const broken = `test-late-broken-icon-${mode}-${removed}`;
+      const finish: (() => void)[] = [];
+      registerGeneratedImage(
+        loaded,
+        () => new Promise((resolve) => finish.push(() => resolve({ image, pixelRatio: 1 }))),
+      );
+      registerGeneratedImage(
+        broken,
+        () => new Promise((_resolve, reject) => finish.push(() => reject(new Error("no icon")))),
+      );
+      ensureGeneratedImageHandler(map as never);
+      const pending: Array<void | Promise<void>> = [];
+      if (mode === "resolver") {
+        pending.push(resolveMissing?.(loaded), resolveMissing?.(broken));
+      } else {
+        handlers.get("styleimagemissing")?.({ id: loaded });
+        handlers.get("styleimagemissing")?.({ id: broken });
+      }
+      if (removed) handlers.get("remove")?.();
+      assert.equal(finish.length, 2);
+      for (const settle of finish) settle();
+      await Promise.all(pending);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(
+        added,
+        removed ? [] : [loaded, broken],
+        `mode: ${mode}, removed: ${removed}`,
+      );
+    }
+  }
+});
+
+it("skips removed maps when replacing a placeholder image", () => {
+  const handlers = new Map<string, () => void>();
+  let touched = false;
+  const map = {
+    on: (event: string, handler: () => void) => handlers.set(event, handler),
+    hasImage: () => {
+      touched = true;
+      return true;
+    },
+    removeImage: () => {
+      touched = true;
+    },
+    addImage: () => {
+      touched = true;
+    },
+  };
+  ensureGeneratedImageHandler(map as never);
+  handlers.get("remove")?.();
+  registerGeneratedImage("test-removed-map-placeholder", () => ({
+    image: { width: 1, height: 1, data: new Uint8Array([0, 249, 0, 255]) },
+    pixelRatio: 1,
+  }));
+  assert.equal(touched, false);
+});
+
 it("hands non-generated ids to a resolver installed before GeoLibre's", async () => {
   const requested: string[] = [];
   let resolveMissing: ((id: string) => void | Promise<void>) | undefined;
@@ -122,4 +201,30 @@ it("hands non-generated ids to a resolver installed before GeoLibre's", async ()
   await resolveMissing("test-chained-pattern");
   assert.deepEqual(requested, ["app-custom-icon"]);
   assert.equal(images.get("test-chained-pattern"), image);
+});
+
+it("draws a family's images by id without pushing other images out of the registry", async () => {
+  let resolveMissing: ((id: string) => void | Promise<void>) | undefined;
+  const images = new Map<string, unknown>();
+  const map = {
+    on() {},
+    hasImage: (id: string) => images.has(id),
+    addImage: (id: string, image: unknown) => images.set(id, image),
+    setMissingStyleImageResolver: (resolver: typeof resolveMissing) => {
+      resolveMissing = resolver;
+    },
+  };
+  const single = { width: 1, height: 1, data: new Uint8Array([1, 2, 3, 255]) };
+  registerGeneratedImage("test-single", () => ({ image: single, pixelRatio: 1 }));
+  registerGeneratedImageFamily("test-family-", (id) => ({
+    image: { width: Number(id.slice("test-family-".length)), height: 1, data: new Uint8Array(4) },
+    pixelRatio: 1,
+  }));
+  ensureGeneratedImageHandler(map as never);
+  assert.ok(resolveMissing);
+  // More images than the registry of single images holds.
+  for (let index = 1; index <= 600; index += 1) await resolveMissing(`test-family-${index}`);
+  assert.equal((images.get("test-family-600") as { width: number }).width, 600);
+  await resolveMissing("test-single");
+  assert.equal(images.get("test-single"), single);
 });

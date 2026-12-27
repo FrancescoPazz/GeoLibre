@@ -1,0 +1,39 @@
+diff --git a/node_modules/maplibre-gl-raster/dist/RasterControl-Bx7MyZvu.js b/node_modules/maplibre-gl-raster/dist/RasterControl-Bx7MyZvu.js
+index f3605e7..d6bc468 100644
+--- a/node_modules/maplibre-gl-raster/dist/RasterControl-Bx7MyZvu.js
++++ b/node_modules/maplibre-gl-raster/dist/RasterControl-Bx7MyZvu.js
+@@ -19110,7 +19110,10 @@ var CogTilerEngine = class {
+ 			id: lyrId,
+ 			type: "raster",
+ 			source: srcId,
+-			paint: { "raster-opacity": layer.state.opacity }
++			paint: {
++				"raster-opacity": layer.state.opacity,
++				"raster-resampling": layer.state.resampling === "linear" ? "linear" : "nearest"
++			}
+ 		}, this._beforeMapId(layer));
+ 		this._applied.set(layer.id, renderKey);
+ 	}
+@@ -19170,7 +19173,8 @@ var CogTilerEngine = class {
+ 		const opts = {
+ 			bidx,
+ 			stretch: s.stretch,
+-			gamma: s.gamma
++			gamma: s.gamma,
++			resampling: s.resampling === "linear" ? "linear" : "nearest"
+ 		};
+ 		if (colormapped) {
+ 			opts.reversed = s.reversed;
+diff --git a/node_modules/maplibre-gl-raster/dist/types/index.d.ts b/node_modules/maplibre-gl-raster/dist/types/index.d.ts
+index 718a6d9..f97218e 100644
+--- a/node_modules/maplibre-gl-raster/dist/types/index.d.ts
++++ b/node_modules/maplibre-gl-raster/dist/types/index.d.ts
+@@ -1808,6 +1808,8 @@ export declare interface RasterLayerState {
+     gamma: number;
+     /** Curve applied to rescaled values. */
+     stretch: RasterStretch;
++    /** Pixel resampling for the COG WASM renderer. */
++    resampling?: 'linear' | 'nearest';
+     /** Whether the layer is drawn on the map. */
+     visible: boolean;
+     /** Minimum map zoom at which the layer is drawn. Follows MapLibre layer

@@ -1,4 +1,6 @@
 import { SEARCH_HIGHLIGHT_COLOR } from "./map-engine";
+import { ORIENTATION_RESET_MS, type OrientationTarget } from "./orientation-reset";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import {
   shortestLongitudeExtent,
   useAppStore,
@@ -18,101 +20,61 @@ import type * as maplibregl from "maplibre-gl";
 import {
   applyMapViewToCamera,
   cameraFovy,
+  canvasHeight,
+  canvasWidth,
+  fitBoundsZoom,
+  groundHeightAt,
+  isSameReadoutView,
+  isSameView,
   mapLibrePitchToCesiumDeg,
   normalizeBearing,
-  canvasHeight,
-  groundHeightAt,
-  isSameView,
   pickGlobeHit,
   readMapViewFromCamera,
+  trackCameraPose,
   zoomToRange,
   zoomToSceneRange,
 } from "./cesium-camera";
-import { getPrimaryCesiumControlHost } from "./cesium-control-host";
+import {
+  getPrimaryCesiumControlHost,
+  primaryBuiltInControlState,
+  rememberPrimaryBuiltInControl,
+  resetPrimaryCesiumBuiltInControlState,
+} from "./cesium-primary-state";
+import { CESIUM_CAPABILITIES, CESIUM_PANE_CAPABILITIES } from "./engine-capabilities";
 import { pickDrawingLocation, placeCesiumPin, suspendCesiumNavigation } from "./cesium-drawing";
-import { drawExtentOnCanvas } from "./extent-drawing";
+import { createExtentDrawingSlot, drawExtentOnCanvas } from "./extent-drawing";
 import { captureEngineImage } from "./map-capture";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import { TerrariumTerrainProvider } from "./cesium-terrarium";
-import { registerCogDemSource, type CogDemSourceRegistration } from "./cog-dem-source";
+import {
+  registerCogDemSource,
+  terrainSourceDisplayName,
+  type CogDemSourceRegistration,
+} from "./cog-dem-source";
 import type { MapRenderSurface } from "./map-engine";
 import type { ExtentDrawingOptions, MapExtent } from "./map-engine";
 import {
-  CESIUM_SUPPORTED_LAYER_KINDS,
   CesiumLayerSync,
+  type CesiumPointCloudBridge,
   type MovingPointFeatureDescription,
 } from "./cesium-layer-sync";
 import { getLayerBounds } from "./geojson-loader";
+import { LayerControlHost } from "./layer-control-host";
 import type {
   BuiltInMapControl,
   IdentifiedFeature,
   ManualPlacementOptions,
   MapEngine,
   MapEngineCapabilities,
+  FitBoundsOptions,
   FlyToCamera,
 } from "./map-engine";
 
 type CesiumNs = typeof import("@cesium/engine");
 
 /**
- * What the globe can do (issue #2260).
- *
- * The `false` flags are not "not yet wired" — they are the operations
- * Cesium has no equivalent for, or that this engine deliberately does not claim:
- *
- * - `styleSpec` / `nativeMapInstance`: Cesium draws imagery layers and
- *   primitives, not a Mapbox Style document, and there is no `maplibregl.Map`
- *   behind it. Everything that edits paint properties or reads the MapLibre
- *   canvas stays 2D-only.
- * - `customLayers` / `deckOverlay`: a MapLibre `CustomLayerInterface` is a
- *   callback into MapLibre's own WebGL pass, and deck.gl's `MapboxOverlay` is
- *   the same shape; neither has a Cesium interop.
- *
- * `terrain: true` is the flag worth noting in the other direction — terrain is
- * native on the globe, and the old `primaryRenderer === "cesium"` gates disabled
- * it anyway.
- */
-export const CESIUM_CAPABILITIES: MapEngineCapabilities = Object.freeze({
-  styleSpec: false,
-  nativeMapInstance: false,
-  customLayers: false,
-  deckOverlay: false,
-  terrain: true,
-  picking: true,
-  onMapDrawing: true,
-  domControls: true,
-  // A globe: screen-space boxes break past the limb, and the 2D projection
-  // preference has no flat mode here to map onto.
-  screenOverlays: false,
-  flatProjection: false,
-  terrainSource: true,
-  ionTerrain: true,
-  // Zarr cubes, KML/KMZ, CZML and ion assets load through the globe's own
-  // imagery and data-source loaders.
-  nativeZarr: true,
-  nativeDataSources: true,
-  deferredEngineReady: false,
-  measureTool: true,
-  controlLayerPanels: true,
-  supportedLayerKinds: CESIUM_SUPPORTED_LAYER_KINDS,
-});
-
-/**
- * Capabilities of a globe rendered as a **grid pane** rather than the primary
- * map area.
- *
- * Identical to {@link CESIUM_CAPABILITIES} except for `domControls`: the
- * control host is a singleton owned by the primary globe, so a pane has nowhere
- * to mount an `IControl`.
- */
-export const CESIUM_PANE_CAPABILITIES: MapEngineCapabilities = Object.freeze({
-  ...CESIUM_CAPABILITIES,
-  domControls: false,
-});
-
-/**
  * Coerce a preference zoom into MapLibre's [0, 24] range, falling back to
- * `fallback` for a non-finite value. Mirrors `clampNumber` in `map-controller.ts`.
+ * `fallback` for a non-finite value. Mirrors `clampNumber` in `map-controller-style.ts`.
  */
 function clampZoom(value: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -128,11 +90,8 @@ function clampZoom(value: number, fallback: number): number {
  */
 /** MapLibre's `easeTo` default (500 ms), which backs `zoomIn`/`zoomOut`/`easeToView`. */
 const EASE_SECONDS = 0.5;
-/**
- * MapLibre's `resetNorth`/`resetNorthPitch` animate over 1 s, and
- * `MapController.resetPitch` sets 1000 ms explicitly to match its siblings.
- */
-const RESET_SECONDS = 1;
+/** The orientation resets, at the length every engine shares. */
+const RESET_SECONDS = ORIENTATION_RESET_MS / 1000;
 /** `MapController.flyTo` and `MapController.fitBounds` both use 800 ms. */
 const FLY_SECONDS = 0.8;
 /** Cursor aperture for tiny/moving Cesium primitives, in CSS pixels. */
@@ -203,6 +162,27 @@ export interface CesiumSceneHandle {
    * a plugin can seed from the current view without the camera maths.
    */
   readView(): MapViewState;
+  /**
+   * Apply a MapView directly to the Cesium camera without writing the store (for
+   * 60 fps follow). With `keepOnTerrain` the view is placed again when the
+   * terrain under it settles at another height, until anything else moves the
+   * camera or `releaseCameraView` is called. Leave it out before moving the
+   * camera yourself.
+   */
+  setCameraView?(view: MapViewState, options?: { keepOnTerrain?: boolean }): void;
+  /** Stop placing the last `keepOnTerrain` view again. The camera stays where it is. */
+  releaseCameraView?(): void;
+  /**
+   * Remember the camera as it is now. The returned function tells whether
+   * something has moved it since; Cesium lifting it above terrain does not count.
+   */
+  trackCamera?(): () => boolean;
+  /** Assign per-layer Cesium split directions for Layer Swipe (`null` resets all to NONE). */
+  setLayerSplitDirections?(sides: ReadonlyMap<string, "left" | "right" | "none"> | null): void;
+  /** Transiently hide/show a store layer on the globe without mutating store visibility. */
+  setLayerSuppressed?(layerId: string, suppressed: boolean): void;
+  /** Annotation bridge for decoded and streamed point clouds on the globe. */
+  readonly pointClouds?: CesiumPointCloudBridge;
 }
 
 export interface CesiumEngineOptions {
@@ -235,6 +215,8 @@ export interface CesiumEngineOptions {
   onDiagnostic?: (event: MapDiagnosticEvent) => void;
 }
 
+export { CESIUM_CAPABILITIES, CESIUM_PANE_CAPABILITIES, resetPrimaryCesiumBuiltInControlState };
+
 /**
  * The 3D globe as a {@link MapEngine} (issue #2260).
  *
@@ -253,50 +235,6 @@ export interface CesiumEngineOptions {
  * engines legitimately do differently, which is why `MapEngine` does not declare
  * it.
  */
-/**
- * The visibility and corner each of the primary globe's built-in controls
- * was last given, kept outside the engine because the engine does not
- * outlive the globe: a renderer swap away from Cesium and back destroys the
- * viewer, the control host, and the engine with them, while the Controls menu
- * and any plugin that moved a control keep their state. The next mount reads
- * this in {@link CesiumEngine.registerBuiltInControl} so a hidden control is
- * never mounted and a moved one lands in its corner, without waiting for the
- * menu to replay its checkboxes.
- *
- * A best-effort seed, not the authority: the menu still replays visibility
- * once the engine is ready, so a state that went stale while MapLibre was the
- * primary renderer (a new project resets the menu's checkboxes through
- * whichever engine is live) is corrected on that replay.
- */
-const primaryBuiltInControlState = new Map<
-  BuiltInMapControl,
-  { visible?: boolean; position?: maplibregl.ControlPosition }
->();
-
-function rememberPrimaryBuiltInControl(
-  control: BuiltInMapControl,
-  state: { visible?: boolean; position?: maplibregl.ControlPosition },
-): void {
-  primaryBuiltInControlState.set(control, {
-    ...primaryBuiltInControlState.get(control),
-    ...state,
-  });
-}
-
-/**
- * Forget every remembered control state, so the next globe mounts its
- * controls visible at top-right.
- *
- * A new project resets the built-in controls through whichever engine is
- * live, which never reaches this record while MapLibre is the primary
- * renderer; the app calls this alongside that reset so a corner from the
- * previous project cannot follow the user into the new one. Tests, which
- * share the module, call it between cases.
- */
-export function resetPrimaryCesiumBuiltInControlState(): void {
-  primaryBuiltInControlState.clear();
-}
-
 export class CesiumEngine implements MapEngine {
   readonly kind = "cesium" as const;
   /**
@@ -346,11 +284,40 @@ export class CesiumEngine implements MapEngine {
    */
   private placementSuperseded = false;
   /**
+   * The view a plugin's follow camera was last placed at, which the terrain
+   * correction keeps honest like an {@link applyView} placement. Kept apart from
+   * `lastApplied`, because the store does not know about it. `null` once
+   * anything else has the camera.
+   */
+  private followedView: MapViewState | null = null;
+  /** Whether something else has moved the camera since `followedView` was placed. */
+  private followedViewLeft: () => boolean = () => false;
+  /**
+   * Monotonic token incremented whenever a new placement, flight, user gesture,
+   * external `setCameraView`, morph completion, or destroy takes ownership of
+   * the camera. Guards Columbus-view arrival orientation placement and deferred
+   * `postRender` publication so a superseded operation never writes over a
+   * newer camera owner.
+   */
+  private placementGen = 0;
+  /**
    * Whether an animated flight from {@link startFlight} has not landed yet.
    * The `moveEnd` that ends it hands the landed view back to the terrain
    * correction (see {@link adoptLandedFlight}).
    */
   private flightPending = false;
+  /**
+   * The angles an orientation reset still in flight is returning to 0. A new
+   * flight holds every angle it is not given where the interrupted one left it,
+   * so a reset pressed during another finishes both (#4137).
+   */
+  private runningReset: OrientationTarget | null = null;
+  /**
+   * The arrival callback of the animated flight in the air. Cancelling a
+   * Cesium flight drops its `complete`, so a placement that cuts one short
+   * runs this instead, as MapLibre's interrupted move still ends in `moveend`.
+   */
+  private flightArrive: (() => void) | null = null;
   /** Invalidates a story arrival callback when playback is paused or replaced. */
   private storyCameraToken = 0;
 
@@ -384,6 +351,7 @@ export class CesiumEngine implements MapEngine {
   private terrainIonAssetId: number | null;
   private cogTerrain: CogDemSourceRegistration | null = null;
   private cogTerrainUrl: string | null = null;
+  private cogTerrainSourceName: string | null = null;
   private cogTerrainRequest = 0;
   private disposers: Array<() => void> = [];
   /**
@@ -391,6 +359,10 @@ export class CesiumEngine implements MapEngine {
    * See {@link registerBuiltInControl}.
    */
   private builtInControls = new Map<BuiltInMapControl, maplibregl.IControl>();
+  private layers: GeoLibreLayer[] = [];
+  private basemapVisible = true;
+  private basemapOpacity = 1;
+  private layerControlHost: LayerControlHost | null = null;
 
   constructor(Cesium: CesiumNs, viewer: CesiumWidget, options: CesiumEngineOptions = {}) {
     this.Cesium = Cesium;
@@ -407,7 +379,11 @@ export class CesiumEngine implements MapEngine {
       onFlyTo: () => this.startFlight(),
       onFlyToComplete: () => this.settleStillFlight(),
       onLayerError: ({ layerId, layerName, message }) =>
-        onDiagnostic?.({ message: `${layerName}: ${message}`, source: "cesium", layerId }),
+        onDiagnostic?.({
+          message: `${layerName}: ${message}`,
+          source: "cesium",
+          layerId,
+        }),
       onTileFailure: ({ layerId, layerName, message, status, loaded, failed }) =>
         onDiagnostic?.({
           message: `${layerName}: ${message}`,
@@ -417,6 +393,31 @@ export class CesiumEngine implements MapEngine {
           tiles: { loaded, failed },
         }),
     });
+    if (this.isPrimary) {
+      this.layerControlHost = new LayerControlHost(
+        {
+          getMap: () => this.getControlMap(),
+          addControl: (control, position) => {
+            if (!this.addControl(control, position)) {
+              throw new Error("CesiumEngine: failed to mount layer control.");
+            }
+          },
+          removeControl: (control) => this.removeControl(control),
+          getLayers: () => this.layers,
+          getNativeLayerIds: () => [],
+          getSourceIds: () => [],
+          excludedLayerIds: [],
+          getBasemapStyleUrl: () => null,
+          getBasemapLayerIds: () => [],
+          getBasemapState: () => ({
+            visible: this.basemapVisible,
+            opacity: this.basemapOpacity,
+          }),
+          showStyleEditor: false,
+        },
+        this.getBuiltInControlPosition("layer-control"),
+      );
+    }
     this.terrainExaggeration = viewer.scene.verticalExaggeration ?? 1;
     if (options.globeAppearance) this.setGlobeAppearance(options.globeAppearance);
     this.installInputTracking();
@@ -445,14 +446,21 @@ export class CesiumEngine implements MapEngine {
    * have to stand down and let the morph finish. {@link installMorphHandling}
    * re-applies the stored view once it does.
    */
-  private isMorphing(): boolean {
+  isMorphing(): boolean {
     const viewer = this.live();
     return viewer?.scene.mode === this.Cesium.SceneMode.MORPHING;
+  }
+
+  /** Cesium's 2D scene ignores heading/pitch edits; 3D and Columbus view honor them. */
+  supportsOrientation(): boolean {
+    const viewer = this.live();
+    return viewer?.scene.mode !== this.Cesium.SceneMode.SCENE2D;
   }
 
   // ---------------------------------------------------------------- lifecycle
 
   destroy(): void {
+    this.placementGen += 1;
     this.stopStoryCamera();
     this.terrainRequest++;
     this.cogTerrainRequest++;
@@ -460,9 +468,12 @@ export class CesiumEngine implements MapEngine {
     this.cogTerrain?.dispose();
     this.drawingDispose?.();
     this.drawingDispose = null;
+    this.extentDrawingSlot.dispose();
     for (const dispose of this.extentDisposers) dispose();
     for (const dispose of this.disposers.splice(0)) dispose();
     this.layerSync.destroy();
+    this.layerControlHost?.destroy();
+    this.layerControlHost = null;
     // The control host tears the controls themselves down; drop the references
     // so a late setBuiltInControlVisible cannot re-add one to a dead globe. The
     // visibility and corner each control was last given stay in
@@ -478,12 +489,22 @@ export class CesiumEngine implements MapEngine {
   applyView(view: MapViewState): void | Promise<void> {
     const viewer = this.live();
     if (!viewer || this.isMorphing()) return;
+    this.placementGen += 1;
     this.lastApplied = view;
     // This placement is ours, so the terrain correction may adjust it.
     this.placementSuperseded = false;
+    this.followedView = null;
     this.flightPending = false;
+    this.runningReset = null;
+    // A native flight still running would carry on from this placement and
+    // land where it was going instead, as MapLibre's jumpTo stops one.
+    const interrupted = this.flightArrive;
+    this.flightArrive = null;
+    viewer.camera.cancelFlight();
     this.lastGroundHeight = groundHeightAt(this.Cesium, viewer, view.center[0], view.center[1]);
     applyMapViewToCamera(this.Cesium, viewer, view);
+    // A story chapter's arrival is token-guarded, so a stale one is a no-op.
+    interrupted?.();
     return new Promise((resolve) => {
       const remove = viewer.scene.postRender.addEventListener(() => {
         remove();
@@ -562,15 +583,98 @@ export class CesiumEngine implements MapEngine {
 
   flyTo(camera: FlyToCamera): void {
     const current = this.readView();
-    this.animateTo(
-      {
-        center: camera.center ?? current.center,
-        zoom: camera.zoom ?? current.zoom,
-        bearing: camera.bearing ?? current.bearing,
-        pitch: camera.pitch ?? current.pitch,
-      },
-      camera.duration === undefined ? FLY_SECONDS : camera.duration / 1000,
-    );
+    const clampedZoom = Math.min(this.maxZoom, Math.max(this.minZoom, camera.zoom ?? current.zoom));
+    const target: MapViewState = {
+      center: camera.center ?? current.center,
+      zoom: clampedZoom,
+      bearing: camera.bearing ?? current.bearing,
+      pitch: camera.pitch ?? current.pitch,
+    };
+    const durationSeconds = camera.duration === undefined ? FLY_SECONDS : camera.duration / 1000;
+    // Cesium's animated flyToBoundingSphere ignores heading/pitch offsets in
+    // Columbus view, while direct placement honors them. When not morphing:
+    // - Orientation-only edits (or zero-duration moves) place immediately and
+    //   publish the settled camera readback to mapView.
+    // - Combined position + orientation moves animate the position for the
+    //   requested duration and apply orientation on arrival.
+    const viewer = this.live();
+    const orientationRequested =
+      (camera.bearing !== undefined &&
+        Math.abs(normalizeBearing(target.bearing - current.bearing)) > 1e-4) ||
+      (camera.pitch !== undefined && Math.abs(target.pitch - current.pitch) > 1e-4);
+    if (
+      viewer?.scene.mode === this.Cesium.SceneMode.COLUMBUS_VIEW &&
+      !this.isMorphing() &&
+      orientationRequested
+    ) {
+      const positionChanged =
+        (camera.center !== undefined &&
+          (Math.abs(normalizeBearing(target.center[0] - current.center[0])) > 1e-6 ||
+            Math.abs(target.center[1] - current.center[1]) > 1e-6)) ||
+        (camera.zoom !== undefined && Math.abs(target.zoom - current.zoom) > 1e-4);
+      if (!positionChanged || durationSeconds <= 0) {
+        this.placeProgrammaticView(target);
+        return;
+      }
+      this.animateTo(target, durationSeconds, undefined, () => {
+        this.placeProgrammaticView(target);
+      });
+      return;
+    }
+    this.animateTo(target, durationSeconds);
+  }
+
+  /**
+   * Place the camera programmatically (without suppressing store publication as
+   * a store-originated echo) and publish the actual settled readback to `mapView`.
+   */
+  private placeProgrammaticView(view: MapViewState): void {
+    const viewer = this.live();
+    if (!viewer || this.isMorphing()) return;
+    const gen = ++this.placementGen;
+    const clampedZoom = Math.min(this.maxZoom, Math.max(this.minZoom, view.zoom));
+    const target: MapViewState = { ...view, zoom: clampedZoom };
+    this.placementSuperseded = false;
+    this.followedView = null;
+    this.flightPending = false;
+    this.runningReset = null;
+    const interrupted = this.flightArrive;
+    this.flightArrive = null;
+    viewer.camera.cancelFlight();
+    this.lastGroundHeight = groundHeightAt(this.Cesium, viewer, target.center[0], target.center[1]);
+    applyMapViewToCamera(this.Cesium, viewer, target);
+    interrupted?.();
+    this.publishSettledProgrammaticView();
+    const remove = viewer.scene.postRender.addEventListener(() => {
+      remove();
+      if (gen !== this.placementGen) return;
+      this.publishSettledProgrammaticView();
+    });
+    viewer.scene.requestRender();
+  }
+
+  /** Publish the actual camera readback after a programmatic placement. */
+  private publishSettledProgrammaticView(): void {
+    const live = this.live();
+    if (!live || this.isMorphing()) return;
+    const actual = readMapViewFromCamera(this.Cesium, live);
+    this.lastApplied = actual;
+    const store = useAppStore.getState();
+    if (store.ui.storymapPresenting) return;
+    if (this.isPrimary) {
+      if (!isSameReadoutView(actual, store.mapView)) store.setMapView(actual, false);
+      store.setCameraAltitude(this.readCameraAltitude());
+      return;
+    }
+    if (store.mapLayout.syncView && !isSameReadoutView(actual, store.mapView)) {
+      store.setMapView(actual, false);
+    }
+    const paneId = this.viewId;
+    if (paneId === undefined) return;
+    const paneView = store.secondaryMapViews.find((pane) => pane.id === paneId)?.view;
+    if (!paneView || !isSameReadoutView(actual, paneView)) {
+      store.setSecondaryMapView(paneId, actual, false);
+    }
   }
 
   zoomIn(): void {
@@ -584,18 +688,29 @@ export class CesiumEngine implements MapEngine {
   }
 
   resetNorth(): void {
-    this.animateTo({ ...this.readView(), bearing: 0 }, RESET_SECONDS);
+    this.resetOrientation({ bearing: 0 });
   }
 
   resetNorthPitch(): void {
-    this.animateTo({ ...this.readView(), bearing: 0, pitch: 0 }, RESET_SECONDS);
+    this.resetOrientation({ bearing: 0, pitch: 0 });
   }
 
   resetPitch(): void {
-    this.animateTo({ ...this.readView(), pitch: 0 }, RESET_SECONDS);
+    this.resetOrientation({ pitch: 0 });
   }
 
-  fitBounds(bounds: [number, number, number, number]): void {
+  private resetOrientation(target: OrientationTarget): void {
+    const merged: OrientationTarget = { ...this.runningReset, ...target };
+    // A flight with nowhere to go completes inside `animateTo`.
+    let landed = false;
+    this.animateTo({ ...this.readView(), ...merged }, RESET_SECONDS, () => {
+      landed = true;
+      this.runningReset = null;
+    });
+    if (!landed) this.runningReset = merged;
+  }
+
+  fitBounds(bounds: [number, number, number, number], options?: FitBoundsOptions): void {
     const viewer = this.live();
     // Cesium throws from `flyTo` mid-morph; skip the fit as `animateTo` does.
     if (!viewer || this.isMorphing()) return;
@@ -608,15 +723,36 @@ export class CesiumEngine implements MapEngine {
     // including its zoom floor, so a single marker frames the same on both
     // engines. `animateTo` starts its own flight (or none, mid-morph).
     if (west === east && south === north) {
+      const pointZoom = Math.max(this.readView().zoom, POINT_FIT_ZOOM);
       this.animateTo(
         {
           center: [west, south],
-          zoom: Math.max(this.readView().zoom, POINT_FIT_ZOOM),
+          zoom: options?.maxZoom !== undefined ? Math.min(pointZoom, options.maxZoom) : pointZoom,
           bearing: 0,
-          pitch: 0,
+          pitch: options?.pitch ?? 0,
         },
         FLY_SECONDS,
       );
+      return;
+    }
+    // Cesium Rectangle.fromDegrees can clip tiny (< ~17 m) sub-cell footprints
+    // such as fine Plus Code or H3 cells; derive a viewport-fitting zoom and
+    // fly to the center directly (allowing zoom-out when starting closer).
+    if (Math.max(Math.abs(east - west), Math.abs(north - south)) < 0.00015) {
+      const maxZoom = options?.maxZoom !== undefined ? Math.min(20, options.maxZoom) : 20;
+      const zoom = fitBoundsZoom(
+        bounds,
+        canvasWidth(viewer),
+        canvasHeight(viewer),
+        options?.padding,
+        maxZoom,
+        this.readView().bearing,
+      );
+      this.flyTo({
+        center: [(west + east) / 2, (south + north) / 2],
+        zoom,
+        pitch: options?.pitch ?? 0,
+      });
       return;
     }
     this.startFlight();
@@ -683,11 +819,17 @@ export class CesiumEngine implements MapEngine {
       // Any settled non-2D mode (3D or Columbus view) morphs to 2D.
       if (viewer.scene.mode === this.Cesium.SceneMode.SCENE2D) return;
       if (typeof scene.morphTo2D === "function") scene.morphTo2D(0);
-      else viewer.scene.mode = this.Cesium.SceneMode.SCENE2D;
+      else {
+        viewer.scene.mode = this.Cesium.SceneMode.SCENE2D;
+        notifyMapDisplayCrsChange();
+      }
     } else if (projection === "globe") {
       if (viewer.scene.mode === this.Cesium.SceneMode.SCENE3D) return;
       if (typeof scene.morphTo3D === "function") scene.morphTo3D(0);
-      else viewer.scene.mode = this.Cesium.SceneMode.SCENE3D;
+      else {
+        viewer.scene.mode = this.Cesium.SceneMode.SCENE3D;
+        notifyMapDisplayCrsChange();
+      }
     }
   }
 
@@ -697,6 +839,21 @@ export class CesiumEngine implements MapEngine {
     return mode === this.Cesium.SceneMode.SCENE2D || mode === this.Cesium.SceneMode.COLUMBUS_VIEW
       ? "mercator"
       : "globe";
+  }
+
+  /**
+   * Mercator Columbus view computes camera range at equator scale (no cos(lat)
+   * factor), while 3D globe and geographic flat views scale with cos(lat).
+   */
+  usesLatitudeScaledAltitude(): boolean {
+    const viewer = this.live();
+    if (!viewer) return true;
+    return !(
+      viewer.scene.mode === this.Cesium.SceneMode.COLUMBUS_VIEW &&
+      !!viewer.scene.mapProjection &&
+      typeof this.Cesium.WebMercatorProjection === "function" &&
+      viewer.scene.mapProjection instanceof this.Cesium.WebMercatorProjection
+    );
   }
 
   applyMapPreferences(preferences: MapPreferences): void {
@@ -747,13 +904,18 @@ export class CesiumEngine implements MapEngine {
   private clampCameraToZoomRange(): void {
     const view = this.readView();
     const zoom = Math.min(this.maxZoom, Math.max(this.minZoom, view.zoom));
-    if (zoom !== view.zoom) void this.applyView({ ...view, zoom });
+    // Not mid-flight: the placement would cancel it (a plugin's fly-to), and
+    // the flight lands inside the new limits, which bound its target.
+    if (zoom !== view.zoom && !this.flightPending) void this.applyView({ ...view, zoom });
   }
 
   // ------------------------------------------------------------------- layers
 
   syncLayers(layers: GeoLibreLayer[]): void {
+    this.layers = layers;
     this.layerSync.sync(layers);
+    this.layerControlHost?.refresh();
+    this.layerControlHost?.syncState();
   }
 
   /**
@@ -784,12 +946,18 @@ export class CesiumEngine implements MapEngine {
 
   /**
    * Basemap visibility and opacity are applied by `CesiumCanvas`, which holds
-   * the imagery-layer handles the store's Background row drives. The engine
-   * carries the members so callers stay engine-agnostic.
+   * the imagery-layer handles the store's Background row drives. Storing them
+   * here keeps the on-map layer control's Background row in sync.
    */
-  setBasemapVisible(_visible: boolean): void {}
+  setBasemapVisible(visible: boolean): void {
+    this.basemapVisible = visible;
+    this.layerControlHost?.syncState();
+  }
 
-  setBasemapOpacity(_opacity: number): void {}
+  setBasemapOpacity(opacity: number): void {
+    this.basemapOpacity = opacity;
+    this.layerControlHost?.syncState();
+  }
 
   /**
    * No-op: the globe has no style document. It draws the basemap by translating
@@ -906,14 +1074,62 @@ export class CesiumEngine implements MapEngine {
       point.y > viewer.canvas.clientHeight
     )
       return [];
+    return this.drillPickFeatures(
+      viewer,
+      point,
+      FEATURE_PICK_APERTURE_PX,
+      FEATURE_PICK_APERTURE_PX,
+      layerId,
+    );
+  }
+
+  /** Features inside a screen-space box, for control `queryRenderedFeatures` box queries. */
+  identifyInScreenBox(
+    box: { minX: number; minY: number; maxX: number; maxY: number },
+    layerId?: string,
+  ): IdentifiedFeature[] {
+    const viewer = this.live();
+    if (
+      !viewer ||
+      this.isMorphing() ||
+      ![box.minX, box.minY, box.maxX, box.maxY].every(Number.isFinite)
+    )
+      return [];
+    const canvasWidth = viewer.canvas.clientWidth;
+    const canvasHeight = viewer.canvas.clientHeight;
+    const minX = Math.max(0, Math.min(box.minX, box.maxX));
+    const maxX = Math.min(canvasWidth, Math.max(box.minX, box.maxX));
+    const minY = Math.max(0, Math.min(box.minY, box.maxY));
+    const maxY = Math.min(canvasHeight, Math.max(box.minY, box.maxY));
+    if (!(maxX >= minX) || !(maxY >= minY)) return [];
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const center = this.Cesium.Cartesian2
+      ? new this.Cesium.Cartesian2(cx, cy)
+      : ({ x: cx, y: cy } as Cartesian2);
+    const scaleX =
+      canvasWidth > 0 && Number.isFinite(viewer.canvas.width) && viewer.canvas.width > 0
+        ? viewer.canvas.width / canvasWidth
+        : 1;
+    const scaleY =
+      canvasHeight > 0 && Number.isFinite(viewer.canvas.height) && viewer.canvas.height > 0
+        ? viewer.canvas.height / canvasHeight
+        : 1;
+    const width = Math.max(1, Math.ceil((maxX - minX) * scaleX));
+    const height = Math.max(1, Math.ceil((maxY - minY) * scaleY));
+    return this.drillPickFeatures(viewer, center, width, height, layerId);
+  }
+
+  private drillPickFeatures(
+    viewer: CesiumWidget,
+    center: Cartesian2,
+    width: number,
+    height: number,
+    layerId?: string,
+  ): IdentifiedFeature[] {
     const results: IdentifiedFeature[] = [];
     const seen = new Set<string>();
-    for (const picked of viewer.scene.drillPick(
-      point,
-      undefined,
-      FEATURE_PICK_APERTURE_PX,
-      FEATURE_PICK_APERTURE_PX,
-    )) {
+    for (const picked of viewer.scene.drillPick(center, undefined, width, height)) {
       const entity = picked?.id ?? picked?.primitive?.id;
       if (!entity || typeof entity !== "object") continue;
       const feature = this.layerSync.resolveFeature(entity);
@@ -970,7 +1186,10 @@ export class CesiumEngine implements MapEngine {
     const features = layer.geojson.features.filter((feature, index) =>
       selected.has(String(feature.id ?? index)),
     );
-    const bounds = getLayerBounds({ ...layer, geojson: { type: "FeatureCollection", features } });
+    const bounds = getLayerBounds({
+      ...layer,
+      geojson: { type: "FeatureCollection", features },
+    });
     if (features.length && bounds) this.fitBounds(bounds);
   }
 
@@ -981,6 +1200,7 @@ export class CesiumEngine implements MapEngine {
   }
 
   private drawingDispose: (() => void) | null = null;
+  private extentDrawingSlot = createExtentDrawingSlot();
   private extentDisposers = new Set<() => void>();
   private renderSurface: MapRenderSurface | null = null;
   private cameraMoving = false;
@@ -1079,6 +1299,8 @@ export class CesiumEngine implements MapEngine {
   }
   stopStoryCamera(): void {
     this.storyCameraToken++;
+    this.runningReset = null;
+    this.flightArrive = null;
     this.live()?.camera.cancelFlight();
     this.settleStillFlight();
   }
@@ -1092,7 +1314,10 @@ export class CesiumEngine implements MapEngine {
     const viewer = this.live();
     if (!viewer) return () => {};
     this.drawingDispose = placeCesiumPin(this.Cesium, viewer, lngLat, options, (element) => {
-      const control = { onAdd: () => element, onRemove: () => element.remove() };
+      const control = {
+        onAdd: () => element,
+        onRemove: () => element.remove(),
+      };
       if (this.addControl(control, "top-left")) return () => this.removeControl(control);
       viewer.container.append(element);
       return () => element.remove();
@@ -1103,14 +1328,18 @@ export class CesiumEngine implements MapEngine {
   drawExtent(options: ExtentDrawingOptions): () => void {
     this.drawingDispose?.();
     const viewer = this.live();
-    if (!viewer) return () => {};
-    this.drawingDispose = drawExtentOnCanvas(
-      viewer.canvas,
-      (point) => pickDrawingLocation(this.Cesium, viewer, point),
-      () => suspendCesiumNavigation(viewer),
-      options,
+    if (!viewer) {
+      this.extentDrawingSlot.dispose();
+      return () => {};
+    }
+    return this.extentDrawingSlot.start(options, (wrappedOptions) =>
+      drawExtentOnCanvas(
+        viewer.canvas,
+        (point) => pickDrawingLocation(this.Cesium, viewer, point),
+        () => suspendCesiumNavigation(viewer),
+        wrappedOptions,
+      ),
     );
-    return this.drawingDispose;
   }
 
   getViewBounds(): MapExtent | null {
@@ -1136,25 +1365,57 @@ export class CesiumEngine implements MapEngine {
     const C = this.Cesium;
     const color = C.Color.fromCssColorString(SEARCH_HIGHLIGHT_COLOR);
     const primitives: unknown[] = [];
+    let unsubscribeTileLoad: (() => void) | null = null;
     if (geometry.type === "Point") {
+      const [lon, lat] = geometry.coordinates;
+      let lastHeight = groundHeightAt(C, viewer, lon, lat);
       const points = new C.PointPrimitiveCollection();
-      points.add({
-        position: C.Cartesian3.fromDegrees(geometry.coordinates[0], geometry.coordinates[1]),
+      const marker = points.add({
+        position: C.Cartesian3.fromDegrees(lon, lat, lastHeight),
         color,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
         pixelSize: 12,
         outlineColor: C.Color.WHITE,
         outlineWidth: 2,
       });
       primitives.push(viewer.scene.primitives.add(points));
+      const tileEvent = viewer.scene.globe?.tileLoadProgressEvent;
+      if (tileEvent) {
+        const onTileLoad = (queued: number) => {
+          if (queued > 0 || viewer.isDestroyed() || points.isDestroyed()) return;
+          const height = groundHeightAt(C, viewer, lon, lat);
+          if (Math.abs(height - lastHeight) < 0.5) return;
+          lastHeight = height;
+          marker.position = C.Cartesian3.fromDegrees(lon, lat, height);
+          viewer.scene.requestRender();
+        };
+        tileEvent.addEventListener(onTileLoad);
+        unsubscribeTileLoad = () => {
+          if (!viewer.isDestroyed()) {
+            viewer.scene.globe?.tileLoadProgressEvent?.removeEventListener(onTileLoad);
+          }
+        };
+      }
     } else {
       const positions = geometry.coordinates[0].map((p) => C.Cartesian3.fromDegrees(p[0], p[1]));
-      const fill = new C.Primitive({
+      const holeRings = geometry.coordinates
+        .slice(1)
+        .filter((ring) => ring.length >= 3)
+        .map((ring) => ring.map((p) => C.Cartesian3.fromDegrees(p[0], p[1])));
+      const holes = holeRings.map((ring) => new C.PolygonHierarchy(ring));
+      const ground = this.terrainEnabled;
+      const Fill = ground ? C.GroundPrimitive : C.Primitive;
+      const Line = ground ? C.GroundPolylinePrimitive : C.Primitive;
+      const LineGeometry = ground ? C.GroundPolylineGeometry : C.PolylineGeometry;
+      const fill = new Fill({
         geometryInstances: new C.GeometryInstance({
           geometry: new C.PolygonGeometry({
-            polygonHierarchy: new C.PolygonHierarchy(positions),
-            perPositionHeight: true,
+            polygonHierarchy: new C.PolygonHierarchy(positions, holes),
+            ...(ground ? {} : { perPositionHeight: true }),
           }),
-          attributes: { color: C.ColorGeometryInstanceAttribute.fromColor(color.withAlpha(0.15)) },
+          attributes: {
+            color: C.ColorGeometryInstanceAttribute.fromColor(color.withAlpha(0.15)),
+          },
         }),
         appearance: new C.PerInstanceColorAppearance({
           flat: true,
@@ -1162,17 +1423,24 @@ export class CesiumEngine implements MapEngine {
           closed: true,
         }),
       });
-      const outline = new C.Primitive({
-        geometryInstances: new C.GeometryInstance({
-          geometry: new C.PolylineGeometry({ positions, width: 2 }),
-          attributes: { color: C.ColorGeometryInstanceAttribute.fromColor(color) },
-        }),
+      const outlineInstances = [positions, ...holeRings].map(
+        (ringPositions) =>
+          new C.GeometryInstance({
+            geometry: new LineGeometry({ positions: ringPositions, width: 2 }),
+            attributes: {
+              color: C.ColorGeometryInstanceAttribute.fromColor(color),
+            },
+          }),
+      );
+      const outline = new Line({
+        geometryInstances: outlineInstances,
         appearance: new C.PolylineColorAppearance({ translucent: true }),
       });
       primitives.push(viewer.scene.primitives.add(fill), viewer.scene.primitives.add(outline));
     }
     const dispose = () => {
       if (!this.extentDisposers.delete(dispose)) return;
+      unsubscribeTileLoad?.();
       if (!viewer.isDestroyed()) {
         for (const primitive of primitives) viewer.scene.primitives.remove(primitive);
         viewer.scene.requestRender();
@@ -1284,10 +1552,37 @@ export class CesiumEngine implements MapEngine {
     getPrimaryCesiumControlHost()?.addControl(instance, this.getBuiltInControlPosition(control));
   }
 
+  /**
+   * Mount the on-map layer control onto the primary globe's control host,
+   * honouring any visibility and corner remembered across renderer swaps.
+   */
+  mountLayerControl(): boolean {
+    if (!this.isPrimary || !this.layerControlHost || !this.live()) return false;
+    if (primaryBuiltInControlState.get("layer-control")?.visible === false) return false;
+    return this.layerControlHost.add(this.getBuiltInControlPosition("layer-control"));
+  }
+
   setBuiltInControlVisible(control: BuiltInMapControl, visible: boolean): boolean {
     // Terrain is a scene setting; unlike fullscreen it has no separate control
     // instance. The menu and project restore must still reach the engine.
     if (control === "terrain" && this.isPrimary) return this.setTerrainEnabled(visible);
+    if (control === "layer-control") {
+      if (!this.isPrimary || !this.layerControlHost || !this.live()) return false;
+      const host = getPrimaryCesiumControlHost();
+      if (!host) return false;
+      if (visible) {
+        if (
+          !this.layerControlHost.isMounted() &&
+          !this.layerControlHost.add(this.getBuiltInControlPosition("layer-control"))
+        ) {
+          return false;
+        }
+      } else {
+        this.layerControlHost.remove();
+      }
+      rememberPrimaryBuiltInControl(control, { visible });
+      return true;
+    }
     const instance = this.builtInControls.get(control);
     if (!instance || !this.isPrimary) return false;
     const host = getPrimaryCesiumControlHost();
@@ -1310,6 +1605,20 @@ export class CesiumEngine implements MapEngine {
     control: BuiltInMapControl,
     position: maplibregl.ControlPosition,
   ): boolean {
+    if (control === "layer-control") {
+      if (
+        !this.isPrimary ||
+        !this.layerControlHost ||
+        !this.live() ||
+        !getPrimaryCesiumControlHost()
+      )
+        return false;
+      if (!["top-left", "top-right", "bottom-left", "bottom-right"].includes(position))
+        return false;
+      this.layerControlHost.setPosition(position);
+      rememberPrimaryBuiltInControl(control, { position });
+      return true;
+    }
     const instance = this.builtInControls.get(control);
     if (!instance || !this.isPrimary) return false;
     const host = getPrimaryCesiumControlHost();
@@ -1449,8 +1758,17 @@ export class CesiumEngine implements MapEngine {
     return this.cogTerrainUrl;
   }
 
+  getTerrainCogSourceName(): string | null {
+    return this.cogTerrainSourceName;
+  }
+
   hasCustomTerrainSource(): boolean {
     return this.cogTerrain !== null;
+  }
+
+  async readTerrainDemTile(z: number, x: number, y: number): Promise<Float32Array | null> {
+    if (!this.cogTerrain?.readElevationTile) return null;
+    return this.cogTerrain.readElevationTile(z, x, y);
   }
 
   async setTerrainCogSource(source: string | Blob | null, band = 1): Promise<boolean> {
@@ -1478,9 +1796,11 @@ export class CesiumEngine implements MapEngine {
     const previousProvider = this.terrainProvider;
     const previousSource = this.cogTerrain;
     const previousUrl = this.cogTerrainUrl;
+    const previousName = this.cogTerrainSourceName;
     this.terrainProvider = null;
     this.cogTerrain = registration;
     this.cogTerrainUrl = typeof normalized === "string" ? normalized : null;
+    this.cogTerrainSourceName = terrainSourceDisplayName(normalized);
     if (this.terrainEnabled) {
       const before = this.terrainRequest;
       const applied = await this.enableWorldTerrain(false);
@@ -1491,6 +1811,7 @@ export class CesiumEngine implements MapEngine {
         this.terrainProvider = previousProvider;
         this.cogTerrain = previousSource;
         this.cogTerrainUrl = previousUrl;
+        this.cogTerrainSourceName = previousName;
         await this.enableWorldTerrain();
         return false;
       }
@@ -1574,10 +1895,33 @@ export class CesiumEngine implements MapEngine {
       registerMovingPointLayer: (layerId, collection, descriptions) =>
         this.layerSync.registerMovingPointLayer(layerId, collection, descriptions),
       readView: () => this.readView(),
+      setCameraView: (view, options) =>
+        this.placePluginView(viewer, view, options?.keepOnTerrain === true),
+      releaseCameraView: () => {
+        this.followedView = null;
+      },
+      trackCamera: () => trackCameraPose(viewer.camera),
+      setLayerSplitDirections: (sides) => this.layerSync.setLayerSplitDirections(sides),
+      setLayerSuppressed: (layerId, suppressed) =>
+        this.layerSync.setLayerSuppressed(layerId, suppressed),
+      pointClouds: this.layerSync.pointClouds,
     };
   }
 
   // ------------------------------------------------------------------ internal
+
+  /** Place the camera for a plugin. See {@link CesiumSceneHandle.setCameraView}. */
+  private placePluginView(viewer: CesiumWidget, view: MapViewState, keepOnTerrain: boolean): void {
+    if (viewer.isDestroyed() || viewer.scene.mode === this.Cesium.SceneMode.MORPHING) return;
+    applyMapViewToCamera(this.Cesium, viewer, view);
+    this.supersedePlacement();
+    if (keepOnTerrain) {
+      this.followedView = view;
+      this.followedViewLeft = trackCameraPose(viewer.camera);
+      this.lastGroundHeight = groundHeightAt(this.Cesium, viewer, view.center[0], view.center[1]);
+    }
+    viewer.scene.requestRender();
+  }
 
   /**
    * Flag the camera move that follows as user-driven, so the `moveEnd` handler
@@ -1606,6 +1950,8 @@ export class CesiumEngine implements MapEngine {
    */
   private supersedePlacement(): void {
     this.placementSuperseded = true;
+    this.followedView = null;
+    this.placementGen += 1;
   }
 
   /**
@@ -1615,6 +1961,9 @@ export class CesiumEngine implements MapEngine {
   private startFlight(): void {
     this.supersedePlacement();
     this.flightPending = true;
+    this.runningReset = null;
+    // The new flight replaces the old one, whose arrival Cesium drops too.
+    this.flightArrive = null;
   }
 
   /**
@@ -1660,13 +2009,21 @@ export class CesiumEngine implements MapEngine {
    * clicks behave differently depending on which renderer is drawing, which is
    * precisely what #2260 exists to prevent.
    */
-  private animateTo(view: MapViewState, seconds?: number, onArrive?: () => void): void {
+  private animateTo(
+    view: MapViewState,
+    seconds?: number,
+    onArrive?: () => void,
+    onNativeComplete?: () => void,
+  ): void {
     const viewer = this.live();
     if (!viewer || this.isMorphing()) {
       onArrive?.();
       return;
     }
     this.startFlight();
+    const flightGen = this.placementGen;
+    const arrive = onArrive ?? null;
+    this.flightArrive = arrive;
     // Cesium has no "ease to a MapLibre view" primitive, so the flight is
     // expressed the same way applyView expresses a placement — a lookAt in the
     // target's local frame — with `flyTo`'s duration doing the animating.
@@ -1712,8 +2069,12 @@ export class CesiumEngine implements MapEngine {
         ),
         duration: seconds ?? EASE_SECONDS,
         complete: () => {
+          if (this.flightArrive === arrive) this.flightArrive = null;
           this.settleStillFlight();
           onArrive?.();
+          if (onNativeComplete && flightGen === this.placementGen) {
+            onNativeComplete();
+          }
         },
       },
     );
@@ -1758,26 +2119,32 @@ export class CesiumEngine implements MapEngine {
    * makes this a no-op without terrain (height stays 0) and stops it recursing:
    * the re-apply's own load settles at the same height.
    *
-   * It corrects an `applyView` placement only. Navigating loads finer terrain,
-   * which drains the queue at a new height mid-gesture; without the
-   * `placementSuperseded` guard that re-applied the last settled view and
-   * yanked the camera back, so a wheel zoom over terrain snapped straight back
-   * to where it started and the store never saw the move (the yank's own
-   * `moveEnd` read as the suppressed echo). An animated flight hits the same
-   * guard for the same reason (#2878). Once the user or a flight is driving,
-   * that camera is authoritative and Cesium already keeps it above terrain.
+   * It corrects an `applyView` placement or a plugin's `followedView` only.
+   * Navigating loads finer terrain, which drains the queue at a new height
+   * mid-gesture; without the `placementSuperseded` guard that re-applied the
+   * last settled view and yanked the camera back, so a wheel zoom over terrain
+   * snapped straight back to where it started and the store never saw the move
+   * (the yank's own `moveEnd` read as the suppressed echo). An animated flight
+   * hits the same guard for the same reason (#2878). Once the user or a flight
+   * is driving, that camera is authoritative and Cesium already keeps it above
+   * terrain.
    */
   private installTerrainCorrection(): void {
     const viewer = this.live();
     if (!viewer) return;
     const onTileLoad = (queued: number) => {
       const live = this.live();
-      const view = this.lastApplied;
+      // Not every move goes through this engine: Cesium's home button and a
+      // plugin's own `camera.setView` do not.
+      if (live && this.followedView && this.followedViewLeft()) this.followedView = null;
+      const followed = this.followedView;
+      const view = followed ?? this.lastApplied;
       if (queued > 0 || !live || !view) return;
-      if (this.placementSuperseded) return;
+      if (this.placementSuperseded && !followed) return;
       const height = groundHeightAt(this.Cesium, live, view.center[0], view.center[1]);
       if (Math.abs(height - this.lastGroundHeight) < 1) return;
-      this.applyView(view);
+      if (followed) this.placePluginView(live, followed, true);
+      else void this.applyView(view);
     };
     viewer.scene.globe.tileLoadProgressEvent.addEventListener(onTileLoad);
     this.disposers.push(() => {
@@ -1795,6 +2162,7 @@ export class CesiumEngine implements MapEngine {
       this.supersedePlacement();
       this.clampCameraToZoomRange();
       this.publishCameraView();
+      notifyMapDisplayCrsChange();
       // A projection preference that landed mid-morph is applied now.
       if (this.pendingProjection) this.applyProjection(this.pendingProjection);
     };
@@ -1820,6 +2188,7 @@ export class CesiumEngine implements MapEngine {
       // A flight the user took over mid-air stays theirs.
       const landedFlight = this.flightPending && !this.userMoved;
       this.flightPending = false;
+      this.runningReset = null;
       this.publishCameraView();
       if (landedFlight) this.adoptLandedFlight();
     };
@@ -1908,5 +2277,7 @@ function publishTilesetFields(layerId: string, fields: string[]): void {
     existing.length === fields.length &&
     existing.every((name, index) => name === fields[index]);
   if (same) return;
-  state.updateLayer(layerId, { metadata: { ...layer.metadata, fields: [...fields] } });
+  state.updateLayer(layerId, {
+    metadata: { ...layer.metadata, fields: [...fields] },
+  });
 }

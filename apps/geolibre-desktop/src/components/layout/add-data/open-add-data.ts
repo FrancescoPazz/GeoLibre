@@ -3,6 +3,50 @@ import type { AddDataKind } from "./types";
 /** Window event letting any panel open the Add Data dialog at a given kind. */
 export const OPEN_ADD_DATA_EVENT = "geolibre:open-add-data";
 
+/** Window event opening the universal URL-sniffing Add Data Hub dialog. */
+export const OPEN_ADD_DATA_HUB_EVENT = "geolibre:open-add-data-hub";
+
+/** Window event opening the Command Palette from floating canvas controls. */
+export const OPEN_COMMAND_PALETTE_EVENT = "geolibre:open-command-palette";
+
+/** Window event opening the Project Gallery dialog from canvas launchers. */
+export const OPEN_PROJECT_GALLERY_EVENT = "geolibre:open-project-gallery";
+
+/** Window event toggling the built-in map Measure tool from the floating dock. */
+export const TOGGLE_MEASURE_EVENT = "geolibre:toggle-measure-tool";
+
+export interface OpenAddDataHubDetail {
+  initialQuery?: string;
+}
+
+/** Open the universal URL-sniffing Add Data Hub dialog. */
+export function openAddDataHub(initialQuery?: string): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<OpenAddDataHubDetail>(OPEN_ADD_DATA_HUB_EVENT, {
+      detail: { initialQuery },
+    }),
+  );
+}
+
+/** Open the Command Palette dialog from anywhere in the app. */
+export function openCommandPalette(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(OPEN_COMMAND_PALETTE_EVENT));
+}
+
+/** Open the Project Gallery dialog from anywhere in the app. */
+export function openProjectGallery(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(OPEN_PROJECT_GALLERY_EVENT));
+}
+
+/** Toggle the map Measure tool from anywhere in the app. */
+export function toggleMeasureTool(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(TOGGLE_MEASURE_EVENT));
+}
+
 /**
  * Optional prefill payload for the PostgreSQL source, so the Browser panel can
  * open the dialog on a specific saved connection (and, when a table was clicked,
@@ -42,6 +86,12 @@ export interface OpenAddDataDetail {
   layer?: string;
   /** Saved search term for the CSW source (only meaningful when `kind` is "csw"). */
   keyword?: string;
+  /**
+   * Access token for the ArcGIS source's Authentication field, such as one the
+   * Add Data hub took out of a pasted URL (only meaningful when `kind` is
+   * "arcgis" and `url` is set).
+   */
+  token?: string;
 }
 
 /**
@@ -52,7 +102,9 @@ export interface OpenAddDataDetail {
  * nodes.
  *
  * @param kind - The Add Data source to open (e.g. "wms", "wfs", "xyz").
- * @param options - Optional source-specific prefill (`postgres` or `mssql`).
+ * @param options - Optional prefill (see {@link OpenAddDataDetail}): a service
+ *   `url`, with an ArcGIS `token`, a `layer` or `keyword`, a `postgres` or
+ *   `mssql` connection, and a target `groupId`.
  */
 export function openAddData(
   kind: AddDataKind,
@@ -63,6 +115,7 @@ export function openAddData(
     url?: string;
     layer?: string;
     keyword?: string;
+    token?: string;
   },
 ): void {
   if (typeof window === "undefined") return;
@@ -76,6 +129,7 @@ export function openAddData(
         url: options?.url,
         layer: options?.layer,
         keyword: options?.keyword,
+        token: options?.token,
       },
     }),
   );

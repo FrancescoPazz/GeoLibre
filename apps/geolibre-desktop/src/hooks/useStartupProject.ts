@@ -1,5 +1,6 @@
 import {
   createEmptyProject,
+  hasImportedDocumentCopyReference,
   mapCrsPreferencePatch,
   useAppStore,
   type MapProjection,
@@ -19,8 +20,12 @@ import { resolveProjectXyzLayers } from "../lib/xyz-url";
 import { fetchStartupLayerData, startupLayerIds, withStartupLayers } from "../lib/startup-layers";
 import { DEFAULT_STARTUP_SETTINGS, useDesktopSettingsStore } from "./useDesktopSettings";
 import { loadRecentProjects } from "./useRecentProjectsPersistence";
-import { consumeInlineProjectFragment } from "../lib/inline-project-fragment";
-import { initialNativeProjectPath } from "../lib/native-project-open";
+import {
+  consumeInlineProjectFragment,
+  parseInlineProjectFragment,
+} from "../lib/inline-project-fragment";
+import { initialNativeProjectPath, isBlankNewWindowLaunch } from "../lib/native-project-open";
+import { clearNewWindowQueryParam, isNewWindowQuery } from "../lib/project-window";
 import { coordinateTargetFromSearch, type CoordinateTarget } from "../lib/coordinate-url";
 import { mapCrsRequestFromSearch } from "../lib/map-crs-url";
 import {
@@ -71,17 +76,24 @@ function hasExplicitLaunchPayload(): boolean {
  * render (`useDesktopSettingsStore` hydrates from localStorage at store-creation
  * time), so both calls see the same answer.
  */
-function currentStartupPlan(openedProjectPath: string | null = null): StartupPlan {
+function currentStartupPlan(
+  openedProjectPath: string | null = null,
+  forceBlankWorkspace = false,
+): StartupPlan {
   // `useRecentProjectsPersistence` hydrates the store from localStorage in its
   // own mount effect. Fall back to reading storage directly when that has not
   // happened yet, so "last project" mode does not silently no-op if this hook is
   // ever ordered above it in `App.tsx`.
+  const settings = useDesktopSettingsStore.getState().desktopSettings.startup;
+  if (forceBlankWorkspace && !openedProjectPath) {
+    return { kind: "default", ...startupDefaultWorkspace(settings) };
+  }
   const stored = useAppStore.getState().recentProjects;
   return planStartup({
     explicitPayload: hasExplicitLaunchPayload(),
     desktop: isTauri(),
     openedProjectPath,
-    settings: useDesktopSettingsStore.getState().desktopSettings.startup,
+    settings,
     recentProjects: stored.length > 0 ? stored : loadRecentProjects(),
   });
 }
@@ -160,6 +172,14 @@ export function useStartupProject(): {
   // importantly, prevents the default-workspace initializer from replacing it.
   const [inlineProject] = useState(() => {
     try {
+      if (useAppStore.getState().nativeDocumentCopyError !== null) {
+        try {
+          const held = parseInlineProjectFragment(window.location.hash);
+          if (held?.layers.some(hasImportedDocumentCopyReference)) return held;
+        } catch {
+          // The normal consumer below still clears malformed payloads.
+        }
+      }
       return consumeInlineProjectFragment();
     } catch (error) {
       console.error("[GeoLibre] Could not load the direct-file project", error);
@@ -167,6 +187,9 @@ export function useStartupProject(): {
     }
   });
   const [openedProjectPath] = useState(initialNativeProjectPath);
+  const [forceBlankWorkspace] = useState(
+    () => isBlankNewWindowLaunch() || isNewWindowQuery(window.location.search),
+  );
   // Keep the workspace unmounted while a configured startup project is being
   // read. Otherwise MapCanvas is created from the empty project's defaults
   // (notably globe projection), and the asynchronous project restore has to
@@ -188,7 +211,14 @@ export function useStartupProject(): {
   const seededLayerIds = useRef<Set<string>>(new Set());
   const [restoring, setRestoring] = useState(() => {
     if (inlineProject) {
-      useAppStore.getState().loadProject(inlineProject, null, { rememberRecent: false });
+      const state = useAppStore.getState();
+      // Preserve the launch payload for a reload after native access recovers.
+      if (
+        state.nativeDocumentCopyError === null ||
+        !inlineProject.layers.some(hasImportedDocumentCopyReference)
+      ) {
+        state.loadProject(inlineProject, null, { rememberRecent: false });
+      }
       return false;
     }
     const location =
@@ -202,7 +232,7 @@ export function useStartupProject(): {
       seedLinkedMapCrs(location);
       return false;
     }
-    const plan = currentStartupPlan(openedProjectPath);
+    const plan = currentStartupPlan(openedProjectPath, forceBlankWorkspace);
     if (plan.kind === "default") {
       seededLayerIds.current = seedStartupLayers();
       applyDefaultWorkspace(plan);
@@ -212,6 +242,10 @@ export function useStartupProject(): {
     return false;
   });
   const [settled, setSettled] = useState(!restoring);
+
+  useEffect(() => {
+    clearNewWindowQueryParam();
+  }, []);
 
   // Fetch the features of the URL layers the seeding above added, and only
   // those. In an effect, not the initializer, so a render that is thrown away
@@ -232,7 +266,7 @@ export function useStartupProject(): {
       !openedProjectPath
     )
       return;
-    const plan = currentStartupPlan(openedProjectPath);
+    const plan = currentStartupPlan(openedProjectPath, forceBlankWorkspace);
     // Both other cases were settled by the initializer above.
     if (plan.kind !== "restore") return;
     const path = plan.path;

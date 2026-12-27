@@ -1,3 +1,5 @@
+import { builtInPluginProperties } from "../../builtin-plugin-metadata";
+import { RER_3D_TOOLS_PLUGIN_ID } from "../../plugin-ids";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../../types";
 import {
   closeElevationBandsPanel,
@@ -54,7 +56,7 @@ import {
  * only composes them for activation and the project file.
  */
 
-export const RER_3D_TOOLS_PLUGIN_ID = "rer-3d-tools";
+export { RER_3D_TOOLS_PLUGIN_ID };
 
 /** Re-bind every tool to the current primary globe after an engine mounts. */
 export function reattachRer3dTools(app: GeoLibreAppAPI): void {
@@ -67,11 +69,7 @@ export function reattachRer3dTools(app: GeoLibreAppAPI): void {
 }
 
 export const rer3dToolsPlugin: GeoLibrePlugin = {
-  id: RER_3D_TOOLS_PLUGIN_ID,
-  name: "3D Tools",
-  version: "0.3.0",
-  activeByDefault: false,
-  engines: ["maplibre", "cesium"],
+  ...builtInPluginProperties(RER_3D_TOOLS_PLUGIN_ID),
   activate: (app: GeoLibreAppAPI) => openMeasure3dPanel(app),
   deactivate: (app: GeoLibreAppAPI) => {
     closePlayPathPanel(app);

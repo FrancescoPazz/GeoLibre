@@ -2,13 +2,21 @@
 // Split out of maplibre-components.ts (opengeos/GeoLibre#2633).
 
 import {
-  getActiveMeanRadiusMeters,
+  geodesicDestination,
+  geodesicDistance,
+  geodesicInverse,
+  geodesicRingArea,
   getEllipsoid,
   meanRadiusMeters,
   registerMapClickClaim,
   useAppStore,
+  type Ellipsoid,
 } from "@geolibre/core";
-import type { MeasureControl, MeasureControlOptions } from "maplibre-gl-components";
+import type {
+  MeasureControl,
+  MeasureControlOptions,
+  MeasureGeometryCalculator,
+} from "maplibre-gl-components";
 import type {
   GeoLibreAppAPI,
   GeoLibreMapControlPosition,
@@ -68,8 +76,6 @@ let measureUnits = defaultMeasureUnits();
 let measureTerrainDetach: (() => void) | null = null;
 /** Drops the store subscription that follows the project's celestial body. */
 let measureRadiusUnsubscribe: (() => void) | null = null;
-/** The body the mounted Measure control's radius currently reflects. */
-let measureEllipsoidId: string | null = null;
 let measureControlMounted = false;
 let measurePanelVisible = false;
 let measureRequest = 0;
@@ -158,12 +164,9 @@ async function openStandaloneMeasureControl(
       return false;
     }
     measureControlMounted = true;
-    const detachAddons = attachMeasurePanelAddons(app, measureControl);
-    const detachStyleHeal = healMeasureLayersOnStyleSwap(measureControl);
-    measureTerrainDetach = () => {
-      detachAddons();
-      detachStyleHeal();
-    };
+    // The control re-adds its measured line and polygon itself after a
+    // basemap swap (GeoLibre#3471, maplibre-gl-components 0.32).
+    measureTerrainDetach = attachMeasurePanelAddons(app, measureControl);
   }
   refreshLidarMeasureMirror(app);
 
@@ -217,90 +220,80 @@ function attachMeasurePanelAddons(app: GeoLibreAppAPI, control: MeasureControl):
   };
 }
 
-/** Private members of the upstream MeasureControl the style-swap heal uses. */
-interface MeasureControlStyleInternals {
-  _map?: {
-    getSource(id: string): unknown;
-    on(type: "style.load", listener: () => void): unknown;
-    off(type: "style.load", listener: () => void): unknown;
+/**
+ * Build a `MeasureControl` geometry calculator backed by GeographicLib on the
+ * given body's ellipsoid (GeoLibre#3267), so the Measure tool agrees with the
+ * Field Calculator and Buffer tool on WGS 84, Mars, the Moon, and other bodies.
+ */
+export function createEllipsoidalMeasureCalculator(
+  ellipsoid: Ellipsoid,
+): MeasureGeometryCalculator {
+  return {
+    distance: (from, to) => geodesicDistance([from.lng, from.lat], [to.lng, to.lat], ellipsoid),
+    area: (points) => {
+      if (points.length < 3) return 0;
+      return geodesicRingArea(
+        points.map((point) => [point.lng, point.lat]),
+        ellipsoid,
+      );
+    },
+    bearing: (from, to) => {
+      const azimuth = geodesicInverse(
+        [from.lng, from.lat],
+        [to.lng, to.lat],
+        ellipsoid,
+      ).initialAzimuth;
+      return ((azimuth % 360) + 360) % 360;
+    },
+    destination: (start, distanceMeters, bearingDegrees) => {
+      const [lng, lat] = geodesicDestination(
+        [start.lng, start.lat],
+        distanceMeters,
+        bearingDegrees,
+        ellipsoid,
+      );
+      return { lng, lat };
+    },
   };
-  _sourceId?: string;
-  _setupMapSources?: () => void;
-  _updateMapGeometry?: () => void;
 }
 
 /**
- * Re-add the control's line/fill source and layers after a basemap swap.
- *
- * GeoLibre swaps basemaps (including the celestial body switch to Mars or the
- * Moon) with `setStyle(..., { diff: false })`, which drops every source and
- * layer the old style held. The upstream MeasureControl adds its geometry
- * source once in `onAdd` and never again, so after a swap its markers (DOM)
- * and readouts keep working while the measured line and polygon are never
- * drawn (GeoLibre#3471). On each `style.load` this restores them and replays
- * the measurements already taken.
- *
- * The members used are private as of maplibre-gl-components@0.31.x; when they
- * are missing this does nothing, so an upstream rename only loses the heal.
- *
- * @param control - The mounted Measure control.
- * @returns Stops listening for style swaps.
+ * Sync a `MeasureControl` instance with the project's active celestial body
+ * ellipsoid and follow subsequent planet switches. Returns an unsubscribe
+ * callback that detaches the store listener.
  */
-export function healMeasureLayersOnStyleSwap(control: MeasureControl): () => void {
-  const internals = control as unknown as MeasureControlStyleInternals;
-  const map = internals._map;
-  const sourceId = internals._sourceId;
-  if (
-    !map ||
-    !sourceId ||
-    typeof internals._setupMapSources !== "function" ||
-    typeof internals._updateMapGeometry !== "function"
-  ) {
-    return () => {};
-  }
-  const onStyleLoad = (): void => {
-    if (map.getSource(sourceId)) return;
-    try {
-      internals._setupMapSources?.call(control);
-      internals._updateMapGeometry?.call(control);
-    } catch (error) {
-      console.warn("MeasureControl: could not restore its layers after a style swap.", error);
-    }
+export function bindMeasureControlEllipsoid(control: MeasureControl): () => void {
+  let boundId = useAppStore.getState().preferences.map.ellipsoidId;
+  const apply = (id: string): void => {
+    const ellipsoid = getEllipsoid(id);
+    control.setCalculator(createEllipsoidalMeasureCalculator(ellipsoid));
+    control.setRadius(meanRadiusMeters(ellipsoid));
   };
-  map.on("style.load", onStyleLoad);
-  return () => {
-    map.off("style.load", onStyleLoad);
-  };
+  apply(boundId);
+  return useAppStore.subscribe((state) => {
+    const id = state.preferences.map.ellipsoidId;
+    if (id === boundId) return;
+    boundId = id;
+    apply(id);
+  });
 }
 
 function createMeasureControl(
   MeasureControlClass: MeasureControlConstructor,
   collapsed: boolean,
 ): MeasureControl {
-  // The control derives distances and areas from lon/lat angles scaled by a
-  // radius that defaults to Earth's, so on a Moon/Mars project every readout
-  // would be wrong by that body's radius ratio (GeoLibre#1128). Seed it with the
-  // project's body and follow the planet switcher for the rest of the session.
+  // Seed the control with the active body's ellipsoid and follow the planet
+  // switcher for the rest of the session (GeoLibre#1128, GeoLibre#3267).
+  const initialEllipsoid = getEllipsoid(useAppStore.getState().preferences.map.ellipsoidId);
   const control = new MeasureControlClass({
     ...MEASURE_OPTIONS,
     ...measureUnits,
     collapsed,
-    radius: getActiveMeanRadiusMeters(),
+    radius: meanRadiusMeters(initialEllipsoid),
+    calculator: createEllipsoidalMeasureCalculator(initialEllipsoid),
   });
-  // Seed from the store rather than at module load: the body may already have
-  // changed before the user first opens the panel, and a stale baseline would
-  // swallow the switch *back* to that body as a no-op.
-  measureEllipsoidId = useAppStore.getState().preferences.map.ellipsoidId;
   measureRadiusUnsubscribe?.();
-  measureRadiusUnsubscribe = useAppStore.subscribe((state) => {
-    const id = state.preferences.map.ellipsoidId;
-    if (id === measureEllipsoidId) return;
-    measureEllipsoidId = id;
-    // Resolve the radius from the id in hand rather than the active-ellipsoid
-    // singleton, so this does not depend on the store's own mirroring
-    // subscription having run before ours.
-    control.setRadius(meanRadiusMeters(getEllipsoid(id)));
-  });
+  measureRadiusUnsubscribe = bindMeasureControlEllipsoid(control);
   return control;
 }
 

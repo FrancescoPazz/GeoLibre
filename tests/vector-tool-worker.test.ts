@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it, mock } from "node:test";
 import type { Feature, FeatureCollection } from "geojson";
-import { DEFAULT_LAYER_STYLE, setActiveEllipsoidId, type GeoLibreLayer } from "@geolibre/core";
+import {
+  DEFAULT_LAYER_STYLE,
+  clearVectorDatasets,
+  featureCollectionToGeoArrow,
+  registerVectorDataset,
+  setActiveEllipsoidId,
+  type GeoLibreLayer,
+} from "@geolibre/core";
 import {
   VECTOR_TOOLS,
+  STATISTICS_TOOLS,
+  NETWORK_TOOLS,
+  getNetworkTool,
+  getStatisticsTool,
   WORKER_VECTOR_TOOL_IDS,
   VECTOR_TOOL_WORKER_IDLE_MS,
   canRunVectorToolOnWorker,
@@ -14,6 +25,7 @@ import {
   runModel,
   type ProcessingAlgorithm,
   type ProcessingContext,
+  type VectorToolProgress,
 } from "@geolibre/processing";
 import {
   VECTOR_TOOL_CHUNK_FEATURES,
@@ -95,6 +107,7 @@ function installFakeWorker() {
 afterEach(() => {
   // A clean run parks its worker; drop it so the next test spawns its own.
   disposeVectorToolWorker();
+  clearVectorDatasets();
   if (originalWorker === undefined) delete (globalThis as { Worker?: typeof Worker }).Worker;
   else globalThis.Worker = originalWorker;
   setActiveEllipsoidId("earth");
@@ -237,6 +250,296 @@ const CASES: [string, Record<string, unknown>][] = [
 ];
 
 describe("runAlgorithmInBackground", () => {
+  for (const [id, parameters] of [
+    ["ols-regression", { dependent: "y", explanatory: "x" }],
+    [
+      "gwr",
+      { dependent: "y", explanatory: "x", bandwidth: 20, kernel: "gaussian", adaptive: true },
+    ],
+    ["dbscan", { eps: 2000, minPoints: 2 }],
+    ["hdbscan", { minClusterSize: 2, minSamples: 2 }],
+    ["kriging-diagnostics", { field: "y", model: "compare" }],
+  ] as const) {
+    it(`matches direct statistical execution in the worker: ${id}`, async () => {
+      const tool = getStatisticsTool(id)!;
+      const sample = layer(
+        "sample",
+        Array.from({ length: 20 }, (_, i) =>
+          point(i * 0.01, (i % 3) * 0.01, { x: i, y: 3 * i + (i % 4) }),
+        ),
+      );
+      const params = { layer: sample.id, ...parameters };
+      const direct = recordingContext(params, [sample]);
+      await tool.run(direct.ctx);
+      installFakeWorker();
+      const background = recordingContext(params, [sample]);
+      await runAlgorithmInBackground(tool, background.ctx);
+      assert.deepEqual(background.calls, direct.calls);
+      assert.equal(spawned, 1);
+      assert.ok(direct.calls.some((call) => call[0] === "addResultLayer"));
+    });
+  }
+
+  for (const [id, parameters, expectsLayer] of [
+    ["getis-ord-gi", { field: "y", weightsType: "knn", k: 3 }, true],
+    ["average-nearest-neighbor", {}, false],
+    ["kernel-density", { bandwidth: 2, cellSize: 1 }, true],
+    [
+      "emerging-hot-spot",
+      { timeField: "ts", cellSize: 1, timeStep: 1, timeStepUnit: "days", confidence: "95" },
+      true,
+    ],
+    [
+      "composite-score",
+      {
+        fields: [
+          { field: "x", normalization: "min-max", weight: 1, direction: "higher" },
+          { field: "y", normalization: "rank", weight: 2, direction: "lower" },
+        ],
+        aggregation: "weighted-mean",
+        nullHandling: "drop",
+        scoreField: "idx",
+        scoreRange: "0-100",
+        keepComponents: true,
+      },
+      true,
+    ],
+  ] as const) {
+    it(`matches direct execution in the worker for newly offloaded statistics tool: ${id}`, async () => {
+      const tool = getStatisticsTool(id)!;
+      const sample = layer(
+        "stats-sample",
+        Array.from({ length: 20 }, (_, i) =>
+          point(i * 0.01, (i % 4) * 0.01, {
+            x: i + 1,
+            y: i < 10 ? 100 + i : 10 + (i % 3),
+            ts: `2025-01-${String((i % 5) + 1).padStart(2, "0")}`,
+          }),
+        ),
+      );
+      const params = { layer: sample.id, ...parameters };
+      const direct = recordingContext(params, [sample]);
+      await tool.run(direct.ctx);
+      installFakeWorker();
+      const background = recordingContext(params, [sample]);
+      await runAlgorithmInBackground(tool, background.ctx);
+      assert.deepEqual(background.calls, direct.calls);
+      assert.equal(spawned, 1);
+      assert.equal(
+        direct.calls.some((call) => call[0] === "addResultLayer"),
+        expectsLayer,
+      );
+    });
+  }
+
+  for (const [id, parameters, expectsLayer] of [
+    ["global-morans-i", { field: "y", weightsType: "knn", k: 3, permutations: 99 }, false],
+    ["local-morans-i", { field: "y", weightsType: "knn", k: 3, permutations: 99 }, true],
+  ] as const) {
+    it(`matches direct permutation statistics execution in the worker: ${id}`, async () => {
+      const tool = getStatisticsTool(id)!;
+      const sample = layer(
+        "moran-sample",
+        Array.from({ length: 16 }, (_, i) =>
+          point(i * 0.01, (i % 2) * 0.01, { y: i < 8 ? 100 + i : 5 + i }),
+        ),
+      );
+      const params = { layer: sample.id, ...parameters };
+      const originalRandom = Math.random;
+      const makePrng = () => {
+        let state = 123456789;
+        return () => {
+          state = (1664525 * state + 1013904223) >>> 0;
+          return state / 0x100000000;
+        };
+      };
+      try {
+        Math.random = makePrng();
+        const direct = recordingContext(params, [sample]);
+        await tool.run(direct.ctx);
+        installFakeWorker();
+        Math.random = makePrng();
+        const background = recordingContext(params, [sample]);
+        await runAlgorithmInBackground(tool, background.ctx);
+        assert.deepEqual(background.calls, direct.calls);
+        assert.equal(spawned, 1);
+        assert.equal(
+          direct.calls.some((call) => call[0] === "addResultLayer"),
+          expectsLayer,
+        );
+      } finally {
+        Math.random = originalRandom;
+      }
+    });
+  }
+
+  it("transfers GeoArrowBatch layers (inline and datasetId) in one message without GeoJSON chunking", async () => {
+    const fc: FeatureCollection = {
+      type: "FeatureCollection",
+      features: Array.from({ length: 24 }, (_, i) =>
+        point(i * 0.01, (i % 4) * 0.01, { x: i + 1, y: 2 * i + (i % 5) }),
+      ),
+    };
+    const batch = featureCollectionToGeoArrow(fc, { columnar: true })!;
+    const datasetId = registerVectorDataset(batch);
+    const geojsonLayer = layer("src", fc.features);
+    const geoarrowLayer: GeoLibreLayer = {
+      ...geojsonLayer,
+      geojson: undefined,
+      datasetId,
+    };
+
+    const tool = getStatisticsTool("getis-ord-gi")!;
+    const params = { layer: "src", field: "y", weightsType: "knn", k: 3 };
+    const direct = recordingContext(params, [geojsonLayer]);
+    await tool.run(direct.ctx);
+
+    installFakeWorker();
+    const background = recordingContext(params, [geoarrowLayer]);
+    await runAlgorithmInBackground(tool, background.ctx);
+
+    assert.deepEqual(background.calls, direct.calls);
+    assert.equal(spawned, 1);
+    assert.equal(
+      toWorker.filter((message) => message.type === "layer-features").length,
+      0,
+      "GeoArrowBatch layers should not send chunked GeoJSON layer-features messages",
+    );
+    const layerMsg = toWorker.find((message) => message.type === "layer");
+    assert.ok(layerMsg && layerMsg.type === "layer");
+    assert.ok(layerMsg.layer.geoarrow);
+    assert.equal(layerMsg.layer.geojson, undefined);
+    // Caller's typed arrays must remain intact (not detached by transfer).
+    assert.equal(batch.coordinates.length, 24 * 2);
+  });
+
+  it("runs polygon overlays on GeoArrowBatch layers in the worker matching GeoJSON direct runs", async () => {
+    const polyBatch = featureCollectionToGeoArrow(POLYS.geojson!, { columnar: true })!;
+    const clipBatch = featureCollectionToGeoArrow(CLIP.geojson!, { columnar: true })!;
+    const arrowLayers: GeoLibreLayer[] = [
+      { ...POLYS, geojson: undefined, geoarrow: polyBatch },
+      { ...CLIP, geojson: undefined, geoarrow: clipBatch },
+    ];
+    for (const toolId of ["clip", "intersection", "difference", "union"]) {
+      const tool = getVectorTool(toolId)!;
+      const params = { layer: "polys", overlay: "clip" };
+      const direct = recordingContext(params, [POLYS, CLIP]);
+      await tool.run(direct.ctx);
+      installFakeWorker();
+      toWorker = [];
+      const background = recordingContext(params, arrowLayers);
+      await runAlgorithmInBackground(tool, background.ctx);
+      assert.deepEqual(background.calls, direct.calls, toolId);
+      assert.equal(
+        toWorker.filter((m) => m.type === "layer-features").length,
+        0,
+        `${toolId} should send GeoArrowBatch without GeoJSON feature chunks`,
+      );
+      disposeVectorToolWorker();
+    }
+  });
+
+  it("keeps merge-layers working for hybrid and GeoArrow-only layers in the worker", async () => {
+    const mergeTool = getVectorTool("merge-layers")!;
+    const ptsBatch = featureCollectionToGeoArrow(POINTS.geojson!, { columnar: true })!;
+    const hybridLayer: GeoLibreLayer = { ...POINTS, geoarrow: ptsBatch };
+    const batchOnlyLayer: GeoLibreLayer = { ...POINTS, geojson: undefined, geoarrow: ptsBatch };
+    const params = { layers: ["pts", "pts2"], addSourceField: true };
+
+    const direct = recordingContext(params, [POINTS, POINTS_2]);
+    await mergeTool.run(direct.ctx);
+
+    installFakeWorker();
+    const fromHybrid = recordingContext(params, [hybridLayer, POINTS_2]);
+    await runAlgorithmInBackground(mergeTool, fromHybrid.ctx);
+    assert.deepEqual(fromHybrid.calls, direct.calls);
+
+    const fromBatchOnly = recordingContext(params, [batchOnlyLayer, POINTS_2]);
+    await runAlgorithmInBackground(mergeTool, fromBatchOnly.ctx);
+    assert.deepEqual(fromBatchOnly.calls, direct.calls);
+  });
+
+  it("preserves mixed 2D/3D coordinates when a hybrid layer has both GeoJSON and GeoArrow", async () => {
+    const mixedFc: FeatureCollection = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { kind: "two" },
+          geometry: { type: "Point", coordinates: [1, 2] },
+        },
+        {
+          type: "Feature",
+          properties: { kind: "three" },
+          geometry: { type: "Point", coordinates: [3, 4, 5] },
+        },
+      ],
+    };
+    const mixedBatch = featureCollectionToGeoArrow(mixedFc, { columnar: true })!;
+    const hybridMixed: GeoLibreLayer = {
+      ...layer("mixed", mixedFc.features),
+      geoarrow: mixedBatch,
+    };
+    const selectTool = getVectorTool("select-by-value")!;
+    const params = { layer: "mixed", field: "kind", operator: "eq", value: "two" };
+
+    const direct = recordingContext(params, [hybridMixed]);
+    await selectTool.run(direct.ctx);
+
+    installFakeWorker();
+    const workerRun = recordingContext(params, [hybridMixed]);
+    await runAlgorithmInBackground(selectTool, workerRun.ctx);
+    assert.deepEqual(workerRun.calls, direct.calls);
+    const added = workerRun.calls.find((c) => c[0] === "addResultLayer")?.[2] as FeatureCollection;
+    assert.deepEqual(added.features[0].geometry, { type: "Point", coordinates: [1, 2] });
+  });
+  // A small street grid with ids, one-way-free, and a turn table that
+  // prohibits one turn, so the worker run exercises the turn-rule path too.
+  const streets = layer(
+    "streets",
+    [
+      [[0, 0], [0.001, 0], "a"],
+      [[0.001, 0], [0.001, 0.001], "b"],
+      [[0.001, 0], [0.002, 0], "c"],
+      [[0.002, 0], [0.002, 0.0005], "d"],
+      [[0.002, 0.0005], [0.001, 0.001], "e"],
+    ].map(([from, to, id]) => ({
+      type: "Feature" as const,
+      properties: { id },
+      geometry: { type: "LineString" as const, coordinates: [from, to] as number[][] },
+    })),
+  );
+  const stops = layer("stops", [point(0, 0, { name: "S" }), point(0.001, 0.001, { name: "N" })]);
+  const turnTable = layer("turns", [
+    { type: "Feature", properties: { from: "a", to: "b" }, geometry: null as never },
+  ]);
+  const turnParams = {
+    network: "streets",
+    turns: "rules",
+    turnTable: "turns",
+    networkIdField: "id",
+    turnFromField: "from",
+    turnToField: "to",
+  };
+  for (const [id, parameters] of [
+    ["local-shortest-path", { network: "streets", stops: "stops" }],
+    ["local-shortest-path", { ...turnParams, stops: "stops" }],
+    ["local-closest-facility", { ...turnParams, incidents: "stops", facilities: "stops" }],
+    ["local-service-area", { ...turnParams, facilities: "stops", breaks: "100,200" }],
+  ] as const) {
+    it(`matches direct local network execution in the worker: ${id} ${"turns" in parameters ? "with turn rules" : ""}`, async () => {
+      const tool = getNetworkTool(id)!;
+      const layers = [streets, stops, turnTable];
+      const direct = recordingContext(parameters, layers);
+      await tool.run(direct.ctx);
+      installFakeWorker();
+      const background = recordingContext(parameters, layers);
+      await runAlgorithmInBackground(tool, background.ctx);
+      assert.deepEqual(background.calls, direct.calls);
+      assert.equal(spawned, 1);
+      assert.ok(direct.calls.some((call) => call[0] === "addResultLayer"));
+    });
+  }
   for (const [toolId, parameters] of CASES) {
     it(`matches direct execution: ${toolId} ${JSON.stringify(parameters)}`, async () => {
       const { direct, worker } = await runBoth(toolId, parameters);
@@ -651,7 +954,9 @@ describe("createVectorToolSession", () => {
 
 describe("WORKER_VECTOR_TOOL_IDS", () => {
   it("names only registered vector tools", () => {
-    const ids = new Set(VECTOR_TOOLS.map((tool) => tool.id));
+    const ids = new Set(
+      [...VECTOR_TOOLS, ...STATISTICS_TOOLS, ...NETWORK_TOOLS].map((tool) => tool.id),
+    );
     for (const id of WORKER_VECTOR_TOOL_IDS) assert.ok(ids.has(id), id);
   });
 
@@ -659,22 +964,37 @@ describe("WORKER_VECTOR_TOOL_IDS", () => {
     assert.deepEqual([...WORKER_VECTOR_TOOL_IDS].sort(), [
       "aggregate",
       "attribute-join",
+      "average-nearest-neighbor",
       "bounding-box",
       "buffer",
       "cell-sectors",
       "centroids",
       "clip",
+      "composite-score",
       "convex-hull",
+      "dbscan",
       "decode-polyline",
       "detect-stops",
       "difference",
       "dissolve",
+      "emerging-hot-spot",
       "encode-polyline",
       "explode",
       "extract-vertices",
+      "getis-ord-gi",
+      "global-morans-i",
       "grid",
+      "gwr",
+      "hdbscan",
       "intersection",
+      "kernel-density",
+      "kriging-diagnostics",
+      "local-closest-facility",
+      "local-morans-i",
+      "local-service-area",
+      "local-shortest-path",
       "merge-layers",
+      "ols-regression",
       "points-along-geometry",
       "random-extract",
       "select-by-location",
@@ -692,9 +1012,388 @@ describe("WORKER_VECTOR_TOOL_IDS", () => {
 
   it("resolves each id to the registry's own tool", () => {
     for (const id of WORKER_VECTOR_TOOL_IDS) {
-      const tool = getVectorTool(id);
+      const tool = getVectorTool(id) ?? getStatisticsTool(id) ?? getNetworkTool(id);
       assert.ok(tool && canRunVectorToolOnWorkerWhenAvailable(tool), id);
     }
+  });
+
+  it("renames exact and case-insensitive colliding overlay fields in intersectionTool", async () => {
+    const tool = getVectorTool("intersection")!;
+    const a: GeoLibreLayer = {
+      id: "a",
+      name: "A",
+      type: "geojson",
+      visible: true,
+      opacity: 1,
+      source: {},
+      style: { ...DEFAULT_LAYER_STYLE },
+      metadata: {},
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { Name: "input-a", Code: "A1" },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [0, 0],
+                  [2, 0],
+                  [2, 2],
+                  [0, 2],
+                  [0, 0],
+                ],
+              ],
+            },
+          },
+        ],
+      },
+    };
+    const b: GeoLibreLayer = {
+      ...a,
+      id: "b",
+      name: "B",
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { Name: "overlay-exact", code: "b2", extra: 7 },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [1, 1],
+                  [3, 1],
+                  [3, 3],
+                  [1, 3],
+                  [1, 1],
+                ],
+              ],
+            },
+          },
+        ],
+      },
+    };
+    const captured = await runAlgorithmCapture(
+      tool,
+      { layer: "a", overlay: "b" },
+      { layers: [a, b], log: () => {} },
+    );
+    assert.ok(captured);
+    assert.equal(captured.features.length, 1);
+    const props = captured.features[0].properties ?? {};
+    assert.equal(props.Name, "input-a");
+    assert.equal(props.Name_right, "overlay-exact");
+    assert.equal(props.Code, "A1");
+    assert.equal(props.code_right, "b2");
+    assert.equal(props.extra, 7);
+  });
+
+  it("skips a malformed first polygon during mergePolygons pairwise fallback and merges valid ones", async () => {
+    const tool = getVectorTool("aggregate")!;
+    const mixed: GeoLibreLayer = {
+      id: "mixed",
+      name: "Mixed",
+      type: "geojson",
+      visible: true,
+      opacity: 1,
+      source: {},
+      style: { ...DEFAULT_LAYER_STYLE },
+      metadata: {},
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { grp: "g1" },
+            geometry: { type: "Polygon", coordinates: [[]] },
+          },
+          {
+            type: "Feature",
+            properties: { grp: "g1" },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [0, 0],
+                  [1, 0],
+                  [1, 1],
+                  [0, 1],
+                  [0, 0],
+                ],
+              ],
+            },
+          },
+          {
+            type: "Feature",
+            properties: { grp: "g1" },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [1, 0],
+                  [2, 0],
+                  [2, 1],
+                  [1, 1],
+                  [1, 0],
+                ],
+              ],
+            },
+          },
+        ],
+      },
+    };
+    const captured = await runAlgorithmCapture(
+      tool,
+      { layer: "mixed", group_field: "grp", statistic: "count" },
+      { layers: [mixed], log: () => {} },
+    );
+    assert.ok(captured);
+    assert.equal(captured.features.length, 1);
+    const geom = captured.features[0].geometry;
+    assert.equal(geom.type, "Polygon");
+    const ring = geom.coordinates[0];
+    assert.ok(ring.length >= 4);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let signedTwiceArea = 0;
+    for (let i = 0; i < ring.length; i += 1) {
+      const [x, y] = ring[i];
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+      if (i + 1 < ring.length) {
+        const [nx, ny] = ring[i + 1];
+        signedTwiceArea += x * ny - nx * y;
+      }
+    }
+    assert.deepEqual([minX, minY, maxX, maxY], [0, 0, 2, 1]);
+    assert.ok(Math.abs(Math.abs(signedTwiceArea) / 2 - 2) < 1e-9);
+  });
+});
+
+describe("runAlgorithmInBackground streaming worker progress", () => {
+  it("streams incremental running progress events and final complete phase from the worker", async () => {
+    installFakeWorker();
+    const events: VectorToolProgress[] = [];
+    const sample = layer(
+      "pts-progress",
+      Array.from({ length: 12 }, (_, i) => point(i * 0.1, i * 0.1, { idx: i })),
+    );
+    const { ctx } = recordingContext({ layer: "pts-progress", distance: 1, units: "kilometers" }, [
+      sample,
+    ]);
+    await runAlgorithmInBackground(getVectorTool("buffer")!, ctx, {
+      onProgress: (p) => events.push(p),
+    });
+
+    const running = events.filter((e) => e.phase === "running");
+    assert.ok(
+      running.length >= 3,
+      `expected incremental running progress events, got ${running.length}`,
+    );
+    assert.equal(running[0].processed, 0);
+    assert.equal(running[0].total, 12);
+    assert.equal(running.at(-1)?.processed, 12);
+    assert.equal(running.at(-1)?.percent, 100);
+    for (let i = 1; i < running.length; i += 1) {
+      assert.ok(running[i].processed >= running[i - 1].processed);
+      assert.ok(running[i].percent >= running[i - 1].percent);
+      assert.ok(running[i].percent >= 0 && running[i].percent <= 100);
+    }
+    assert.equal(events.at(-1)?.phase, "complete");
+    assert.equal(events.at(-1)?.percent, 100);
+  });
+
+  it("emits transfer-in and transfer-out chunk progress for large multi-chunk layers", async () => {
+    installFakeWorker();
+    const count = VECTOR_TOOL_CHUNK_FEATURES + 25;
+    const big = layer(
+      "big-progress",
+      Array.from({ length: count }, (_, i) =>
+        point((i % 100) * 0.01, Math.floor(i / 100) * 0.01, { i }),
+      ),
+    );
+    const events: VectorToolProgress[] = [];
+    const { ctx } = recordingContext({ layer: "big-progress" }, [big]);
+    ctx.onProgress = (p) => events.push(p);
+    await runAlgorithmInBackground(getVectorTool("centroids")!, ctx);
+
+    const transferIn = events.filter((e) => e.phase === "transfer-in");
+    const running = events.filter((e) => e.phase === "running");
+    const transferOut = events.filter((e) => e.phase === "transfer-out");
+    assert.equal(transferIn.length, 2);
+    assert.equal(transferIn.at(-1)?.processed, count);
+    assert.equal(transferIn.at(-1)?.percent, 100);
+    assert.ok(running.length >= 3);
+    assert.equal(transferOut.length, 2);
+    assert.equal(transferOut.at(-1)?.processed, count);
+    assert.equal(transferOut.at(-1)?.percent, 100);
+    assert.equal(events.at(-1)?.phase, "complete");
+  });
+
+  it("delivers streaming progress live before done and stops after abort", async () => {
+    globalThis.Worker = StallingWorker as unknown as typeof Worker;
+    const arrived = new Promise<void>((resolve) => {
+      StallingWorker.resultsArrived = resolve;
+    });
+    const controller = new AbortController();
+    const events: VectorToolProgress[] = [];
+    const { ctx } = recordingContext({ layer: "polys", overlay: "clip" });
+    ctx.signal = controller.signal;
+    const run = runAlgorithmInBackground(getVectorTool("clip")!, ctx, {
+      onProgress: (p) => events.push(p),
+    });
+    await arrived;
+    // Progress arrived live even though `done` has not been delivered yet!
+    assert.ok(events.some((e) => e.phase === "running"));
+    assert.equal(
+      events.some((e) => e.phase === "complete"),
+      false,
+    );
+    const countBeforeAbort = events.length;
+    controller.abort();
+    await assert.rejects(run, { name: "AbortError" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(events.length, countBeforeAbort);
+  });
+
+  it("forwards onProgress for inline fallback runs and runAlgorithmCapture, and omits reportProgress when unused", async () => {
+    // Inline fallback when Workers are unavailable
+    delete (globalThis as { Worker?: typeof Worker }).Worker;
+    const inlineEvents: VectorToolProgress[] = [];
+    const { ctx } = recordingContext({
+      layer: "pts",
+      overlay: "polys",
+      predicate: "within",
+      how: "left",
+    });
+    await runAlgorithmInBackground(getVectorTool("spatial-join")!, ctx, {
+      onProgress: (p) => inlineEvents.push(p),
+    });
+    assert.ok(inlineEvents.some((e) => e.phase === "running" && e.total === 4));
+    assert.equal(inlineEvents.at(-1)?.phase, "complete");
+
+    // runAlgorithmCapture with FakeWorker
+    installFakeWorker();
+    const captureEvents: VectorToolProgress[] = [];
+    const output = await runAlgorithmCapture(
+      getVectorTool("dissolve")!,
+      { layer: "polys", field: "zone" },
+      { layers: LAYERS, log: () => {}, onProgress: (p) => captureEvents.push(p) },
+    );
+    assert.ok(output && output.features.length > 0);
+    assert.ok(captureEvents.some((e) => e.phase === "running"));
+    assert.equal(captureEvents.at(-1)?.phase, "complete");
+
+    // Without onProgress, `reportProgress` is omitted from the worker run request
+    toWorker = [];
+    await runAlgorithmInBackground(
+      getVectorTool("centroids")!,
+      recordingContext({ layer: "polys" }).ctx,
+    );
+    const runReq = toWorker.find((m) => m.type === "run");
+    assert.ok(runReq && runReq.type === "run");
+    assert.equal("reportProgress" in runReq, false);
+  });
+
+  it("propagates throwing onProgress callbacks and suppresses inline progress after abort", async () => {
+    installFakeWorker();
+    // Throwing on `complete` rejects cleanly rather than hanging.
+    await assert.rejects(
+      () =>
+        runAlgorithmInBackground(
+          getVectorTool("centroids")!,
+          recordingContext({ layer: "polys" }).ctx,
+          {
+            onProgress: (p) => {
+              if (p.phase === "complete") throw new Error("complete callback boom");
+            },
+          },
+        ),
+      /complete callback boom/,
+    );
+
+    // Throwing on `transfer-in` rejects instead of falling back inline.
+    await assert.rejects(
+      () =>
+        runAlgorithmInBackground(
+          getVectorTool("centroids")!,
+          recordingContext({ layer: "polys" }).ctx,
+          {
+            onProgress: (p) => {
+              if (p.phase === "transfer-in") throw new Error("transfer-in boom");
+            },
+          },
+        ),
+      /transfer-in boom/,
+    );
+
+    // Throwing on a live worker `running` progress phase rejects and terminates the worker.
+    const terminatedBeforeRunningThrow = terminated;
+    await assert.rejects(
+      () =>
+        runAlgorithmInBackground(
+          getVectorTool("centroids")!,
+          recordingContext({ layer: "polys" }).ctx,
+          {
+            onProgress: (p) => {
+              if (p.phase === "running") throw new Error("running boom");
+            },
+          },
+        ),
+      /running boom/,
+    );
+    assert.ok(terminated > terminatedBeforeRunningThrow);
+
+    // Throwing `undefined` from a live onProgress callback still rejects rather
+    // than resolving as success.
+    const terminatedBeforeUndefinedThrow = terminated;
+    let rejectedValue: unknown = Symbol("not-rejected");
+    try {
+      await runAlgorithmInBackground(
+        getVectorTool("centroids")!,
+        recordingContext({ layer: "polys" }).ctx,
+        {
+          onProgress: (p) => {
+            if (p.phase === "running") throw undefined;
+          },
+        },
+      );
+    } catch (err) {
+      rejectedValue = err;
+    }
+    assert.equal(rejectedValue, undefined);
+    assert.ok(terminated > terminatedBeforeUndefinedThrow);
+
+    // Inline async tool resolving after abort does not emit stale running or complete events.
+    delete (globalThis as { Worker?: typeof Worker }).Worker;
+    const abortCtrl = new AbortController();
+    const seen: VectorToolProgress[] = [];
+    const customAsyncTool: ProcessingAlgorithm = {
+      id: "custom-async-progress",
+      name: "Custom Async",
+      description: "Test async inline progress suppression",
+      parameters: [],
+      run: async (runCtx) => {
+        runCtx.onProgress?.({ phase: "running", processed: 1, total: 2, percent: 50 });
+        abortCtrl.abort();
+        await Promise.resolve();
+        runCtx.onProgress?.({ phase: "running", processed: 2, total: 2, percent: 100 });
+      },
+    };
+    const { ctx } = recordingContext({});
+    ctx.signal = abortCtrl.signal;
+    await runAlgorithmInBackground(customAsyncTool, ctx, {
+      onProgress: (p) => seen.push(p),
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].percent, 50);
   });
 });
 

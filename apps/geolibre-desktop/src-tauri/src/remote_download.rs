@@ -19,35 +19,35 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     time::Duration,
 };
 
+use percent_encoding::percent_decode_str;
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
     redirect::Policy,
     Url,
 };
-use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
-use super::{
-    guarded_async_client_builder, plugin_http::redirect_target_allowed, url_is_fetchable,
-    MAX_HTTP_REDIRECTS,
-};
+use super::guarded_http::{guarded_async_client_builder, url_is_fetchable, MAX_HTTP_REDIRECTS};
+use super::plugin_http::redirect_target_allowed;
 
 /// A stalled transfer fails after this long without a byte, however large the
 /// file. There is no overall deadline: a multi-gigabyte granule can take hours.
 const READ_TIMEOUT_SECS: u64 = 60;
 /// Progress is reported at most once per this many bytes.
 const PROGRESS_STEP_BYTES: u64 = 1024 * 1024;
+/// Maximum automatic HTTP Range resume attempts after a mid-stream interruption.
+const MAX_RESUME_ATTEMPTS: usize = 3;
+/// Base backoff between HTTP Range resume attempts (doubled per attempt).
+const RESUME_BASE_BACKOFF_MS: u64 = 500;
 const MAX_FILE_NAME_CHARS: usize = 120;
 const CACHE_SUBDIR: &str = "remote-downloads";
 
@@ -111,13 +111,11 @@ pub(crate) struct WriteFileResult {
     size: u64,
 }
 
-type CancelDownload = Box<dyn Fn() + Send + Sync>;
-
 /// In-flight downloads (for cancellation) and finished cache downloads waiting
 /// to be read, both keyed by the caller's request id.
 #[derive(Default, Clone)]
 pub(crate) struct RemoteDownloads {
-    active: Arc<Mutex<HashMap<String, CancelDownload>>>,
+    active: crate::in_flight::CancelRegistry,
     cached: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// Folders the user picked for multi-file downloads, by id.
     folders: Arc<Mutex<HashMap<String, PathBuf>>>,
@@ -125,20 +123,7 @@ pub(crate) struct RemoteDownloads {
 
 impl RemoteDownloads {
     fn cancel(&self, id: &str) {
-        if let Some(cancel) = self.active.lock().unwrap().remove(id) {
-            cancel();
-        }
-    }
-}
-
-struct ActiveGuard {
-    downloads: RemoteDownloads,
-    id: String,
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.downloads.cancel(&self.id);
+        self.active.cancel(id);
     }
 }
 
@@ -199,12 +184,55 @@ fn sanitize_file_name(name: &str) -> String {
         })
         .take(MAX_FILE_NAME_CHARS)
         .collect();
-    let trimmed = cleaned.trim_start_matches('.');
+    let trimmed = cleaned.trim_start_matches('.').trim_end_matches('.');
     if trimmed.is_empty() {
-        "download".to_string()
-    } else {
-        trimmed.to_string()
+        return "download".to_string();
     }
+    if crate::fs_util::is_windows_reserved_device_name(trimmed) {
+        let max_tail = MAX_FILE_NAME_CHARS.saturating_sub(1);
+        return format!("_{}", &trimmed[..trimmed.len().min(max_tail)]);
+    }
+    trimmed.to_string()
+}
+
+/// Create a uniquely named `.part` sibling file next to `destination` using
+/// `create_new(true)` so neither predictable names nor planted symlinks can be
+/// abused.
+fn create_unique_part_file(
+    destination: &Path,
+    is_cached: bool,
+) -> Result<(PartFile, fs::File), String> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for _ in 0..16 {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|error| format!("Could not generate download temp name: {error}"))?;
+        let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let candidate = parent.join(format!(".geolibre-download-{nonce}.part"));
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        if is_cached {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        }
+        match open.open(&candidate) {
+            Ok(file) => {
+                return Ok((
+                    PartFile {
+                        path: candidate,
+                        done: false,
+                    },
+                    file,
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Could not create the download file: {error}")),
+        }
+    }
+    Err("Could not allocate a unique temporary download file.".into())
 }
 
 /// Headers a download may carry: credentials reqwest strips on a cross-host
@@ -295,77 +323,577 @@ fn status_error(status: reqwest::StatusCode) -> String {
     }
 }
 
-/// Stream `url` into `destination`. `part_tag` makes the partial file unique to
-/// the request; `placeholder` guards the empty file a folder download reserved
-/// at `destination`, removing it if the download fails or is dropped (it is
-/// created before the task is spawned, so an abort before the first poll still
-/// cleans up).
+/// Parsed byte range from an HTTP `Content-Range: bytes <start>-<end>/<total|*>` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+/// Parse an HTTP `Content-Range` header for a `206 Partial Content` response.
+fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let trimmed = value.trim();
+    let (unit, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total_trimmed = total_part.trim();
+    let total = if total_trimmed == "*" {
+        None
+    } else {
+        let parsed = total_trimmed.parse::<u64>().ok()?;
+        if end >= parsed {
+            return None;
+        }
+        Some(parsed)
+    };
+    Some(ContentRange { start, end, total })
+}
+
+/// Parse `Content-Range: bytes */<total>` returned on `416 Range Not Satisfiable`.
+fn parse_unsatisfied_content_range_total(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    let (unit, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim_start().split_once('/')?;
+    if range_part.trim() != "*" {
+        return None;
+    }
+    total_part.trim().parse::<u64>().ok()
+}
+
+/// Parse an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into seconds since
+/// the Unix epoch so we can determine whether `Last-Modified` qualifies as a
+/// strong validator under RFC 9110 §8.8.2.2 (`Date - Last-Modified >= 1s`).
+fn parse_imf_fixdate_secs(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    let (_, rest) = trimmed.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || parts[4] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month: i64 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hms = parts[3].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+/// Select a strong `If-Range` validator from response headers per RFC 9110 §13.1.5:
+/// - If an `ETag` is present, accept it only when strong (not `W/`/`w/`); do not
+///   fall back to `Last-Modified` when a weak `ETag` is present.
+/// - If no `ETag` is present, accept `Last-Modified` only when a `Date` header is
+///   also present and is at least 1 second later than `Last-Modified` (strong
+///   validator per RFC 9110 §8.8.2.2).
+fn extract_resume_validator(headers: &HeaderMap) -> Option<String> {
+    if let Some(etag) = headers
+        .get(reqwest::header::ETAG)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+    {
+        if etag.starts_with("W/") || etag.starts_with("w/") {
+            return None;
+        }
+        return Some(etag.to_string());
+    }
+    let last_modified = headers
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())?;
+    let date = headers
+        .get(reqwest::header::DATE)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())?;
+    let lm_secs = parse_imf_fixdate_secs(last_modified)?;
+    let date_secs = parse_imf_fixdate_secs(date)?;
+    if date_secs.saturating_sub(lm_secs) >= 1 {
+        Some(last_modified.to_string())
+    } else {
+        None
+    }
+}
+
+/// Whether the server allows byte-range requests. Only an explicit
+/// `Accept-Ranges: none` disables Range retries.
+fn server_accepts_byte_ranges(headers: &HeaderMap) -> bool {
+    !headers
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|val| val.to_str().ok())
+        .is_some_and(|val| val.trim().eq_ignore_ascii_case("none"))
+}
+
+/// Stream `url` into `destination`, automatically resuming with HTTP `Range`
+/// and `If-Range` on mid-stream chunk errors or premature EOF. `placeholder`
+/// guards the empty file a folder download reserved at `destination`, removing
+/// it if the download fails or is dropped (it is created before the task is
+/// spawned, so an abort before the first poll still cleans up).
 async fn transfer(
     url: Url,
     headers: HeaderMap,
     destination: PathBuf,
-    part_tag: String,
-    mut placeholder: Option<PartFile>,
+    is_cached: bool,
+    placeholder: Option<PartFile>,
     progress: tauri::ipc::Channel<RemoteDownloadProgress>,
 ) -> Result<u64, String> {
-    let response = client(!headers.is_empty())?
-        .get(url)
-        .headers(headers)
+    let http_client = client(!headers.is_empty())?;
+    transfer_with_client_and_progress(
+        http_client,
+        url,
+        headers,
+        destination,
+        is_cached,
+        placeholder,
+        |update| {
+            let _ = progress.send(update);
+        },
+        Duration::from_millis(RESUME_BASE_BACKOFF_MS),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transfer_with_client_and_progress(
+    http_client: reqwest::Client,
+    url: Url,
+    headers: HeaderMap,
+    destination: PathBuf,
+    is_cached: bool,
+    placeholder: Option<PartFile>,
+    mut on_progress: impl FnMut(RemoteDownloadProgress),
+    base_backoff: Duration,
+) -> Result<u64, String> {
+    let initial_response = http_client
+        .get(url.clone())
+        .headers(headers.clone())
         // The length check below compares against Content-Length, which is the
         // encoded size; ask for the bytes as stored so the two always agree.
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
         .map_err(|error| format!("Download failed: {}", error.without_url()))?;
-    let status = response.status();
+    let status = initial_response.status();
     if !status.is_success() {
         return Err(status_error(status));
     }
-    let total = response.content_length();
-    let part_name = format!(
-        "{}.{part_tag}.part",
-        destination
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    );
-    let mut part = PartFile {
-        path: destination.with_file_name(part_name),
-        done: false,
-    };
-    let mut file = fs::File::create(&part.path)
-        .map_err(|error| format!("Could not create the download file: {error}"))?;
-    let mut response = response;
-    let mut received: u64 = 0;
-    let mut reported: u64 = 0;
-    let _ = progress.send(RemoteDownloadProgress { received, total });
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("Download interrupted: {}", error.without_url()))?
-    {
-        file.write_all(&chunk)
-            .map_err(|error| format!("Could not write the download: {error}"))?;
-        received += chunk.len() as u64;
-        if received - reported >= PROGRESS_STEP_BYTES {
-            reported = received;
-            let _ = progress.send(RemoteDownloadProgress { received, total });
+    let mut total = initial_response.content_length();
+    let mut validator = extract_resume_validator(initial_response.headers());
+    let mut accepts_ranges = server_accepts_byte_ranges(initial_response.headers());
+    // Stream chunks directly as `Bytes` (no per-chunk copy) into a blocking
+    // writer task that owns `PartFile`, so creating/writing/syncing/renaming
+    // never stalls a Tokio worker AND cancelling/aborting drops the file handle
+    // before `PartFile::drop` unlinks `.part` (avoiding orphan files and
+    // Windows sharing violations).
+    enum WriteCommand<B> {
+        Chunk(B),
+        Reset,
+        Finish,
+    }
+    struct AbortFlagGuard {
+        aborted: Arc<std::sync::atomic::AtomicBool>,
+        done: bool,
+    }
+    impl Drop for AbortFlagGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                self.aborted.store(true, Ordering::Release);
+            }
         }
     }
+    fn spawn_part_writer<B: AsRef<[u8]> + Send + 'static>(
+        mut placeholder: Option<PartFile>,
+        destination: PathBuf,
+        is_cached: bool,
+        aborted: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        tokio::sync::mpsc::Sender<WriteCommand<B>>,
+        tauri::async_runtime::JoinHandle<Result<(), String>>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WriteCommand<B>>(16);
+        let handle = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            if aborted.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let (mut part, mut file) = create_unique_part_file(&destination, is_cached)?;
+            let mut finish = false;
+            while let Some(command) = rx.blocking_recv() {
+                match command {
+                    WriteCommand::Chunk(chunk) => {
+                        file.write_all(chunk.as_ref())
+                            .map_err(|error| format!("Could not write the download: {error}"))?;
+                    }
+                    WriteCommand::Reset => {
+                        file.set_len(0)
+                            .and_then(|()| file.seek(SeekFrom::Start(0)))
+                            .map_err(|error| {
+                                format!("Could not reset partial download file: {error}")
+                            })?;
+                    }
+                    WriteCommand::Finish => {
+                        finish = true;
+                        break;
+                    }
+                }
+            }
+            if !finish || aborted.load(Ordering::Acquire) {
+                // Close the handle before `part` drops so Windows can unlink `.part`.
+                drop(file);
+                return Ok(());
+            }
+            file.flush()
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("Could not write the download: {error}"))?;
+            drop(file);
+            if aborted.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            fs::rename(&part.path, &destination)
+                .map_err(|error| format!("Could not finish the download: {error}"))?;
+            part.done = true;
+            if let Some(reserved) = placeholder.as_mut() {
+                reserved.done = true;
+            }
+            if is_cached && aborted.load(Ordering::Acquire) {
+                // Cached paths are uniquely keyed by request_id, so unlinking on
+                // post-rename cancellation cannot collide with another save path.
+                let _ = fs::remove_file(&destination);
+            }
+            Ok(())
+        });
+        (tx, handle)
+    }
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut abort_guard = AbortFlagGuard {
+        aborted: Arc::clone(&aborted),
+        done: false,
+    };
+    let (tx, writer_handle) =
+        spawn_part_writer(placeholder, destination.clone(), is_cached, aborted);
+    let mut response = initial_response;
+    let mut received: u64 = 0;
+    let mut reported: u64 = 0;
+    let mut resume_attempts: usize = 0;
+    let mut is_resumed_partial = false;
+    let mut expected_response_bytes: Option<u64> = None;
+    on_progress(RemoteDownloadProgress { received, total });
+    let mut read_error: Option<String>;
+    let mut writer_closed = false;
+
+    'transfer: loop {
+        read_error = None;
+        let mut response_received: u64 = 0;
+        loop {
+            let next_chunk = {
+                use std::future::Future as _;
+                let mut chunk_fut = std::pin::pin!(response.chunk());
+                let mut closed_fut = std::pin::pin!(tx.closed());
+                std::future::poll_fn(|cx| {
+                    if closed_fut.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    chunk_fut.as_mut().poll(cx).map(Some)
+                })
+                .await
+            };
+            let Some(chunk_res) = next_chunk else {
+                writer_closed = true;
+                break 'transfer;
+            };
+            let chunk = match chunk_res {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    read_error = Some(format!("Download interrupted: {}", error.without_url()));
+                    break;
+                }
+            };
+            let len = chunk.len() as u64;
+            if let Some(expected_len) = expected_response_bytes {
+                if response_received.saturating_add(len) > expected_len {
+                    read_error =
+                        Some("Server sent more bytes than declared in Content-Range.".to_string());
+                    break 'transfer;
+                }
+            }
+            if tx.send(WriteCommand::Chunk(chunk)).await.is_err() {
+                writer_closed = true;
+                break 'transfer;
+            }
+            response_received += len;
+            received += len;
+            // Reset consecutive failure count once a resumed partial response
+            // delivers actual bytes, so long transfers survive multiple drops.
+            if is_resumed_partial && len > 0 {
+                resume_attempts = 0;
+            }
+            if received.saturating_sub(reported) >= PROGRESS_STEP_BYTES {
+                reported = received;
+                on_progress(RemoteDownloadProgress { received, total });
+            }
+        }
+
+        let short_partial_body = read_error.is_none()
+            && expected_response_bytes.is_some_and(|exp| response_received < exp);
+        let premature_eof =
+            read_error.is_none() && (short_partial_body || total.is_some_and(|t| received < t));
+        let can_retry = (read_error.is_some() || premature_eof)
+            && received > 0
+            && resume_attempts < MAX_RESUME_ATTEMPTS;
+        if !can_retry {
+            if short_partial_body && read_error.is_none() {
+                read_error = Some("The resumed download ended before the declared range.".into());
+            }
+            break 'transfer;
+        }
+
+        // Retry after interruption: send HTTP Range + If-Range ONLY when we have
+        // a strong validator confirming the same effective representation and
+        // byte ranges are supported; otherwise restart cleanly from byte 0.
+        loop {
+            if resume_attempts >= MAX_RESUME_ATTEMPTS {
+                break 'transfer;
+            }
+            let shift = (resume_attempts as u32).min(4);
+            resume_attempts += 1;
+            let delay = base_backoff.saturating_mul(1u32 << shift);
+            if !delay.is_zero() {
+                let waited = {
+                    use std::future::Future as _;
+                    let mut sleep_fut = std::pin::pin!(tokio::time::sleep(delay));
+                    let mut closed_fut = std::pin::pin!(tx.closed());
+                    std::future::poll_fn(|cx| {
+                        if closed_fut.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(false);
+                        }
+                        sleep_fut.as_mut().poll(cx).map(|()| true)
+                    })
+                    .await
+                };
+                if !waited {
+                    writer_closed = true;
+                    break 'transfer;
+                }
+            }
+
+            let use_range = accepts_ranges && validator.is_some();
+            let mut req = http_client
+                .get(url.clone())
+                .headers(headers.clone())
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if use_range {
+                req = req.header(reqwest::header::RANGE, format!("bytes={received}-"));
+                if let Some(ref val) = validator {
+                    req = req.header(reqwest::header::IF_RANGE, val.as_str());
+                }
+            }
+
+            let send_outcome = {
+                use std::future::Future as _;
+                let mut send_fut = std::pin::pin!(req.send());
+                let mut closed_fut = std::pin::pin!(tx.closed());
+                std::future::poll_fn(|cx| {
+                    if closed_fut.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    send_fut.as_mut().poll(cx).map(Some)
+                })
+                .await
+            };
+            let Some(send_res) = send_outcome else {
+                writer_closed = true;
+                break 'transfer;
+            };
+            let resumed = match send_res {
+                Ok(resp) => resp,
+                Err(error) => {
+                    read_error = Some(format!("Download resume failed: {}", error.without_url()));
+                    continue;
+                }
+            };
+            let resumed_status = resumed.status();
+            match resumed_status {
+                reqwest::StatusCode::PARTIAL_CONTENT if use_range => {
+                    let range_header = resumed
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|val| val.to_str().ok());
+                    let Some(parsed) = range_header.and_then(parse_content_range) else {
+                        read_error = Some(
+                            "Server returned 206 Partial Content without a valid Content-Range header."
+                                .to_string(),
+                        );
+                        break 'transfer;
+                    };
+                    if parsed.start != received {
+                        read_error = Some(format!(
+                            "Server returned unexpected Content-Range start byte {} (expected {received}).",
+                            parsed.start
+                        ));
+                        break 'transfer;
+                    }
+                    if let (Some(expected_total), Some(resumed_total)) = (total, parsed.total) {
+                        if expected_total != resumed_total {
+                            read_error = Some(
+                                "Remote file size changed while resuming the download.".to_string(),
+                            );
+                            break 'transfer;
+                        }
+                    } else if total.is_none() {
+                        total = parsed.total;
+                    }
+                    if total.is_none() {
+                        read_error = Some(
+                            "Server returned 206 Partial Content without a total file size."
+                                .to_string(),
+                        );
+                        break 'transfer;
+                    }
+                    let Some(range_len) = parsed
+                        .end
+                        .checked_sub(parsed.start)
+                        .and_then(|diff| diff.checked_add(1))
+                    else {
+                        read_error =
+                            Some("Server returned an invalid Content-Range byte span.".to_string());
+                        break 'transfer;
+                    };
+                    if let Some(next_validator) = extract_resume_validator(resumed.headers()) {
+                        validator = Some(next_validator);
+                    }
+                    is_resumed_partial = true;
+                    expected_response_bytes = Some(range_len);
+                    response = resumed;
+                    continue 'transfer;
+                }
+                reqwest::StatusCode::OK => {
+                    // Server ignored Range, If-Range did not match, or no strong
+                    // validator was available: reset the partial file to byte 0
+                    // and stream the fresh full body.
+                    if tx.send(WriteCommand::Reset).await.is_err() {
+                        writer_closed = true;
+                        break 'transfer;
+                    }
+                    received = 0;
+                    reported = 0;
+                    total = resumed.content_length();
+                    validator = extract_resume_validator(resumed.headers());
+                    accepts_ranges = server_accepts_byte_ranges(resumed.headers());
+                    is_resumed_partial = false;
+                    expected_response_bytes = None;
+                    on_progress(RemoteDownloadProgress { received, total });
+                    response = resumed;
+                    continue 'transfer;
+                }
+                reqwest::StatusCode::RANGE_NOT_SATISFIABLE if use_range => {
+                    let satisfied_total = resumed
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|val| val.to_str().ok())
+                        .and_then(parse_unsatisfied_content_range_total);
+                    let completed = match satisfied_total {
+                        Some(satisfied) => satisfied == received,
+                        None => total == Some(received),
+                    };
+                    if completed {
+                        read_error = None;
+                        break 'transfer;
+                    }
+                    read_error = Some(status_error(resumed_status));
+                    break 'transfer;
+                }
+                other => {
+                    read_error = Some(status_error(other));
+                    break 'transfer;
+                }
+            }
+        }
+    }
+
+    if writer_closed {
+        drop(tx);
+        let writer_result = writer_handle
+            .await
+            .map_err(|error| format!("Download writer failed: {error}"))?;
+        writer_result?;
+        return Err("Download writer stopped unexpectedly.".into());
+    }
+    if let Some(error) = read_error {
+        drop(tx);
+        if let Ok(Err(write_err)) = writer_handle.await {
+            return Err(write_err);
+        }
+        return Err(error);
+    }
     if total.is_some_and(|total| total != received) {
+        drop(tx);
+        if let Ok(Err(write_err)) = writer_handle.await {
+            return Err(write_err);
+        }
         return Err("The download ended early.".into());
     }
-    file.flush()
-        .and_then(|()| file.sync_all())
-        .map_err(|error| format!("Could not write the download: {error}"))?;
-    drop(file);
-    fs::rename(&part.path, &destination)
-        .map_err(|error| format!("Could not finish the download: {error}"))?;
-    part.done = true;
-    if let Some(placeholder) = placeholder.as_mut() {
-        placeholder.done = true;
+    if tx.send(WriteCommand::Finish).await.is_err() {
+        drop(tx);
+        let writer_result = writer_handle
+            .await
+            .map_err(|error| format!("Download writer failed: {error}"))?;
+        writer_result?;
+        return Err("Download writer stopped unexpectedly.".into());
     }
-    let _ = progress.send(RemoteDownloadProgress { received, total });
+    drop(tx);
+    let writer_result = writer_handle
+        .await
+        .map_err(|error| format!("Download writer failed: {error}"))?;
+    writer_result?;
+    abort_guard.done = true;
+    on_progress(RemoteDownloadProgress { received, total });
     Ok(received)
 }
 
@@ -412,8 +940,12 @@ pub(crate) async fn download_remote_file(
         .map_err(|error| format!("URL validation failed: {error}"))??;
     // Reject a reused ID before the save dialog opens, and never let a new
     // cache entry orphan an earlier one's file.
-    if downloads.active.lock().unwrap().contains_key(&request_id)
-        || downloads.cached.lock().unwrap().contains_key(&request_id)
+    if downloads.active.contains_key(&request_id)
+        || downloads
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&request_id)
     {
         return Err("Duplicate request ID.".into());
     }
@@ -423,7 +955,7 @@ pub(crate) async fn download_remote_file(
             downloads
                 .folders
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(id)
                 .cloned()
                 .ok_or_else(|| "Unknown download folder.".to_string())?,
@@ -433,42 +965,50 @@ pub(crate) async fn download_remote_file(
     let is_folder = folder.is_some();
     let saves_to_disk = request.save || is_folder;
     let mut placeholder = None;
+    let request_tag = request_id_tag(&request_id);
     let destination = if let Some(folder) = folder {
-        let reserved = reserve_unique_path(&folder, &file_name)?;
-        placeholder = Some(PartFile {
-            path: reserved.clone(),
-            done: false,
-        });
-        reserved
+        let reserve_name = file_name.clone();
+        // Construct `PartFile` inside the blocking closure so cancelling while
+        // awaiting the task still drops the guard and removes the placeholder.
+        let reserved = tauri::async_runtime::spawn_blocking(move || {
+            reserve_unique_path(&folder, &reserve_name).map(|path| PartFile { path, done: false })
+        })
+        .await
+        .map_err(|error| format!("Could not reserve download path: {error}"))??;
+        let path = reserved.path.clone();
+        placeholder = Some(reserved);
+        path
     } else if request.save {
         match pick_save_path(&app, &file_name).await? {
             Some(path) => path,
             None => return Ok(None),
         }
     } else {
-        cache_dir(&app)?.join(format!("{}-{file_name}", sanitize_file_name(&request_id)))
+        let cache_app = app.clone();
+        let dir = tauri::async_runtime::spawn_blocking(move || cache_dir(&cache_app))
+            .await
+            .map_err(|error| format!("Could not prepare the download cache: {error}"))??;
+        dir.join(format!("{request_tag}-{file_name}.cache"))
     };
 
-    let task = {
-        let mut active = downloads.active.lock().unwrap();
-        if active.contains_key(&request_id) {
-            return Err("Duplicate request ID.".into());
-        }
-        let task = tauri::async_runtime::spawn(transfer(
-            url,
-            headers,
-            destination.clone(),
-            sanitize_file_name(&request_id),
-            placeholder,
-            progress,
-        ));
-        let abort = task.inner().abort_handle();
-        active.insert(request_id.clone(), Box::new(move || abort.abort()));
-        task
-    };
-    let _guard = ActiveGuard {
-        downloads: downloads.inner().clone(),
-        id: request_id.clone(),
+    let (task, _guard) = downloads
+        .active
+        .try_register_with(request_id.clone(), || {
+            let task = tauri::async_runtime::spawn(transfer(
+                url,
+                headers,
+                destination.clone(),
+                !saves_to_disk,
+                placeholder,
+                progress,
+            ));
+            let abort = task.inner().abort_handle();
+            (task, Box::new(move || abort.abort()))
+        })
+        .map_err(|()| "Duplicate request ID.".to_string())?;
+    let mut cache_guard = PartFile {
+        path: destination.clone(),
+        done: saves_to_disk,
     };
     let size = task.await.map_err(|error| match error {
         tauri::Error::JoinError(join) if join.is_cancelled() => "Download cancelled.".to_string(),
@@ -483,8 +1023,9 @@ pub(crate) async fn download_remote_file(
         downloads
             .cached
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(request_id, destination);
+        cache_guard.done = true;
         Ok(Some(RemoteDownloadResult { path: None, size }))
     }
 }
@@ -499,34 +1040,71 @@ pub(crate) async fn pick_download_folder(
     downloads: tauri::State<'_, RemoteDownloads>,
 ) -> Result<Option<PickedDownloadFolder>, String> {
     let dialog_app = app.clone();
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        dialog_app.dialog().file().blocking_pick_folder()
-    })
-    .await
-    .map_err(|error| format!("Could not open the folder picker: {error}"))?;
-    let Some(picked) = picked else {
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
+            let Some(picked) = dialog_app.dialog().file().blocking_pick_folder() else {
+                return Ok(None);
+            };
+            let path = picked
+                .into_path()
+                .map_err(|error| format!("Could not resolve the folder: {error}"))?;
+            if !path.is_dir() {
+                return Err("The chosen folder does not exist.".into());
+            }
+            Ok(Some(path))
+        })
+        .await
+        .map_err(|error| format!("Could not open the folder picker: {error}"))??;
+    let Some(path) = picked else {
         return Ok(None);
     };
-    let path = picked
-        .into_path()
-        .map_err(|error| format!("Could not resolve the folder: {error}"))?;
-    if !path.is_dir() {
-        return Err("The chosen folder does not exist.".into());
-    }
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_FOLDER_ID: AtomicU64 = AtomicU64::new(1);
     let id = format!("folder-{}", NEXT_FOLDER_ID.fetch_add(1, Ordering::Relaxed));
     let shown = path.to_string_lossy().into_owned();
-    downloads.folders.lock().unwrap().insert(id.clone(), path);
+    downloads
+        .folders
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id.clone(), path);
     Ok(Some(PickedDownloadFolder { id, path: shown }))
 }
 
-/// Mobile stand-in for [`pick_download_folder`]: the dialog plugin has no
-/// folder picker on Android or iOS.
+/// Mobile export staging folder for [`pick_download_folder`]: iOS and Android
+/// lack an arbitrary desktop folder picker, so we stage exports inside the
+/// app-private `exports` cache directory so callers can immediately hand them
+/// to the OS Share Sheet.
 #[cfg(mobile)]
 #[tauri::command]
-pub(crate) async fn pick_download_folder() -> Result<Option<PickedDownloadFolder>, String> {
-    Err("Choosing a download folder is not supported on this platform.".into())
+pub(crate) async fn pick_download_folder(
+    app: tauri::AppHandle,
+    downloads: tauri::State<'_, RemoteDownloads>,
+) -> Result<Option<PickedDownloadFolder>, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| format!("Could not resolve mobile export folder: {error}"))?
+        .join("exports");
+    let create_dir = dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        fs::create_dir_all(&create_dir)
+            .map_err(|error| format!("Could not prepare mobile export folder: {error}"))
+    })
+    .await
+    .map_err(|error| format!("Could not prepare mobile export folder: {error}"))??;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_MOBILE_FOLDER_ID: AtomicU64 = AtomicU64::new(1);
+    let id = format!(
+        "mobile-export-{}",
+        NEXT_MOBILE_FOLDER_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let shown = dir.to_string_lossy().into_owned();
+    downloads
+        .folders
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id.clone(), dir);
+    Ok(Some(PickedDownloadFolder { id, path: shown }))
 }
 
 fn encode_reserved_filename_chars(name: &str) -> String {
@@ -547,8 +1125,6 @@ fn encode_reserved_filename_chars(name: &str) -> String {
     encoded
 }
 
-static WRITE_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// A file or folder name that is safe to create inside a picked folder.
 fn checked_name(file_name: &str) -> Result<String, String> {
     let raw = file_name.rsplit(['/', '\\']).next().unwrap_or("");
@@ -562,38 +1138,7 @@ fn checked_name(file_name: &str) -> Result<String, String> {
     {
         return Err("Refusing to write: invalid characters in file name.".to_string());
     }
-    let stem = stripped.split('.').next().unwrap_or(stripped);
-    let is_reserved_device = matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-            | "COM¹"
-            | "COM²"
-            | "COM³"
-            | "LPT¹"
-            | "LPT²"
-            | "LPT³"
-    );
+    let is_reserved_device = crate::fs_util::is_windows_reserved_device_name(stripped);
     // Trailing spaces are checked on the raw name: Windows drops them, so
     // `report.json ` would otherwise land on an existing `report.json`.
     if is_reserved_device || stripped.ends_with('.') || raw.ends_with(char::is_whitespace) {
@@ -623,20 +1168,48 @@ fn subfolder_in(folder: &Path, name: &str) -> Result<PathBuf, String> {
     if let Err(error) = fs::create_dir(&dir) {
         let is_real_folder = dir.symlink_metadata().is_ok_and(|meta| meta.is_dir());
         if error.kind() != std::io::ErrorKind::AlreadyExists || !is_real_folder {
-            return Err(format!("Refusing to write: could not use the subfolder: {error}"));
+            return Err(format!(
+                "Refusing to write: could not use the subfolder: {error}"
+            ));
         }
     }
     Ok(dir)
 }
 
+/// Upper size guard for binary payloads transferred synchronously across Tauri
+/// IPC via `take_cached_download` or `write_file_to_folder` (1 GiB).
+const MAX_IPC_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// The file's bytes: the raw request body, or the JSON list Tauri's postMessage
 /// fallback turns it into when the webview blocks the custom protocol.
+///
+/// Note: Tauri buffers (and for the JSON fallback, parses) `InvokeBody` before
+/// the command handler runs, and `Request<'_>` only borrows `&InvokeBody`
+/// while `spawn_blocking` needs an owned `Vec<u8>`. This check rejects
+/// oversized payloads before writing to disk.
 fn body_bytes(body: &tauri::ipc::InvokeBody) -> Result<Vec<u8>, String> {
-    match body {
-        tauri::ipc::InvokeBody::Raw(data) => Ok(data.clone()),
-        tauri::ipc::InvokeBody::Json(list) => Vec::<u8>::deserialize(list)
-            .map_err(|_| "write_file_to_folder expects a list of bytes.".to_string()),
+    let bytes = match body {
+        tauri::ipc::InvokeBody::Raw(data) => {
+            if data.len() as u64 > MAX_IPC_FILE_BYTES {
+                return Err("File payload exceeds the maximum IPC size limit.".to_string());
+            }
+            data.clone()
+        }
+        tauri::ipc::InvokeBody::Json(list) => {
+            if list
+                .as_array()
+                .is_some_and(|arr| arr.len() as u64 > MAX_IPC_FILE_BYTES)
+            {
+                return Err("File payload exceeds the maximum IPC size limit.".to_string());
+            }
+            Vec::<u8>::deserialize(list)
+                .map_err(|_| "write_file_to_folder expects a list of bytes.".to_string())?
+        }
+    };
+    if bytes.len() as u64 > MAX_IPC_FILE_BYTES {
+        return Err("File payload exceeds the maximum IPC size limit.".to_string());
     }
+    Ok(bytes)
 }
 
 fn write_file_to_folder_in_dir(
@@ -658,57 +1231,17 @@ fn write_file_to_folder_in_dir(
         }
     }
     let size = data.len() as u64;
-
-    let mut temp = None;
-    let mut file = None;
-
-    for _ in 0..10 {
-        let mut rand_bytes = [0u8; 8];
-        let rand_suffix = if getrandom::fill(&mut rand_bytes).is_ok() {
-            rand_bytes
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        } else {
-            format!(
-                "{}-{}",
-                std::process::id(),
-                WRITE_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-            )
-        };
-        let candidate = folder.join(format!(".geolibre-write-tmp-{rand_suffix}"));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-
-        match options.open(&candidate) {
-            Ok(f) => {
-                temp = Some(candidate);
-                file = Some(f);
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("Could not create temporary file in folder: {err}")),
-        }
-    }
-
-    let (temp_path, mut temp_file) = match (temp, file) {
-        (Some(p), Some(f)) => (p, f),
-        _ => return Err("Could not allocate a unique temporary file in the chosen folder.".into()),
-    };
-
-    let write_result = (|| -> Result<(), std::io::Error> {
-        temp_file.write_all(data)?;
-        temp_file.sync_all()?;
-        fs::rename(&temp_path, &destination)?;
-        Ok(())
-    })();
-
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("Could not write file to folder: {error}"));
-    }
+    crate::fs_util::write_file_atomic(
+        &destination,
+        data,
+        crate::fs_util::AtomicWriteOptions {
+            create_parents: false,
+            owner_only_unix: true,
+            sync: true,
+            preserve_permissions: None,
+        },
+    )
+    .map_err(|error| format!("Could not write file to folder: {error}"))?;
 
     Ok(WriteFileResult {
         path: destination.to_string_lossy().into_owned(),
@@ -736,11 +1269,13 @@ fn write_file_to_folder_core(
     downloads: &RemoteDownloads,
 ) -> Result<WriteFileResult, String> {
     let folder = {
-        let folders = downloads.folders.lock().unwrap();
-        folders
-            .get(folder_id)
-            .cloned()
-            .ok_or_else(|| "Unknown download folder id; call pick_download_folder first.".to_string())?
+        let folders = downloads
+            .folders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        folders.get(folder_id).cloned().ok_or_else(|| {
+            "Unknown download folder id; call pick_download_folder first.".to_string()
+        })?
     };
     write_file_to_folder_in_dir(&folder, file_name, data)
 }
@@ -773,11 +1308,13 @@ pub(crate) async fn write_file_to_folder(
         .transpose()?;
     let data = body_bytes(request.body())?;
     let folder = {
-        let folders = downloads.folders.lock().unwrap();
-        folders
-            .get(&folder_id)
-            .cloned()
-            .ok_or_else(|| "Unknown download folder id; call pick_download_folder first.".to_string())?
+        let folders = downloads
+            .folders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        folders.get(&folder_id).cloned().ok_or_else(|| {
+            "Unknown download folder id; call pick_download_folder first.".to_string()
+        })?
     };
     tauri::async_runtime::spawn_blocking(move || -> Result<WriteFileResult, String> {
         checked_name(&file_name)?; // first, so a refused name leaves no empty subfolder behind
@@ -808,26 +1345,48 @@ pub(crate) fn cancel_remote_download(
     downloads.cancel(&request_id);
 }
 
+/// Collision-free filesystem tag derived from a caller-supplied request ID.
+fn request_id_tag(request_id: &str) -> String {
+    let digest = Sha256::digest(request_id.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Read a cached download's bytes once, then delete the file.
 #[tauri::command]
-pub(crate) fn take_cached_download(
+pub(crate) async fn take_cached_download(
     request_id: String,
     downloads: tauri::State<'_, RemoteDownloads>,
 ) -> Result<tauri::ipc::Response, String> {
     let path = downloads
         .cached
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&request_id)
         .ok_or_else(|| "No cached download with that ID.".to_string())?;
-    let bytes = read_and_remove(&path);
-    bytes.map(tauri::ipc::Response::new)
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        read_and_remove_bounded(&path, MAX_IPC_FILE_BYTES)
+    })
+    .await
+    .map_err(|error| format!("Could not read the download: {error}"))??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
-fn read_and_remove(path: &Path) -> Result<Vec<u8>, String> {
-    let bytes = fs::read(path).map_err(|error| format!("Could not read the download: {error}"));
+fn read_and_remove_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|error| format!("Could not read the download: {error}"));
+    let result = match meta {
+        Ok(m) if m.len() > max_bytes => Err(format!(
+            "Cached download exceeds the {max_bytes}-byte IPC size limit."
+        )),
+        Ok(_) => fs::read(path).map_err(|error| format!("Could not read the download: {error}")),
+        Err(err) => Err(err),
+    };
     let _ = fs::remove_file(path);
-    bytes
+    result
 }
 
 #[cfg(test)]
@@ -837,15 +1396,24 @@ mod tests {
     #[test]
     fn decoded_header_undoes_encode_uri_component() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-file-name", HeaderValue::from_static("%E6%98%A5%20map.geojson"));
-        assert_eq!(decoded_header(&headers, "x-file-name").unwrap(), "\u{6625} map.geojson");
+        headers.insert(
+            "x-file-name",
+            HeaderValue::from_static("%E6%98%A5%20map.geojson"),
+        );
+        assert_eq!(
+            decoded_header(&headers, "x-file-name").unwrap(),
+            "\u{6625} map.geojson"
+        );
         assert!(decoded_header(&headers, "x-folder-id").is_err());
     }
 
     #[test]
     fn body_bytes_takes_raw_bytes_and_the_postmessage_list() {
         use tauri::ipc::InvokeBody;
-        assert_eq!(body_bytes(&InvokeBody::Raw(vec![1, 2])).unwrap(), vec![1, 2]);
+        assert_eq!(
+            body_bytes(&InvokeBody::Raw(vec![1, 2])).unwrap(),
+            vec![1, 2]
+        );
         let list = InvokeBody::Json(serde_json::json!([1, 255]));
         assert_eq!(body_bytes(&list).unwrap(), vec![1, 255]);
         assert!(body_bytes(&InvokeBody::Json(serde_json::json!([256]))).is_err());
@@ -893,10 +1461,43 @@ mod tests {
         assert_eq!(sanitize_file_name("..."), "download");
         assert_eq!(sanitize_file_name(".hidden"), "hidden");
         assert_eq!(sanitize_file_name(""), "download");
+        assert_eq!(sanitize_file_name("bad."), "bad");
+        assert_eq!(sanitize_file_name("CON"), "_CON");
+        assert_eq!(sanitize_file_name("nul.h5"), "_nul.h5");
+        assert_eq!(sanitize_file_name("COM1.tar.gz"), "_COM1.tar.gz");
+        assert_eq!(sanitize_file_name("lpt9"), "_lpt9");
+        assert_eq!(
+            sanitize_file_name(&format!("con.{}", "x".repeat(200))).len(),
+            MAX_FILE_NAME_CHARS
+        );
         assert_eq!(
             sanitize_file_name(&"x".repeat(500)).len(),
             MAX_FILE_NAME_CHARS
         );
+    }
+
+    #[test]
+    fn unique_part_files_use_random_names_and_cleanup_on_drop() {
+        let dir = crate::test_support::ScratchDir::new("unique-part-file");
+        let dest = dir.path().join("granule.h5");
+        let (part_a, file_a) = create_unique_part_file(&dest, false).unwrap();
+        let (part_b, file_b) = create_unique_part_file(&dest, true).unwrap();
+        assert_ne!(part_a.path, part_b.path);
+        assert_eq!(part_a.path.parent(), Some(dir.path()));
+        assert!(part_a
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".part"));
+        let path_a = part_a.path.clone();
+        let path_b = part_b.path.clone();
+        drop(file_a);
+        drop(file_b);
+        drop(part_a);
+        drop(part_b);
+        assert!(!path_a.exists());
+        assert!(!path_b.exists());
     }
 
     #[test]
@@ -1091,13 +1692,9 @@ mod tests {
             .unwrap()
             .insert("folder-1".into(), dir.clone());
 
-        let res = write_file_to_folder_core(
-            "folder-1",
-            "checkpoint:12.json",
-            b"content",
-            &downloads,
-        )
-        .unwrap();
+        let res =
+            write_file_to_folder_core("folder-1", "checkpoint:12.json", b"content", &downloads)
+                .unwrap();
 
         assert_eq!(res.size, 7);
         assert!(res.path.ends_with("checkpoint%3A12.json"));
@@ -1196,8 +1793,8 @@ mod tests {
     #[test]
     fn write_file_rejects_unknown_folder() {
         let downloads = RemoteDownloads::default();
-        let err = write_file_to_folder_core("folder-missing", "a.txt", b"data", &downloads)
-            .unwrap_err();
+        let err =
+            write_file_to_folder_core("folder-missing", "a.txt", b"data", &downloads).unwrap_err();
         assert!(err.contains("Unknown download folder id"));
     }
 
@@ -1219,17 +1816,313 @@ mod tests {
             .unwrap()
             .insert("folder-1".into(), dir.clone());
 
-        let res = write_file_to_folder_core(
-            "folder-1",
-            "../../nested/escape.txt",
-            b"safe",
-            &downloads,
-        )
-        .unwrap();
+        let res =
+            write_file_to_folder_core("folder-1", "../../nested/escape.txt", b"safe", &downloads)
+                .unwrap();
 
         assert_eq!(res.path, dir.join("escape.txt").to_string_lossy());
         assert_eq!(fs::read(dir.join("escape.txt")).unwrap(), b"safe");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_id_tag_avoids_sanitization_collisions() {
+        let a = request_id_tag("req/1");
+        let b = request_id_tag("req_1");
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn read_and_remove_bounded_rejects_oversized_file_and_cleans_up() {
+        let dir =
+            std::env::temp_dir().join(format!("geolibre-read-bounded-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.bin");
+        fs::write(&file, vec![0u8; 64]).unwrap();
+        let err = read_and_remove_bounded(&file, 32).expect_err("oversized file must fail");
+        assert!(err.contains("IPC size limit"));
+        assert!(!file.exists(), "cached file must still be deleted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_content_range_and_resume_validators() {
+        assert_eq!(
+            parse_content_range("bytes 10-19/20"),
+            Some(ContentRange {
+                start: 10,
+                end: 19,
+                total: Some(20)
+            })
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-9/*"),
+            Some(ContentRange {
+                start: 0,
+                end: 9,
+                total: None
+            })
+        );
+        assert_eq!(parse_content_range("bytes 10-5/20"), None);
+        assert_eq!(parse_content_range("bytes 0-20/20"), None);
+        assert_eq!(parse_content_range("bytes */20"), None);
+        assert_eq!(
+            parse_unsatisfied_content_range_total("bytes */20"),
+            Some(20)
+        );
+        assert_eq!(parse_unsatisfied_content_range_total("bytes 0-5/20"), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::ETAG,
+            HeaderValue::from_static("W/\"weak\""),
+        );
+        headers.insert(
+            reqwest::header::LAST_MODIFIED,
+            HeaderValue::from_static("Wed, 21 Oct 2025 07:28:00 GMT"),
+        );
+        headers.insert(
+            reqwest::header::DATE,
+            HeaderValue::from_static("Wed, 21 Oct 2025 07:28:05 GMT"),
+        );
+        // Weak ETag must NOT fall back to Last-Modified per RFC 9110 §13.1.5.
+        assert_eq!(extract_resume_validator(&headers), None);
+        headers.remove(reqwest::header::ETAG);
+        // Without an ETag, Last-Modified is accepted when Date is >= 1s later.
+        assert_eq!(
+            extract_resume_validator(&headers).as_deref(),
+            Some("Wed, 21 Oct 2025 07:28:00 GMT")
+        );
+        // Same-second Date makes Last-Modified weak.
+        headers.insert(
+            reqwest::header::DATE,
+            HeaderValue::from_static("Wed, 21 Oct 2025 07:28:00 GMT"),
+        );
+        assert_eq!(extract_resume_validator(&headers), None);
+        headers.insert(
+            reqwest::header::ETAG,
+            HeaderValue::from_static("\"strong-etag\""),
+        );
+        assert_eq!(
+            extract_resume_validator(&headers).as_deref(),
+            Some("\"strong-etag\"")
+        );
+    }
+
+    #[test]
+    fn transfer_resumes_interrupted_download_with_range_and_handles_200_reset() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        fn loopback_client() -> reqwest::Client {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap()
+        }
+
+        fn configure_timeouts(stream: &std::net::TcpStream) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+
+        fn read_headers(stream: &mut std::net::TcpStream) -> HashMap<String, String> {
+            configure_timeouts(stream);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut map = HashMap::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            map
+        }
+
+        // Case 1: Mid-stream drop resumes cleanly via 206 Partial Content + If-Range,
+        // and survives more than MAX_RESUME_ATTEMPTS drops when each resume makes progress.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let chunks: &[(&str, &[u8])] = &[
+                ("bytes 2-9/10", b"CD"),
+                ("bytes 4-9/10", b"EF"),
+                ("bytes 6-9/10", b"GH"),
+                ("bytes 8-9/10", b"IJ"),
+            ];
+            let (mut s0, _) = listener.accept().unwrap();
+            let _ = read_headers(&mut s0);
+            s0.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nAB",
+            )
+            .unwrap();
+            drop(s0);
+
+            for (i, (cr, body)) in chunks.iter().enumerate() {
+                let (mut s, _) = listener.accept().unwrap();
+                let h = read_headers(&mut s);
+                let expected_range = format!("bytes={}-", (i + 1) * 2);
+                assert_eq!(
+                    h.get("range").map(String::as_str),
+                    Some(expected_range.as_str())
+                );
+                assert_eq!(h.get("if-range").map(String::as_str), Some("\"v1\""));
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: {cr}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+                s.write_all(body).unwrap();
+            }
+        });
+
+        let dir = crate::test_support::ScratchDir::new("remote-download-resume");
+        let dest = dir.path().join("granule.h5");
+        let url = Url::parse(&format!("http://{addr}/granule.h5")).unwrap();
+        let received = tauri::async_runtime::block_on(transfer_with_client_and_progress(
+            loopback_client(),
+            url,
+            HeaderMap::new(),
+            dest.clone(),
+            false,
+            None,
+            |_| {},
+            Duration::from_millis(0),
+        ))
+        .unwrap();
+        assert_eq!(received, 10);
+        assert_eq!(fs::read(&dest).unwrap(), b"ABCDEFGHIJ");
+        server.join().unwrap();
+
+        // Case 2: No strong validator -> retry restarts from byte 0 (no Range header)
+        // instead of appending an unvalidated 206 suffix.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut s1, _) = listener2.accept().unwrap();
+            let _ = read_headers(&mut s1);
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nOLD_")
+                .unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener2.accept().unwrap();
+            let h2 = read_headers(&mut s2);
+            assert!(
+                !h2.contains_key("range"),
+                "retry without strong validator must restart from byte 0"
+            );
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nNEWEST",
+            )
+            .unwrap();
+        });
+
+        let dest2 = dir.path().join("granule2.h5");
+        let url2 = Url::parse(&format!("http://{addr2}/granule2.h5")).unwrap();
+        let received2 = tauri::async_runtime::block_on(transfer_with_client_and_progress(
+            loopback_client(),
+            url2,
+            HeaderMap::new(),
+            dest2.clone(),
+            false,
+            None,
+            |_| {},
+            Duration::from_millis(0),
+        ))
+        .unwrap();
+        assert_eq!(received2, 6);
+        assert_eq!(fs::read(&dest2).unwrap(), b"NEWEST");
+        server2.join().unwrap();
+
+        // Case 3: 206 body exceeding its declared Content-Range span is rejected.
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let server3 = std::thread::spawn(move || {
+            let (mut s1, _) = listener3.accept().unwrap();
+            let _ = read_headers(&mut s1);
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nABCD",
+            )
+            .unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener3.accept().unwrap();
+            let _ = read_headers(&mut s2);
+            // Declares 2 bytes (4-5) but sends 6 bytes!
+            s2.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-5/10\r\nConnection: close\r\n\r\nEFGHIJ",
+            )
+            .unwrap();
+        });
+
+        let dest3 = dir.path().join("granule3.h5");
+        let url3 = Url::parse(&format!("http://{addr3}/granule3.h5")).unwrap();
+        let err3 = tauri::async_runtime::block_on(transfer_with_client_and_progress(
+            loopback_client(),
+            url3,
+            HeaderMap::new(),
+            dest3.clone(),
+            false,
+            None,
+            |_| {},
+            Duration::from_millis(0),
+        ))
+        .unwrap_err();
+        assert!(err3.contains("Content-Range"), "unexpected error: {err3}");
+        assert!(!dest3.exists());
+        server3.join().unwrap();
+
+        // Case 4: 206 with unknown total (`bytes 4-9/*`) is rejected rather than
+        // accepted as complete on EOF.
+        let listener4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr4 = listener4.local_addr().unwrap();
+        let server4 = std::thread::spawn(move || {
+            let (mut s1, _) = listener4.accept().unwrap();
+            let _ = read_headers(&mut s1);
+            // Chunked initial response with no Content-Length, cut off mid-stream.
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n4\r\nABCD\r\n",
+            )
+            .unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener4.accept().unwrap();
+            let _ = read_headers(&mut s2);
+            s2.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/*\r\nConnection: close\r\n\r\nEFGHIJ",
+            )
+            .unwrap();
+        });
+
+        let dest4 = dir.path().join("granule4.h5");
+        let url4 = Url::parse(&format!("http://{addr4}/granule4.h5")).unwrap();
+        let err4 = tauri::async_runtime::block_on(transfer_with_client_and_progress(
+            loopback_client(),
+            url4,
+            HeaderMap::new(),
+            dest4.clone(),
+            false,
+            None,
+            |_| {},
+            Duration::from_millis(0),
+        ))
+        .unwrap_err();
+        assert!(err4.contains("total file size"), "unexpected error: {err4}");
+        assert!(!dest4.exists());
+        server4.join().unwrap();
     }
 }

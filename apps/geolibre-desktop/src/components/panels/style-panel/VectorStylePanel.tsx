@@ -1,6 +1,8 @@
 import {
+  hasLayerVectorData,
   isStyleLibraryTargetLayer,
   styleValue,
+  supportsServerSavedViews,
   useAppStore,
   type GeoLibreLayer,
   type LabelStyle,
@@ -11,8 +13,10 @@ import { Button, Label, ScrollArea, Separator } from "@geolibre/ui";
 import {
   arcgisUnsupportedStyleSettings,
   mapboxUnsupportedStyleSettings,
+  rendererCapabilities,
   type MapEngine,
 } from "@geolibre/map";
+import { pmtilesLayerDrawsLineDecorations } from "@geolibre/map/pmtiles-layer";
 import { ClipboardType, Palette, PanelRightClose } from "lucide-react";
 import type { ReactNode, RefObject } from "react";
 import { useTranslation } from "react-i18next";
@@ -20,12 +24,14 @@ import { importedStyleNote, type ImportedStyleNote } from "../../../lib/style-im
 import { AttributeFormSection } from "../AttributeFormSection";
 import { EditorTrackingSection } from "../EditorTrackingSection";
 import { LayerJoinsSection } from "../LayerJoinsSection";
-import { PasteStyleDialog } from "../PasteStyleDialog";
+import { LazyDialogMount, PasteStyleDialog } from "../../layout/toolbar/LazyDialogs";
 import { PopupSection } from "../PopupSection";
 import { FloorPickerSection } from "../../floor-picker/FloorPickerSection";
 import { QuickFiltersSection } from "../QuickFiltersSection";
+import { SavedViewSection } from "../SavedViewSection";
 import { VirtualFieldsSection } from "../VirtualFieldsSection";
 import { STYLE_PANEL_ASIDE_CLASS, STYLE_PANEL_SCROLL_CLASS } from "./constants";
+import { BivariateCartographySection } from "./BivariateCartographySection";
 import { DiagramSection } from "./DiagramSection";
 import { Elevation3dControls } from "./Elevation3dControls";
 import { ExtrusionControls } from "./ExtrusionControls";
@@ -140,6 +146,7 @@ export function VectorStylePanel({
   mapReadyGeneration,
 }: VectorStylePanelProps) {
   const { t } = useTranslation();
+  const primaryRenderer = useAppStore((state) => state.primaryRenderer);
   const setLayerStyle = useAppStore((s) => s.setLayerStyle);
   const setStyleManagerOpen = useAppStore((s) => s.setStyleManagerOpen);
   const updateLayer = useAppStore((s) => s.updateLayer);
@@ -179,23 +186,25 @@ export function VectorStylePanel({
     hasVectorPaintControls && !extrusionEnabled && !controlPainted && geometryFlags.hasPolygon;
   const showMarkerControls =
     hasVectorPaintControls && supportsPointRenderer && pointRenderer === "single";
-  // The symbology-pack renders (inverted mask, line decorations, geometry
-  // generator) are drawn by the core GeoJSON render path
-  // (applyVectorDataRenderLayers), so they don't apply to vector tiles,
-  // external deck layers, or control-painted (external native) layers — hide
-  // the controls there rather than offer a silent no-op.
+  // Inverted masks and geometry generators use the core GeoJSON render path
+  // (applyVectorDataRenderLayers). Their controls require store-owned GeoJSON.
+  // Line decorations additionally support vector PMTiles on style-spec engines.
   const supportsDerivedGeometry =
     layer.type === "geojson" &&
     !!layer.geojson &&
     !hasExternalDeckLayer(layer) &&
     !hasExternalNativeLayers(layer);
+  // Vector PMTiles archives get the same decorations from their own sync path
+  // (syncPMTilesLineDecorations in @geolibre/map).
   const showLineDecorationControls =
     hasVectorPaintControls &&
     !extrusionEnabled &&
-    layer.type === "geojson" &&
-    !!layer.geojson &&
-    !hasExternalDeckLayer(layer) &&
-    !hasExternalNativeLayers(layer) &&
+    ((layer.type === "geojson" &&
+      !!layer.geojson &&
+      !hasExternalDeckLayer(layer) &&
+      !hasExternalNativeLayers(layer)) ||
+      (pmtilesLayerDrawsLineDecorations(layer) &&
+        rendererCapabilities(primaryRenderer).styleSpec)) &&
     (geometryFlags.hasLine || geometryFlags.hasPolygon);
   const showGeneratorControls =
     hasVectorPaintControls && !extrusionEnabled && supportsDerivedGeometry;
@@ -266,6 +275,11 @@ export function VectorStylePanel({
       layer={layer}
       labels={labels}
       updateLabels={updateLabels}
+      hasPolygons={geometryFlags.hasPolygon}
+      supportsPolygonAnchors={
+        (mapControllerRef.current?.capabilities ?? rendererCapabilities(primaryRenderer))
+          .nativeMapInstance
+      }
       vectorStylePropertyOptions={vectorStylePropertyOptions}
       setExpressionBuilderTarget={setExpressionBuilderTarget}
     />
@@ -470,6 +484,15 @@ export function VectorStylePanel({
                   {diagramControls}
                 </>
               )}
+              {hasVectorPaintControls && layer.geojson && numericPropertyOptions.length >= 2 && (
+                <>
+                  <Separator />
+                  <BivariateCartographySection
+                    layer={layer}
+                    numericPropertyOptions={numericPropertyOptions}
+                  />
+                </>
+              )}
               {showGeneratorControls && (
                 <>
                   <Separator />
@@ -536,11 +559,14 @@ export function VectorStylePanel({
               <AttributeFormSection key={`af-${layer.id}`} layer={layer} />
             </>
           ) : null}
-          {/* The Popup designer reads the layer's field profile to offer the
-              fields, so like the sections above it needs the features in the
-              store. Keyed by layer so a half-edited expression never carries
-              over to the next layer. */}
-          {layer.geojson ? (
+          {/* The Popup designer offers the layer's attribute fields and ranks a
+              value among its features, so it needs the layer to hold its own
+              features. It only reads them, so unlike the sections around it
+              they need not be in the store: a large import, which keeps them
+              out of it as a GeoArrow batch, is designed here too. Keyed by
+              layer so a half-edited expression never carries over to the
+              next layer. */}
+          {hasLayerVectorData(layer) ? (
             <>
               <Separator />
               <PopupSection key={`popup-${layer.id}`} layer={layer} />
@@ -556,6 +582,15 @@ export function VectorStylePanel({
               <EditorTrackingSection key={`et-${layer.id}`} layer={layer} />
             </>
           ) : null}
+          {/* Saved views apply only to server-backed per-request layers
+              (such as PostGIS tables served through the sidecar). Client-resident
+              layers cannot enforce a server predicate and never show this section. */}
+          {supportsServerSavedViews(layer) ? (
+            <>
+              <Separator />
+              <SavedViewSection key={`sv-${layer.id}`} layer={layer} />
+            </>
+          ) : null}
         </div>
       </ScrollArea>
       <Separator />
@@ -569,20 +604,22 @@ export function VectorStylePanel({
               : t("style.footerMaplibre")}
       </p>
       {expressionBuilderDialog}
-      <PasteStyleDialog
-        open={pasteStyleOpen}
-        onOpenChange={setPasteStyleOpen}
-        onApply={(imported) => {
-          // Merge onto the store's current style, not the one this render closed over: the box can
-          // sit open while the panel's own controls edit the same layer. The layer *identity* is
-          // safe to close over, because a change of selection closes the dialog above.
-          const latest = useAppStore.getState().layers.find((c) => c.id === layer.id);
-          // Removed while the box was open — nothing to style.
-          if (!latest) return;
-          updateLayer(layer.id, { style: imported.apply(latest.style) });
-          setPasteStyleNotice(importedStyleNote(t, imported.warnings));
-        }}
-      />
+      <LazyDialogMount open={pasteStyleOpen}>
+        <PasteStyleDialog
+          open={pasteStyleOpen}
+          onOpenChange={setPasteStyleOpen}
+          onApply={(imported) => {
+            // Merge onto the store's current style, not the one this render closed over: the box can
+            // sit open while the panel's own controls edit the same layer. The layer *identity* is
+            // safe to close over, because a change of selection closes the dialog above.
+            const latest = useAppStore.getState().layers.find((c) => c.id === layer.id);
+            // Removed while the box was open — nothing to style.
+            if (!latest) return;
+            updateLayer(layer.id, { style: imported.apply(latest.style) });
+            setPasteStyleNotice(importedStyleNote(t, imported.warnings));
+          }}
+        />
+      </LazyDialogMount>
     </aside>
   );
 }

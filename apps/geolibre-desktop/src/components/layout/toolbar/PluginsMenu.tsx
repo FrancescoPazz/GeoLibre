@@ -1,9 +1,7 @@
 import {
   COMPONENTS_PLUGIN_ID,
   DECK_VIZ_PLUGIN_ID,
-  DGGS_PLUGIN_IDS,
   DIRECTIONS_PLUGIN_ID,
-  type GeoLibreMapControlPosition,
   GRATICULE_PLUGIN_ID,
   LAYER_CONTROL_PLUGIN_ID,
   CLOUDS_PLUGIN_ID,
@@ -13,11 +11,16 @@ import {
   RER_3D_TOOLS_PLUGIN_ID,
   ROUTE_ANIMATION_PLUGIN_ID,
   SUN_PLUGIN_ID,
-  WEB_SERVICE_PLUGIN_IDS,
-  type GeoLibreToolbarMenu,
+} from "@geolibre/plugins/plugin-ids";
+import { DGGS_PLUGIN_IDS, WEB_SERVICE_PLUGIN_IDS } from "@geolibre/plugins/builtin-plugin-metadata";
+import { type GeoLibreMapControlPosition, type GeoLibreToolbarMenu } from "@geolibre/plugins";
+import {
+  checkPluginApiCompatibility,
   isPluginEngineSupported,
+  resolveHostPluginApiVersion,
   resolveToolbarLabel,
-} from "@geolibre/plugins";
+  type PluginApiCompatibilityResult,
+} from "@geolibre/plugins/runtime";
 import { useAppStore } from "@geolibre/core";
 import {
   Button,
@@ -35,11 +38,14 @@ import {
   DropdownMenuTrigger,
 } from "@geolibre/ui";
 import { Puzzle } from "lucide-react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
+import { useDeploymentPolicy } from "../../../hooks/useDeploymentPolicy";
 import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
 import { useToolbarMenus } from "../../../hooks/usePluginUiSurfaces";
 import type { usePluginRegistry } from "../../../hooks/usePlugins";
 import { isExternalPluginId } from "../../../lib/external-plugins";
+import { isBuiltInPluginDisabled } from "../../../lib/plugin-policy";
 import { pluginDisplayName, sortPluginsByDisplayName } from "../../../lib/plugin-display-name";
 import { toolbarMenusByOwner, withPluginMenuFolded } from "../../../lib/plugin-toolbar-menus";
 import { type AppApi, PLUGIN_POSITION_ITEMS, type ToolbarChrome } from "./constants";
@@ -71,6 +77,28 @@ interface PluginsMenuProps {
   onOpenManagePlugins?: () => void;
 }
 
+/** Tooltip text explaining why a plugin menu item cannot be activated. */
+function pluginDisabledReason(
+  pluginName: string,
+  apiCompatibility: PluginApiCompatibilityResult,
+  canToggle: boolean,
+  t: TFunction,
+): string | undefined {
+  if (canToggle) return undefined;
+  if (!apiCompatibility.compatible) {
+    const key =
+      apiCompatibility.reason === "invalid-declaration"
+        ? "managePlugins.apiVersionInvalid"
+        : "managePlugins.apiIncompatible";
+    return t(key, {
+      name: pluginName,
+      required: apiCompatibility.declaredApiVersion,
+      host: apiCompatibility.hostApiVersion,
+    });
+  }
+  return t("renderer.pluginUnsupported");
+}
+
 /** The Plugins menu: one toggle per registered plugin, with position submenus. */
 export function PluginsMenu({
   chrome,
@@ -84,6 +112,9 @@ export function PluginsMenu({
   onOpenManagePlugins,
 }: PluginsMenuProps) {
   const { t, i18n } = useTranslation();
+  const deploymentPolicy = useDeploymentPolicy();
+  const isDisabledBuiltIn = (id: string) =>
+    !isExternalPluginId(id) && isBuiltInPluginDisabled(id, deploymentPolicy);
   const primaryRenderer = useAppStore((state) => state.primaryRenderer);
   const { entries: toolbarMenuEntries } = useToolbarMenus();
   const foldedPluginMenus = useDesktopSettingsStore(
@@ -110,13 +141,15 @@ export function PluginsMenu({
    */
   const renderPluginMenuItem = (p: RegisteredPlugin, ownedMenus: GeoLibreToolbarMenu[] = []) => {
     const isSupported = isPluginEngineSupported(p, primaryRenderer);
+    const apiCompatibility = checkPluginApiCompatibility(p, resolveHostPluginApiVersion());
     // A plugin that was activated under another renderer stays active after a
     // renderer switch, so its toggle must keep working even when the new
     // renderer does not support it — otherwise the only way to turn it off is
     // to switch the renderer back.
-    const canToggle = isSupported || isActive(p.id);
+    const canToggle = (isSupported && apiCompatibility.compatible) || isActive(p.id);
     const pluginPosition = getMapControlPosition(p.id);
     const pluginName = pluginDisplayName(t, p);
+    const disabledReason = pluginDisabledReason(pluginName, apiCompatibility, canToggle, t);
     if (!pluginPosition && ownedMenus.length === 0) {
       return (
         <DropdownMenuItem
@@ -124,7 +157,7 @@ export function PluginsMenu({
           disabled={!canToggle}
           // A greyed-out item still says why on hover, matching the command
           // palette's disabledReason for the same condition.
-          title={!canToggle ? t("renderer.pluginUnsupported") : undefined}
+          title={disabledReason}
           onClick={() => {
             if (!canToggle) return;
             toggle(p.id, appApi);
@@ -138,10 +171,7 @@ export function PluginsMenu({
 
     return (
       <DropdownMenuSub key={p.id}>
-        <DropdownMenuSubTrigger
-          disabled={!canToggle}
-          title={!canToggle ? t("renderer.pluginUnsupported") : undefined}
-        >
+        <DropdownMenuSubTrigger disabled={!canToggle} title={disabledReason}>
           {pluginName}
           {isActive(p.id) ? " ✓" : ""}
         </DropdownMenuSubTrigger>
@@ -226,7 +256,12 @@ export function PluginsMenu({
   // following registration order.
   const webServicePlugins = sortPluginsByDisplayName(
     t,
-    plugins.filter((p) => WEB_SERVICE_PLUGIN_ID_SET.has(p.id) && !hiddenPluginIds.has(p.id)),
+    plugins.filter(
+      (p) =>
+        WEB_SERVICE_PLUGIN_ID_SET.has(p.id) &&
+        !hiddenPluginIds.has(p.id) &&
+        !isDisabledBuiltIn(p.id),
+    ),
     i18n.language,
   );
   // The web service plugins render as one grouped submenu, placed where the
@@ -234,7 +269,7 @@ export function PluginsMenu({
   let webServicesRendered = false;
 
   const dggsPlugins = plugins.filter(
-    (p) => DGGS_PLUGIN_ID_SET.has(p.id) && !hiddenPluginIds.has(p.id),
+    (p) => DGGS_PLUGIN_ID_SET.has(p.id) && !hiddenPluginIds.has(p.id) && !isDisabledBuiltIn(p.id),
   );
   // The DGGS grid plugins (H3, S2, A5) render as one grouped submenu, placed
   // where the first of them appears in registration order.
@@ -301,8 +336,8 @@ export function PluginsMenu({
           ) {
             return null;
           }
-          // Hidden by the active UI profile (issue #500).
-          if (hiddenPluginIds.has(p.id)) {
+          // Hidden by the active UI profile (issue #500) or disabled by deployment policy.
+          if (hiddenPluginIds.has(p.id) || isDisabledBuiltIn(p.id)) {
             return null;
           }
           // Rendered in the Installed submenu below.

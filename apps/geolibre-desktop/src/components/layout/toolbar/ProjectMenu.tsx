@@ -12,9 +12,12 @@ import {
   DropdownMenuTrigger,
 } from "@geolibre/ui";
 import {
+  AppWindow,
+  Archive,
   BookOpen,
   Bookmark,
   Copy,
+  ExternalLink,
   FileCode2,
   FileInput,
   FileOutput,
@@ -25,13 +28,16 @@ import {
   FolderOpen,
   HardDriveDownload,
   History,
+  Images,
   Import,
   Layers,
   LayoutGrid,
   Link2,
+  Package,
   Palette,
   Printer,
   Save,
+  SaveAll,
   Share2,
   Users,
   X,
@@ -67,25 +73,34 @@ interface ProjectMenuProps {
    */
   shareHostStatus: ShareHostStatus;
   onNewProject: () => void;
+  onNewWindow?: () => void;
   onOpenFromFile: () => void;
+  onOpenFromFileInNewWindow?: () => void;
   onOpenFromUrl: () => void;
   onOpenGallery: () => void;
   onImportQgisProject: () => void;
   onImportArcgisProject: () => void;
   onImportLayerStyles: () => void;
   onOpenRecent: (path: string) => void;
+  onOpenRecentInNewWindow?: (path: string) => void;
   onOpenHistory: () => void;
   onSave: () => void;
   onSaveAs: () => void;
+  onSaveLayerEdits?: () => void;
   onDuplicate?: () => void;
   onSaveAsTemplate?: () => void;
   onShare: () => void;
   onExportHtml: () => void;
+  /** Export as lightweight HTML (#3813); omitted where the page cannot load its CDN scripts. */
+  onExportLightweightHtml?: () => void;
   onExportLayerStyles: () => void;
   onExportLayers: () => void;
+  onExportGeojsonZip?: () => void;
+  onExportFeatureImages?: () => void;
   onCollaborate: () => void;
   onPrintLayout: () => void;
   onOpenOfflineBasemap: () => void;
+  onOpenOfflineDataPackage?: () => void;
 }
 
 /** The Project menu: new/open/save/share, recent projects, print, and storymap. */
@@ -94,25 +109,33 @@ export function ProjectMenu({
   collaborationEnabled,
   shareHostStatus,
   onNewProject,
+  onNewWindow,
   onOpenFromFile,
+  onOpenFromFileInNewWindow,
   onOpenFromUrl,
   onOpenGallery,
   onImportQgisProject,
   onImportArcgisProject,
   onImportLayerStyles,
   onOpenRecent,
+  onOpenRecentInNewWindow,
   onOpenHistory,
   onSave,
   onSaveAs,
+  onSaveLayerEdits,
   onDuplicate,
   onSaveAsTemplate,
   onShare,
   onExportHtml,
+  onExportLightweightHtml,
   onExportLayerStyles,
   onExportLayers,
+  onExportGeojsonZip,
+  onExportFeatureImages,
   onCollaborate,
   onPrintLayout,
   onOpenOfflineBasemap,
+  onOpenOfflineDataPackage,
 }: ProjectMenuProps) {
   const { t } = useTranslation();
   const projectPath = useAppStore((s) => s.projectPath);
@@ -175,10 +198,26 @@ export function ProjectMenu({
   // both the `project.<name>` menu id and the `toolbar.item.<name>Ellipsis` label.
   const exportItems = [
     { name: "exportHtml", onSelect: onExportHtml, Icon: FileCode2 },
+    ...(onExportLightweightHtml
+      ? [
+          {
+            name: "exportLightweightHtml",
+            onSelect: onExportLightweightHtml,
+            Icon: FileCode2,
+          } as const,
+        ]
+      : []),
     { name: "exportLayerStyles", onSelect: onExportLayerStyles, Icon: Palette },
     { name: "exportLayers", onSelect: onExportLayers, Icon: Layers },
+    ...(onExportGeojsonZip
+      ? [{ name: "exportGeojsonZip", onSelect: onExportGeojsonZip, Icon: Archive } as const]
+      : []),
+    ...(onExportFeatureImages
+      ? [{ name: "exportFeatureImages", onSelect: onExportFeatureImages, Icon: Images } as const]
+      : []),
   ] as const;
-  // The two save-group items that also need an optional callback to render.
+  // The save-group items that also need an optional callback to render.
+  const showSaveLayerEdits = show("project.saveLayerEdits") && Boolean(onSaveLayerEdits);
   const showDuplicate = show("project.duplicate") && Boolean(onDuplicate);
   const showSaveAsTemplate = show("project.saveAsTemplate") && Boolean(onSaveAsTemplate);
   // Group-visibility flags so the separators between groups aren't left orphaned
@@ -186,6 +225,7 @@ export function ProjectMenu({
   const showSaveGroup =
     show("project.save") ||
     show("project.saveAs") ||
+    showSaveLayerEdits ||
     showDuplicate ||
     showSaveAsTemplate ||
     (!shareHidden && show("project.share")) ||
@@ -194,24 +234,34 @@ export function ProjectMenu({
   // Narrower than showSaveGroup, which also covers share/export/collaborate: the
   // `project:save` note must not render when only those siblings are on screen.
   const showSaveActions =
-    show("project.save") || show("project.saveAs") || showDuplicate || showSaveAsTemplate;
+    show("project.save") ||
+    show("project.saveAs") ||
+    showSaveLayerEdits ||
+    showDuplicate ||
+    showSaveAsTemplate;
   // The two `export:data` entries sit in different groups, so their shared note
   // renders at the menu's foot and needs to know whether either is on screen.
+  const showOfflineDataPackage =
+    show("project.offlineDataPackage") && Boolean(onOpenOfflineDataPackage);
   const showExportMenu = exportItems.some((item) => show(`project.${item.name}`));
-  const showExportDataActions = showExportMenu || show("project.offlineRegion");
+  const showExportDataActions =
+    showExportMenu || show("project.offlineRegion") || showOfflineDataPackage;
   // Same for the two `project:share` entries, which straddle Export HTML.
   const showShareActions =
     (!shareHidden && show("project.share")) ||
     (collaborationEnabled && show("project.collaborate"));
-  const showPrintGroup = show("project.printLayout") || show("project.offlineRegion");
+  const showPrintGroup =
+    show("project.printLayout") || show("project.offlineRegion") || showOfflineDataPackage;
   // A deployment that withholds both `project:edit` and `export:data` (e.g.
   // `capabilities: []`) leaves nothing to list, and a button that opens an
   // empty menu reads as broken, so drop the button (issue #3474).
   // Keep the ids below in step with the top-level `show(...)` gates in the JSX
   // that are not already covered by the group flags.
+  const showNewWindow = show("project.newWindow") && Boolean(onNewWindow);
   const hasVisibleItem =
     showSaveGroup ||
     showPrintGroup ||
+    showNewWindow ||
     [
       "project.new",
       "project.openFrom",
@@ -245,6 +295,12 @@ export function ProjectMenu({
             {t("toolbar.item.newEllipsis")}
           </DropdownMenuItem>
         )}
+        {show("project.newWindow") && onNewWindow && (
+          <DropdownMenuItem onSelect={onNewWindow}>
+            <AppWindow className="me-2 h-3.5 w-3.5" />
+            {t("toolbar.item.newWindow")}
+          </DropdownMenuItem>
+        )}
         {show("project.openFrom") && (
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>
@@ -256,6 +312,12 @@ export function ProjectMenu({
                 <FileText className="me-2 h-3.5 w-3.5" />
                 {t("toolbar.item.fileEllipsis")}
               </DropdownMenuItem>
+              {onOpenFromFileInNewWindow && (
+                <DropdownMenuItem onSelect={onOpenFromFileInNewWindow}>
+                  <ExternalLink className="me-2 h-3.5 w-3.5" />
+                  {t("toolbar.item.openFileInNewWindowEllipsis")}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onSelect={onOpenFromUrl}>
                 <Link2 className="me-2 h-3.5 w-3.5" />
                 {t("toolbar.item.urlEllipsis")}
@@ -307,22 +369,43 @@ export function ProjectMenu({
                           </span>
                         </span>
                       </span>
-                      <button
-                        type="button"
-                        aria-label={t("toolbar.item.removeFromRecent", {
-                          name: label,
-                        })}
-                        className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground"
-                        onClick={(event) => {
-                          // Keep the menu open and prevent the row's onSelect
-                          // (which would reopen the project) from firing.
-                          event.stopPropagation();
-                          event.preventDefault();
-                          forgetRecentProject(project.path);
-                        }}
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
+                      <span className="mt-0.5 flex shrink-0 items-center gap-0.5">
+                        {onOpenRecentInNewWindow && (
+                          <button
+                            type="button"
+                            aria-label={t("toolbar.item.openInNewWindow", {
+                              name: label,
+                            })}
+                            title={t("toolbar.item.openInNewWindow", {
+                              name: label,
+                            })}
+                            className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              event.preventDefault();
+                              onOpenRecentInNewWindow(project.path);
+                            }}
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={t("toolbar.item.removeFromRecent", {
+                            name: label,
+                          })}
+                          className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+                          onClick={(event) => {
+                            // Keep the menu open and prevent the row's onSelect
+                            // (which would reopen the project) from firing.
+                            event.stopPropagation();
+                            event.preventDefault();
+                            forgetRecentProject(project.path);
+                          }}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </span>
                     </DropdownMenuItem>
                   );
                 })
@@ -384,6 +467,16 @@ export function ProjectMenu({
           >
             <FilePen className="me-2 h-3.5 w-3.5" />
             {t("toolbar.item.saveAsEllipsis")}
+          </DropdownMenuItem>
+        )}
+        {showSaveLayerEdits && onSaveLayerEdits && (
+          <DropdownMenuItem
+            onSelect={onSaveLayerEdits}
+            disabled={!saveCapability.granted}
+            aria-describedby={saveDeniedBy}
+          >
+            <SaveAll className="me-2 h-3.5 w-3.5" />
+            {t("toolbar.item.saveLayerEditsEllipsis")}
           </DropdownMenuItem>
         )}
         {showDuplicate && onDuplicate && (
@@ -484,6 +577,16 @@ export function ProjectMenu({
           >
             <HardDriveDownload className="me-2 h-3.5 w-3.5" />
             {t("toolbar.item.offlineBasemapEllipsis")}
+          </DropdownMenuItem>
+        )}
+        {showOfflineDataPackage && onOpenOfflineDataPackage && (
+          <DropdownMenuItem
+            onSelect={onOpenOfflineDataPackage}
+            disabled={!exportDataCapability.granted}
+            aria-describedby={exportDataDeniedBy}
+          >
+            <Package className="me-2 h-3.5 w-3.5" />
+            {t("toolbar.item.offlineDataPackageEllipsis")}
           </DropdownMenuItem>
         )}
         {show("project.storymap") && (

@@ -1,13 +1,8 @@
 import { WHITEBOX_MENU_CATALOG } from "./whitebox-menu-catalog";
 import { DOWNLOAD_GLOBAL_DEM_TOOL_ID } from "./global-dem";
+import { WHITEBOX_TOOL_PARAM } from "./whitebox-tool-param";
 
-/**
- * Query parameter that deep-links to a single Whitebox/Processing tool, e.g.
- * `…/?tool=adaptive_filter`. Opening the app with it preselects that tool in the
- * Processing (Whitebox toolbox) dialog. Mirrors the tool ids the Processing menu
- * uses (`ProcessingMenu.openWhiteboxTool`).
- */
-export const WHITEBOX_TOOL_PARAM = "tool";
+export { WHITEBOX_TOOL_PARAM };
 
 /**
  * App-level query parameters that keep their own meaning even when a `?tool=`
@@ -27,6 +22,9 @@ const RESERVED_PARAMS: ReadonlySet<string> = new Set([
   "toolbar",
   "panels",
   "hidePanels",
+  "layerPanel",
+  "stylePanel",
+  "statusBar",
   "maponly",
   "draw",
   "theme",
@@ -107,18 +105,6 @@ export function whiteboxToolFromSearch(search: string): WhiteboxToolUrlTarget | 
   }
 
   return { toolId, known: isKnownWhiteboxToolId(toolId), parameters };
-}
-
-/**
- * Reads a `?tool=` deep link from the current `window.location`, if one is
- * present. Returns `null` outside a browser (SSR/tests without a window) or
- * when the parameter is absent.
- *
- * @returns The parsed target, or `null`.
- */
-export function whiteboxToolFromLocation(): WhiteboxToolUrlTarget | null {
-  if (typeof window === "undefined") return null;
-  return whiteboxToolFromSearch(window.location.search);
 }
 
 /**

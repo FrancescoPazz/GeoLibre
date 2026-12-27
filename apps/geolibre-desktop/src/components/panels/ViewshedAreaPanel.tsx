@@ -10,7 +10,7 @@ import {
   subscribeViewshedArea,
   type LngLatAlt,
   type ViewshedAreaState,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/rer-3d-tools";
 import { Button, Input, Label, Slider } from "@geolibre/ui";
 import { Eraser, Radar, TriangleAlert, X } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useState, useSyncExternalStore } from "react";

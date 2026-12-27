@@ -1,6 +1,7 @@
 import type { Model } from "@strands-agents/sdk";
 import { getDeploymentPolicy, readDeploymentEnv } from "../deployment-env";
 import { isChatGptReady } from "./chatgpt";
+import { WEBGPU_LOCAL_MODELS } from "./webgpu-local";
 
 /**
  * Supported LLM providers for the natural-language assistant. The boundary is
@@ -20,13 +21,14 @@ export type AssistantProviderId =
   | "vercel"
   | "trustedrouter"
   | "ollama"
+  | "webgpu"
   | "bedrock"
   | "custom";
 
 /**
- * All provider ids, in auto-selection preference order. `chatgpt` is listed
- * for the settings but never auto-selected: a ChatGPT plan is used only when
- * a profile (or `GEOLIBRE_ASSISTANT_PROVIDER`) chooses it.
+ * All provider ids, in auto-selection preference order. `chatgpt` and `webgpu`
+ * are listed for the settings but never auto-selected: they are used only when
+ * a profile (or `GEOLIBRE_ASSISTANT_PROVIDER`) explicitly chooses them.
  */
 export const ASSISTANT_PROVIDER_IDS: readonly AssistantProviderId[] = [
   "google",
@@ -37,6 +39,7 @@ export const ASSISTANT_PROVIDER_IDS: readonly AssistantProviderId[] = [
   "vercel",
   "trustedrouter",
   "ollama",
+  "webgpu",
   "bedrock",
   "custom",
 ];
@@ -70,6 +73,13 @@ export interface AssistantProfile {
    *      for ollama: `{ OLLAMA_BASE_URL: "http://localhost:11434" }`
    */
   fieldValues: Record<string, string>;
+  /**
+   * Non-secret list of secret field envKeys stored in the OS keychain for this
+   * profile when serialized to localStorage. Lets other open desktop windows
+   * tell an intentionally keyless custom profile apart from one whose optional
+   * secret key is unavailable until restart.
+   */
+  configuredSecretKeys?: string[];
 }
 
 /** A fully resolved provider selection ready to build a model from. */
@@ -210,6 +220,8 @@ export interface RuntimeEnvSources {
   mapboxEnv?: Record<string, string>;
   /** Device-local ArcGIS API key as `VITE_ARCGIS_API_KEY`; project entries still win. */
   arcgisEnv?: Record<string, string>;
+  /** Device-local basemap provider credentials (e.g. Protomaps key saved in the Basemaps panel). */
+  basemapEnv?: Record<string, string>;
   /** The project's explicit Environment variables. Highest precedence. */
   projectEnv: Record<string, string>;
 }
@@ -232,6 +244,7 @@ export function mergeRuntimeEnv({
   cesiumEnv,
   mapboxEnv,
   arcgisEnv,
+  basemapEnv,
   projectEnv,
 }: RuntimeEnvSources): RuntimeEnv {
   return {
@@ -239,6 +252,7 @@ export function mergeRuntimeEnv({
     ...aiEnv,
     ...geocoderEnv,
     ...cesiumEnv,
+    ...basemapEnv,
     ...mapboxEnv,
     ...arcgisEnv,
     ...projectEnv,
@@ -272,6 +286,7 @@ export const PROVIDER_MODELS: Record<AssistantProviderId, readonly string[]> = {
   vercel: ["openai/gpt-5.6-luna"],
   trustedrouter: ["trustedrouter/auto"],
   ollama: ["gemma4", "qwen3.6", "qwen3.5", "llama4", "gpt-oss"],
+  webgpu: WEBGPU_LOCAL_MODELS.map((m) => m.id),
   bedrock: [
     "global.anthropic.claude-opus-5",
     "global.anthropic.claude-fable-5",
@@ -293,6 +308,7 @@ const DEFAULT_MODEL: Record<AssistantProviderId, string> = {
   vercel: PROVIDER_MODELS.vercel[0],
   trustedrouter: PROVIDER_MODELS.trustedrouter[0],
   ollama: PROVIDER_MODELS.ollama[0],
+  webgpu: PROVIDER_MODELS.webgpu[0],
   bedrock: PROVIDER_MODELS.bedrock[0],
   custom: "",
 };
@@ -307,6 +323,7 @@ export const PROVIDER_LABELS: Record<AssistantProviderId, string> = {
   vercel: "Vercel AI Gateway",
   trustedrouter: "TrustedRouter",
   ollama: "Ollama (local)",
+  webgpu: "WebGPU (in-browser local)",
   bedrock: "Amazon Bedrock",
   custom: "Custom (OpenAI-compatible)",
 };
@@ -559,6 +576,13 @@ export function configForProvider(
       if (!baseURL) return null;
       return { provider, apiKey: "ollama", baseURL, modelId };
     }
+    case "webgpu": {
+      const optedIn =
+        env.GEOLIBRE_ASSISTANT_PROVIDER?.trim().toLowerCase() === "webgpu" ||
+        env.GEOLIBRE_WEBGPU_AI_ENABLED?.trim().toLowerCase() === "true" ||
+        env.GEOLIBRE_WEBGPU_AI_ENABLED?.trim() === "1";
+      return optedIn ? { provider, modelId } : null;
+    }
     case "custom": {
       const baseURL = firstValue(env, "OPENAI_COMPATIBLE_BASE_URL");
       if (!baseURL || !modelId) return null;
@@ -607,7 +631,9 @@ export function resolveProviderConfig(
   const order =
     requested && ASSISTANT_PROVIDER_IDS.includes(requested as AssistantProviderId)
       ? [requested as AssistantProviderId]
-      : ASSISTANT_PROVIDER_IDS.filter((provider) => provider !== "chatgpt");
+      : ASSISTANT_PROVIDER_IDS.filter(
+          (provider) => provider !== "chatgpt" && provider !== "webgpu",
+        );
 
   for (const provider of order) {
     const config = configForProvider(provider, undefined, env);
@@ -771,6 +797,10 @@ export async function createModel(config: AssistantProviderConfig): Promise<Mode
           dangerouslyAllowBrowser: true,
         },
       }) as unknown as Model;
+    }
+    case "webgpu": {
+      const { createWebGpuLocalModel } = await import("./webgpu-local");
+      return createWebGpuLocalModel({ modelId: config.modelId });
     }
     case "bedrock": {
       const { BedrockModel } = await import("@strands-agents/sdk/models/bedrock");

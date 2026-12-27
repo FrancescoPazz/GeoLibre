@@ -16,9 +16,9 @@ concurrency:
 
 jobs:
   changes:
-    # Decides which of the path-scoped jobs below a pull request needs. Lint and
-    # "Build and test" always run: the frontend tests read files all over the
-    # repo (backend/, python/, docs/, src-tauri/), so no path is safe to skip
+    # Decides which of the path-scoped jobs below a pull request needs. Lint,
+    # the build and the frontend tests always run: the tests read files all over
+    # the repo (backend/, python/, docs/, src-tauri/), so no path is safe to skip
     # for them. Every other job runs on a PR only when a path that feeds it
     # changed, and always on push and workflow_dispatch (this job is skipped
     # there). Each filter includes this workflow file, so a CI edit exercises
@@ -64,11 +64,11 @@ jobs:
               - "!mkdocs.yml"
               - "!requirements-docs.txt"
             containers:
-              - "{workers/collab-node/**,packages/collab-core/**,patches/**,docker/**,backend/geolibre_server/**,tests/fixtures/deployment-policy/**,schema/**,package.json,package-lock.json,scripts/apply-dependency-patches.mjs,scripts/test-entrypoint.sh,.github/workflows/ci.yml}"
+              - "{workers/collab-node/**,packages/collab-core/**,patches/**,docker/**,backend/geolibre_server/**,backend/geolibre_server_api/geolibre_server_api/group_policies.py,tests/fixtures/deployment-policy/**,schema/**,package.json,package-lock.json,scripts/apply-dependency-patches.mjs,scripts/test-entrypoint.sh,.github/workflows/ci.yml}"
             backend:
               - "{backend/**,docker/**,schema/**,tests/fixtures/**,package.json,.github/workflows/ci.yml}"
             rust:
-              - "{apps/geolibre-desktop/src-tauri/**,package.json,rust-toolchain.toml,.github/workflows/ci.yml}"
+              - "{apps/geolibre-desktop/src-tauri/**,tests/native-document-copy/**,scripts/test-ios-picker-policy.sh,package.json,rust-toolchain.toml,scripts/desktop-launch-smoke.sh,.github/workflows/ci.yml}"
             identity:
               - "{backend/geolibre_server_api/**,.github/workflows/ci.yml}"
             mssql:
@@ -77,8 +77,9 @@ jobs:
   lint:
     # Lint and types (plus the npm audit and the CITATION.cff check) on their
     # own, so a lint-ratchet or type failure reports in a few minutes. This is
-    # also the only CI job that runs `npm run lint`: the "Build and test" job
-    # runs `npm run ci:frontend`, which leaves lint out so it is not run twice.
+    # also the only CI job that runs `npm run lint`: `npm run ci:frontend`, whose
+    # steps the build and frontend jobs below run, leaves lint out so it is not
+    # run twice.
     # The type check is `tsc -b` without the Vite build, the same command as
     # `npm run typecheck:fast`.
     name: Lint and type check
@@ -136,6 +137,9 @@ jobs:
             exit 1
           fi
 
+      - name: Test store release upload scripts
+        run: python -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
       - name: Install dependencies
         run: npm ci
 
@@ -144,11 +148,6 @@ jobs:
       # lower the limit when warnings are fixed.
       - name: Lint
         run: npm run lint
-        # Type-aware linting of the whole repo peaks just over Node's default
-        # ~4 GB heap (typescript-eslint 8.72.1 tipped it over); the runner has
-        # 16 GB.
-        env:
-          NODE_OPTIONS: --max-old-space-size=8192
 
       # A dependency declared by both the app and packages/plugins must carry
       # the same range, or npm nests a second copy. See "Shared dependency
@@ -158,10 +157,12 @@ jobs:
 
       - name: Type check (tsc -b, no Vite build)
         # The app imports @geolibre/embed through its built dist/ types, which
-        # the desktop workspace's prebuild normally produces.
+        # the desktop workspace's prebuild normally produces. Also type-check
+        # the standalone MCP App workspace.
         run: |
           npm run build -w @geolibre/embed
           npx tsc -b apps/geolibre-desktop --noEmit
+          npx tsc -p apps/geolibre-mcp-app --noEmit
 
       # tsx runs the tests without checking their types; this does, against a
       # committed error-count baseline (`--max-errors` in the root package.json)
@@ -181,13 +182,13 @@ jobs:
     # finishes in <= 9 min), and ~35.9 min of that was test execution at one
     # worker; the build inside it is only ~16 s.
     #
-    # It deliberately builds its own copy instead of downloading the "Build and
-    # test" job's dist/ as an artifact. The two builds are the same (same
+    # It deliberately builds its own copy instead of downloading the dist/ of
+    # "Build and worker tests" as an artifact. The two builds are the same (same
     # VITE_GEE_OAUTH_CLIENT_ID, no Cesium/Mapbox/ArcGIS keys in either), but the
-    # Vite build is ~35 s while `needs:` would hold this job until "Build and
-    # test" had installed and built (~1.5 min) and this job still needs its own
-    # `npm ci` for Playwright and `vite preview`. As the longest job left, that
-    # wait would lengthen CI rather than shorten it.
+    # Vite build is ~35 s while `needs:` would hold this job until the other had
+    # installed and built (~1.5 min) and this job still needs its own `npm ci`
+    # for Playwright and `vite preview`. As the longest job left, that wait would
+    # lengthen CI rather than shorten it.
     name: E2E core (Playwright)
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -290,19 +291,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/test-entrypoint.sh
 
-  checks:
-    # The web half of `npm run ci` (`npm run ci:frontend`): i18n and gallery
-    # drift checks, the production build, the frontend unit tests with their
-    # coverage floors, the untested-module ratchet over that coverage run (see
-    # "Untested module ratchet" in docs/maintenance.md), and the worker type
-    # checks/tests. Lint runs in the "Lint
-    # and type check" job above, and the backend and Rust halves of the gate run
-    # in their own jobs below, so the three proceed in parallel instead of
-    # queueing behind each other here. Together the jobs run every step of
-    # `npm run ci`; keep them in step with that script in package.json.
-    name: Build and test
+  build:
+    # The first part of `npm run ci:frontend`, the web half of `npm run ci`: the
+    # i18n, gallery and plugin docs drift checks, the production build, and the
+    # worker type checks/tests. The rest of it, the frontend unit tests with
+    # their coverage floors and the untested-module ratchet, runs in the two jobs
+    # below. Lint runs in the "Lint and type check" job above, and the backend
+    # and Rust halves of the gate run in their own jobs further down, so they all
+    # proceed in parallel instead of queueing behind each other here.
+    # Together the jobs run every step of `npm run ci`; keep them in step with
+    # that script in package.json.
+    name: Build and worker tests
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -319,14 +320,17 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run frontend CI gate (i18n/gallery checks, build, frontend + worker tests, untested modules)
-        run: npm run ci:frontend
+      - name: Run the build half of the frontend CI gate (drift checks, build, worker tests)
+        run: npm run ci:build
         env:
           VITE_GEE_OAUTH_CLIENT_ID: ${{ secrets.VITE_GEE_OAUTH_CLIENT_ID }}
 
+      - name: Build MCP App bundle
+        run: npm run build:mcp-app
+
       # Per-asset raw/gzip sizes and the boot set against its budgets (see
       # "Boot bundle budget" in docs/maintenance.md). Runs whenever the build
-      # produced output, even if a later test in the gate failed. Diagnostic
+      # produced output, even if a worker test after it failed. Diagnostic
       # only: the build itself enforces the budgets, so a report-script failure
       # must not fail the job.
       - name: Bundle size report
@@ -344,10 +348,93 @@ jobs:
           path: bundle-report/
           retention-days: 30
 
+  frontend-tests:
+    # The frontend unit tests, split over three runners because on one they take
+    # longer than any other job. Most of the time goes into starting a process
+    # per test file, so equal shares of the files take about equally long. Each
+    # shard saves its coverage for the job below, since only the whole suite can
+    # be held to the coverage floors.
+    name: Frontend tests ${{ matrix.shard }}/3
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      # One shard failing should not hide failures in the other two.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The one build output the tests need: the app imports @geolibre/embed
+      # through its built dist/.
+      - name: Build the embed package
+        run: npm run build -w @geolibre/embed
+
+      - name: Run frontend tests
+        run: npm run test:frontend:coverage -- --shard=${{ matrix.shard }}/3
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-coverage-${{ matrix.shard }}
+          path: coverage/shards/
+          if-no-files-found: error
+          retention-days: 7
+
+  frontend-coverage:
+    # Merges the coverage of the shards above, holds the whole suite to its
+    # floors, and checks for large modules that no test loads (see "Coverage
+    # floors" and "Untested module ratchet" in docs/maintenance.md).
+    name: Frontend coverage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    needs: frontend-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download the coverage of every shard
+        uses: actions/download-artifact@v8
+        with:
+          pattern: frontend-coverage-*
+          path: coverage/shards
+          merge-multiple: true
+
+      - name: Merge the coverage and check the floors
+        run: npm run test:frontend:coverage -- --merge
+
+      - name: Check for untested modules
+        run: npm run check:untested-modules
+
   backend:
-    # The Python half of `npm run ci` (`npm run ci:backend`: sidecar tests with
-    # their coverage floor, plus docker/tests), and the projects-and-identity
-    # server suite. Needs no Node dependencies: `npm run` only reads the root
+    # The Python half of `npm run ci` (`npm run ci:backend`: the sidecar and
+    # the projects-and-identity server suites, each with its coverage floor,
+    # plus docker/tests). Needs no Node dependencies: `npm run` only reads the root
     # package.json scripts, so this job deliberately skips setup-node and uses
     # the runner image's bundled npm. Add setup-node if `ci:backend` ever gains
     # a step that needs Node itself.
@@ -410,17 +497,17 @@ jobs:
             --progress-spinner off \
             --requirement /tmp/backend-freeze.txt
 
-      - name: Run backend CI gate (sidecar coverage, docker/tests)
+      # Runs the sidecar and the projects-and-identity server suites, each
+      # gated on its coverage floor (see "Coverage floors" in
+      # docs/maintenance.md), plus docker/tests.
+      - name: Run backend CI gate (sidecar + identity server coverage, docker/tests)
         run: npm run ci:backend
-
-      - name: Test projects and identity server
-        run: python -m pytest backend/geolibre_server_api/tests
 
   rust:
     # The Rust half of `npm run ci` (`npm run check:rust`).
     name: Rust check
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
     steps:
@@ -451,16 +538,53 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libxdo-dev \
             patchelf \
-            wget
+            wget \
+            xvfb
 
       # tauri.conf.json points `frontendDist` at ../dist, which the web build
-      # produces. This job does not build the web app (the "Build and test" job
-      # does), so give the Tauri codegen an empty directory to resolve instead.
+      # produces. This job does not build the web app (the "Build and worker
+      # tests" job does), so give the Tauri codegen an empty directory to resolve
+      # instead.
       - name: Stub the web build output
         run: mkdir -p apps/geolibre-desktop/dist
 
-      - name: Cargo check the Tauri shell
+      - name: Check the Tauri shell and test native document copies
         run: npm run check:rust
+
+      - name: Run the Tauri shell unit tests
+        run: cargo test --manifest-path apps/geolibre-desktop/src-tauri/Cargo.toml --lib
+
+      # `cargo check` and unit tests never run `tauri::Builder::build`, so a
+      # plugin whose config fails to deserialize only crashes at launch.
+      # v3.10.0 shipped that way (#3631, #3632). Build the shell with the same
+      # features as a release build (custom-protocol, default features), in the
+      # faster debug profile, and make sure it stays up. Plugin config is
+      # deserialized at the same point in either profile, so a block that fails
+      # to parse crashes both; the few checks that are release-only (such as
+      # tauri-plugin-updater rejecting plain-HTTP endpoints) are covered by the
+      # runtime guard, which runs the same deserializer in the shipped profile.
+      # The stubbed dist above is enough: the crash happens before any page
+      # loads.
+      - name: Build the Tauri shell for a launch smoke test
+        run: cargo build --manifest-path apps/geolibre-desktop/src-tauri/Cargo.toml --features tauri/custom-protocol
+
+      - name: Launch smoke test
+        run: xvfb-run -a scripts/desktop-launch-smoke.sh apps/geolibre-desktop/src-tauri/target/debug/geolibre-desktop 20
+
+  ios-picker-policy:
+    name: iOS picker policy
+    runs-on: macos-15
+    timeout-minutes: 10
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Test document and media picker policy
+        run: bash scripts/test-ios-picker-policy.sh
 
   sidecar-mssql:
     name: Sidecar SQL Server integration
@@ -592,9 +716,12 @@ jobs:
 
   ci-passed:
     # The one check to look at (and the one the `main` ruleset requires): green
-    # only when every job above passed or was skipped by `changes`. A failed or
-    # cancelled job, including `changes` itself, turns it red. Add every new CI
-    # job to `needs` here, or a failure in it will not block a merge.
+    # only when every job above passed or was skipped by `changes`. Any other
+    # result turns it red: a job (`changes` included) that failed, was cancelled
+    # or never got a runner. GitHub reports that last one as "abandoned", which
+    # its docs do not list, so the check below names the results that pass rather
+    # than the ones that do not. Add every new CI job to `needs` here, or a
+    # failure in it will not block a merge.
     name: CI passed
     runs-on: ubuntu-22.04
     timeout-minutes: 5
@@ -604,9 +731,12 @@ jobs:
       - lint
       - e2e
       - containers
-      - checks
+      - build
+      - frontend-tests
+      - frontend-coverage
       - backend
       - rust
+      - ios-picker-policy
       - sidecar-mssql
       - identity-integration
     steps:
@@ -615,8 +745,8 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          failed="$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(", ")')"
+          failed="$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key] | join(", ")')"
           if [ -n "$failed" ]; then
-            echo "::error::Failed or cancelled: $failed"
+            echo "::error::Failed, cancelled or never ran: $failed"
             exit 1
           fi

@@ -39,6 +39,50 @@ case "$SIDECAR_DECISION" in
 esac
 AI_ENABLED=$(python -c 'import json; print(int(json.load(open("/usr/share/nginx/html/deployment.json")).get("ai", {}).get("enabled") is True))')
 
+# Behind a fronting TLS proxy $remote_addr is that proxy, which would collapse
+# every user into a single rate-limit bucket across /broker/, /sidecar/, /ai/,
+# and access logs. Parse GEOLIBRE_TRUSTED_PROXIES unconditionally (even when AI
+# is disabled) and write a server-level snippet included by nginx.conf. Trust
+# X-Forwarded-For only from explicitly listed proxy CIDRs; unset means trust
+# nobody. Each entry is parsed as a network before it reaches the config, so
+# nothing else can be smuggled into the generated directives.
+python -c '
+import ipaddress
+import os
+
+trusted = []
+for entry in os.environ.get("GEOLIBRE_TRUSTED_PROXIES", "").split(","):
+    entry = entry.strip()
+    if not entry:
+        continue
+    try:
+        trusted.append(str(ipaddress.ip_network(entry, strict=False)))
+    except ValueError:
+        raise SystemExit(
+            f"ERROR: GEOLIBRE_TRUSTED_PROXIES entry {entry!r} is not an IP address or CIDR."
+        )
+
+if trusted:
+    lines = [f"set_real_ip_from {entry};" for entry in trusted]
+    lines.append("real_ip_header X-Forwarded-For;")
+    lines.append("real_ip_recursive on;")
+    content = "\n".join(lines) + "\n"
+else:
+    content = "# Trusted proxy real-IP disabled (GEOLIBRE_TRUSTED_PROXIES not set).\n"
+
+fd = os.open("/etc/nginx/geolibre-real-ip.conf", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+try:
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+except Exception:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    raise
+'
+
 # Optional AI proxy. All three values are required together so merely setting a
 # model never embeds or enables ai.geolibre.app. GEOLIBRE_AI_URL is deliberately
 # restricted to the same-origin /ai route; the remote Worker URL and instance
@@ -69,13 +113,39 @@ if [ "$AI_ENABLED" = "1" ]; then
   python -c '
 import ipaddress
 import os
+import re
 from urllib.parse import urlsplit
+
+_HOST_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+_NON_CANONICAL_TLD_RE = re.compile(r"^(?:[0-9]+|0x[0-9a-f]*)$")
+
+
+def _is_valid_hostname(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        bare = host[:-1] if host.endswith(".") else host
+        if not bare or len(bare) > 253 or not _HOST_LABEL_RE.fullmatch(bare):
+            return False
+        last_label = bare.rsplit(".", 1)[-1]
+        return not _NON_CANONICAL_TLD_RE.fullmatch(last_label)
+
 
 upstream = os.environ["GEOLIBRE_AI_PROXY_URL"].rstrip("/")
 parsed = urlsplit(upstream)
+try:
+    port = parsed.port
+except ValueError:
+    raise SystemExit("ERROR: GEOLIBRE_AI_PROXY_URL has an invalid port.")
+host = (parsed.hostname or "").lower()
 if (
     parsed.scheme != "https"
-    or not parsed.hostname
+    or not _is_valid_hostname(host)
     or parsed.username
     or parsed.password
     or parsed.path not in ("", "/")
@@ -86,40 +156,27 @@ if (
         "ERROR: GEOLIBRE_AI_PROXY_URL must be an HTTPS origin without credentials, path, query, or fragment."
     )
 
-host = parsed.hostname
 # urlsplit strips the brackets from an IPv6 literal; Host and SNI need them back
 # or the generated header is ambiguous and nginx rejects the config.
 authority = f"[{host}]" if ":" in host else host
-host_header = authority if parsed.port is None else f"{authority}:{parsed.port}"
-
-# Behind a fronting TLS proxy $remote_addr is that proxy, which would collapse
-# every user into a single rate-limit bucket upstream. Trust X-Forwarded-For
-# only from explicitly listed proxy CIDRs; unset means trust nobody. Each entry
-# is parsed as a network before it reaches the config, so nothing else can be
-# smuggled into the generated directives.
-trusted = []
-for entry in os.environ.get("GEOLIBRE_TRUSTED_PROXIES", "").split(","):
-    entry = entry.strip()
-    if not entry:
-        continue
-    try:
-        trusted.append(str(ipaddress.ip_network(entry, strict=False)))
-    except ValueError:
-        raise SystemExit(
-            f"ERROR: GEOLIBRE_TRUSTED_PROXIES entry {entry!r} is not an IP address or CIDR."
-        )
-real_ip = "".join(f"    set_real_ip_from {entry};\n" for entry in trusted)
-if real_ip:
-    real_ip += "    real_ip_header X-Forwarded-For;\n    real_ip_recursive on;\n"
+host_header = authority if port is None else f"{authority}:{port}"
+normalized_upstream = f"https://{host_header}"
 
 token = os.environ["GEOLIBRE_AI_PROXY_TOKEN"]
 config = f"""
 location ^~ /ai/ {{
-{real_ip}
-    proxy_pass {upstream}/;
+    default_type application/json;
+    if ($geolibre_csrf_blocked = 1) {{
+        return 403 \x27{{"detail":"Cross-site request blocked"}}\x27;
+    }}
+    client_max_body_size 10m;
+    proxy_pass {normalized_upstream}/;
     proxy_http_version 1.1;
     proxy_ssl_server_name on;
     proxy_ssl_name {host};
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+    proxy_ssl_verify_depth 3;
     proxy_set_header Host {host_header};
     proxy_set_header Authorization "";
     proxy_set_header Origin "";
@@ -131,19 +188,39 @@ location ^~ /ai/ {{
     proxy_read_timeout 600s;
 }}
 """
-open("/etc/nginx/geolibre-ai-proxy.conf", "w").write(config)
+fd = os.open("/etc/nginx/geolibre-ai-proxy.conf", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+try:
+    os.fchmod(fd, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(config)
+except Exception:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    raise
 '
-  chmod 640 "$AI_PROXY_CONF"
   echo "Authenticated AI proxy enabled at /ai."
 else
   cat > "$AI_PROXY_CONF" <<'EOF'
-location ^~ /ai {
+location = /ai {
+    types {}
+    default_type application/json;
+    return 403 '{"detail":"AI disabled by deployment policy"}';
+}
+location ^~ /ai/ {
     types {}
     default_type application/json;
     return 403 '{"detail":"AI disabled by deployment policy"}';
 }
 EOF
 fi
+
+# Optional self-hosted credential broker routes (/broker/<id>/..., issue #1679).
+# Generates nginx rate-limit zones, origin guards, and reverse-proxy blocks with
+# credentials injected server-side. set -e stops boot on any invalid route.
+python /usr/local/lib/geolibre/credential_broker.py
+chmod 640 /etc/nginx/geolibre-broker-http.conf /etc/nginx/geolibre-broker-proxy.conf
 
 # Runtime config the app reads at load (index.html pulls it in before the
 # bundle). Written on every boot, after the optional blocks above have exported
@@ -160,6 +237,7 @@ import sys
 # The env validators live next to the policy builder so GEOLIBRE_* variables and
 # the matching deployment.json fields cannot disagree about what is valid.
 sys.path.insert(0, "/usr/local/lib/geolibre")
+from credential_broker import load_broker_routes, public_route_manifest
 from deployment_policy import (
     builtin_services_hidden,
     normalize_collab_url,
@@ -182,6 +260,13 @@ browser_globals = {}
 if os.environ.get("GEOLIBRE_AI_URL"):
     deployment["VITE_GEOLIBRE_AI_URL"] = os.environ["GEOLIBRE_AI_URL"]
     deployment["VITE_GEOLIBRE_AI_MODEL"] = os.environ["GEOLIBRE_AI_MODEL"]
+
+# Publish non-secret broker route references (/broker/<id>) when configured.
+broker_manifest = public_route_manifest(load_broker_routes())
+if broker_manifest:
+    deployment["VITE_GEOLIBRE_BROKER_ROUTES"] = json.dumps(
+        broker_manifest, separators=(",", ":"), allow_nan=False
+    )
 
 # Optional deployment service catalog. Read the mounted file on every startup;
 # only the catalog fields are public, never the file path or other keys.
@@ -519,10 +604,15 @@ if geolens_url:
 # also rides in this synchronous config and survives a blocked or late
 # deployment.json fetch instead of falling back to the public relay.
 with open("/usr/share/nginx/html/deployment.json", encoding="utf-8") as policy_file:
-    overpass_url = json.load(policy_file).get("osm", {}).get("overpassUrl")
+    policy_doc = json.load(policy_file)
+overpass_url = policy_doc.get("osm", {}).get("overpassUrl")
 if overpass_url:
     deployment["VITE_GEOLIBRE_OVERPASS_URL"] = overpass_url
     print("Overpass API endpoint: " + overpass_url)
+
+layer_library_url = policy_doc.get("layerLibrary", {}).get("url")
+if layer_library_url:
+    deployment["VITE_GEOLIBRE_LAYER_LIBRARY_URL"] = layer_library_url
 
 # Capabilities also ride in the runtime config, which loads synchronously, so an
 # env-set grant survives a blocked or late deployment.json. "none" grants nothing.
@@ -588,7 +678,6 @@ if [ -n "${GEOLIBRE_EMBED_ORIGINS:-}" ]; then
   echo "Embed postMessage API enabled for: $GEOLIBRE_EMBED_ORIGINS"
 fi
 
-
 # Application settings passed through to the app. Names only: the Ion token
 # and the geocoder key are credentials as far as the log is concerned.
 APP_SETTINGS_SET=""
@@ -600,10 +689,10 @@ for name in CESIUM_TOKEN CESIUM_TERRAIN_ASSET_ID ELEVATION_MEAN_SEA_LEVEL GEOCOD
 done
 if [ -n "$APP_SETTINGS_SET" ]; then
   echo "Application settings from the environment:$APP_SETTINGS_SET"
+fi
 
 if [ "$(printf '%s' "$(trim "${GEOLIBRE_BUILTIN_SERVICES:-}")" | tr '[:upper:]' '[:lower:]')" = "off" ]; then
   echo "Built-in starter services: hidden (GEOLIBRE_BUILTIN_SERVICES=off)"
-
 fi
 
 case "$(trim "${GEOLIBRE_DISABLE_REGIONAL_BASEMAPS:-}" | tr '[:upper:]' '[:lower:]')" in
@@ -717,9 +806,41 @@ if auth0_domain:
         )
     auth0_frame_src = f" https://{auth0_host}"
 
+def _trusted_header_value(env_name, example, allow_underscores=True):
+    header = os.environ.get(env_name, "").strip()
+    if not header:
+        return "\"\""
+    pattern = r"[A-Za-z][A-Za-z0-9_-]{0,63}" if allow_underscores else r"[A-Za-z][A-Za-z0-9-]{0,63}"
+    if not re.fullmatch(pattern, header):
+        if not allow_underscores:
+            raise SystemExit(
+                f"ERROR: {env_name} must be a hyphenated HTTP header name without underscores "
+                f"(nginx ignores underscored headers by default; for example {example})."
+            )
+        raise SystemExit(
+            f"ERROR: {env_name} must be a valid HTTP header name "
+            f"(for example {example})."
+        )
+    return "$http_" + header.lower().replace("-", "_")
+
+if os.environ.get("GEOLIBRE_TRUSTED_ROLES_HEADER", "").strip() and not os.environ.get("GEOLIBRE_TRUSTED_USER_HEADER", "").strip():
+    raise SystemExit(
+        "ERROR: GEOLIBRE_TRUSTED_ROLES_HEADER requires GEOLIBRE_TRUSTED_USER_HEADER."
+    )
+
+tenant_header_value = _trusted_header_value("GEOLIBRE_TRUSTED_TENANT_HEADER", "X-Auth-Request-User")
+user_header_value = _trusted_header_value("GEOLIBRE_TRUSTED_USER_HEADER", "X-Auth-Request-User", allow_underscores=False)
+roles_header_value = _trusted_header_value("GEOLIBRE_TRUSTED_ROLES_HEADER", "X-Auth-Request-Groups", allow_underscores=False)
+
 src = open("/etc/nginx/nginx.conf.template").read()
-open("/etc/nginx/conf.d/default.conf", "w").write(
+rendered = (
     src.replace("__GEOLIBRE_SIDECAR_TOKEN__", token).replace(
+        "__GEOLIBRE_TENANT_HEADER_VALUE__", tenant_header_value
+    ).replace(
+        "__GEOLIBRE_USER_HEADER_VALUE__", user_header_value
+    ).replace(
+        "__GEOLIBRE_ROLES_HEADER_VALUE__", roles_header_value
+    ).replace(
         "__GEOLIBRE_COLLAB_CONNECT_SRC__", collab_src
     ).replace(
         "__GEOLIBRE_CLERK_SCRIPT_SRC__", clerk_src
@@ -729,7 +850,18 @@ open("/etc/nginx/conf.d/default.conf", "w").write(
         "__GEOLIBRE_AUTH0_FRAME_SRC__", auth0_frame_src
     )
 )
+# Create the rendered config directly with mode 0640 so the embedded per-boot
+# sidecar token is never world-readable even briefly.
+conf_path = "/etc/nginx/conf.d/default.conf"
+conf_fd = os.open(conf_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+with os.fdopen(conf_fd, "w", encoding="utf-8") as conf_file:
+    os.fchmod(conf_file.fileno(), 0o640)
+    conf_file.write(rendered)
 '
+if [ "$(id -u)" = "0" ]; then
+  chown root:www-data /etc/nginx/conf.d/default.conf
+fi
+chmod 640 /etc/nginx/conf.d/default.conf
 
 AUTH_CONF=/etc/nginx/geolibre-auth.conf
 HTPASSWD=/etc/nginx/.htpasswd
@@ -790,8 +922,58 @@ if [ "${GEOLIBRE_DISABLE_SIDECAR:-0}" = "1" ]; then
   echo "Sidecar disabled: GEOLIBRE_DISABLE_SIDECAR=1."
 elif [ "$SIDECAR_START" = "1" ]; then
   echo "Sidecar starting: deployment capabilities permit sidecar routes."
-  python -m uvicorn geolibre_server.app.main:app \
-    --host 127.0.0.1 --port 8765 &
+  if [ -n "${GEOLIBRE_TRUSTED_USER_HEADER:-}" ] && [ -z "${GEOLIBRE_IDENTITY_JWT_SECRET:-}" ]; then
+    export GEOLIBRE_TRUST_IDENTITY_HEADERS=1
+  fi
+  SIDECAR_USER="${GEOLIBRE_SIDECAR_USER:-geolibre}"
+  if [ "$(id -u)" = "0" ]; then
+    if ! id -u "$SIDECAR_USER" >/dev/null 2>&1; then
+      echo "ERROR: Sidecar user '$SIDECAR_USER' does not exist; refusing to run sidecar as root." >&2
+      exit 1
+    fi
+    SIDECAR_UID="$(id -u "$SIDECAR_USER")"
+    SIDECAR_GID="$(id -g "$SIDECAR_USER")"
+    if [ "$SIDECAR_UID" = "0" ]; then
+      echo "ERROR: GEOLIBRE_SIDECAR_USER must be a non-root user." >&2
+      exit 1
+    fi
+    SIDECAR_HOME="$(python -c 'import pwd, sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$SIDECAR_USER")"
+    case "$SIDECAR_HOME" in
+      /var/lib/geolibre|/var/lib/geolibre/*|/home/*)
+        if [ -L "$SIDECAR_HOME" ]; then
+          echo "ERROR: Sidecar home '$SIDECAR_HOME' must not be a symlink." >&2
+          exit 1
+        fi
+        SIDECAR_CACHE="${SIDECAR_HOME}/.cache"
+        if [ -L "$SIDECAR_CACHE" ]; then
+          rm -f "$SIDECAR_CACHE"
+        fi
+        mkdir -p "$SIDECAR_CACHE"
+        chown -h "$SIDECAR_UID:$SIDECAR_GID" "$SIDECAR_HOME" "$SIDECAR_CACHE"
+        ;;
+      *)
+        # Never chown arbitrary system directories (e.g. /bin, /usr, /) if an
+        # operator selects an account whose home is outside dedicated user paths.
+        SIDECAR_CACHE="/tmp/geolibre-cache-${SIDECAR_UID}"
+        if [ -L "$SIDECAR_CACHE" ]; then
+          rm -f "$SIDECAR_CACHE"
+        fi
+        mkdir -p "$SIDECAR_CACHE"
+        chmod 700 "$SIDECAR_CACHE"
+        chown -h "$SIDECAR_UID:$SIDECAR_GID" "$SIDECAR_CACHE"
+        ;;
+    esac
+    if [ -d /data ] && ! setpriv --reuid="$SIDECAR_UID" --regid="$SIDECAR_GID" --init-groups test -w /data; then
+      echo "WARNING: /data is not writable by sidecar user '$SIDECAR_USER' (uid $SIDECAR_UID); conversion outputs to /data require write access for uid/gid $SIDECAR_UID:$SIDECAR_GID." >&2
+    fi
+    HOME="$SIDECAR_HOME" XDG_CACHE_HOME="$SIDECAR_CACHE" \
+      setpriv --reuid="$SIDECAR_UID" --regid="$SIDECAR_GID" --init-groups --no-new-privs \
+      python -m uvicorn geolibre_server.app.main:app \
+        --host 127.0.0.1 --port 8765 &
+  else
+    python -m uvicorn geolibre_server.app.main:app \
+      --host 127.0.0.1 --port 8765 &
+  fi
 else
   echo "Sidecar disabled: neither processing:run nor data:add is granted."
 fi

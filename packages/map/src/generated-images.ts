@@ -105,6 +105,10 @@ const factories = new Map<string, GeneratedImageFactory>();
 const wiredMaps = new WeakSet<maplibregl.Map>();
 const activeMaps = new Set<WeakRef<maplibregl.Map>>();
 
+// Factories for whole families of ids that share a prefix; see
+// `registerGeneratedImageFamily`.
+const families = new Map<string, (id: string) => GeneratedImageResult | null>();
+
 // Bound the registry so a long session of custom-SVG editing (each distinct
 // markup hashes to a new id) can't grow it without limit. Built-in shapes and
 // patterns have low cardinality and stay well under this.
@@ -119,7 +123,28 @@ const MAX_GENERATED_IMAGE_FACTORIES = 512;
  * @returns The factory, or `undefined` when the id is not a generated image.
  */
 export function generatedImageFactory(id: string): GeneratedImageFactory | undefined {
-  return factories.get(id);
+  const factory = factories.get(id);
+  if (factory) return factory;
+  for (const [prefix, draw] of families) {
+    if (id.startsWith(prefix)) return () => draw(id);
+  }
+  return undefined;
+}
+
+/**
+ * Register one factory for every id that starts with `prefix`, for symbology
+ * that builds its image ids per feature, in an expression. Listing each id with
+ * {@link registerGeneratedImage} would let a few such layers fill the registry
+ * and push other layers' images out of it.
+ *
+ * @param prefix - What the family's ids start with.
+ * @param draw - Draws the image an id describes.
+ */
+export function registerGeneratedImageFamily(
+  prefix: string,
+  draw: (id: string) => GeneratedImageResult | null,
+): void {
+  families.set(prefix, draw);
 }
 
 /**
@@ -141,7 +166,7 @@ export function registerGeneratedImage(id: string, factory: GeneratedImageFactor
   if (isPlaceholder) {
     for (const ref of [...activeMaps]) {
       const map = ref.deref();
-      if (!map) {
+      if (!map || !wiredMaps.has(map)) {
         activeMaps.delete(ref);
         continue;
       }
@@ -171,7 +196,7 @@ const TRANSPARENT_1X1 = new Uint8Array([0, 0, 0, 0]);
 
 function addGeneratedImage(map: maplibregl.Map, id: string): void | Promise<void> {
   if (map.hasImage(id)) return;
-  const factory = factories.get(id);
+  const factory = generatedImageFactory(id);
   if (!factory) {
     map.addImage(id, { width: 1, height: 1, data: TRANSPARENT_1X1 });
     return;
@@ -190,6 +215,7 @@ function addGeneratedImage(map: maplibregl.Map, id: string): void | Promise<void
   if (result instanceof Promise) {
     return result
       .then((resolved) => {
+        if (!wiredMaps.has(map)) return;
         if (resolved && !map.hasImage(id)) {
           map.addImage(id, resolved.image, { pixelRatio: resolved.pixelRatio });
         } else if (!map.hasImage(id)) {
@@ -197,7 +223,7 @@ function addGeneratedImage(map: maplibregl.Map, id: string): void | Promise<void
         }
       })
       .catch(() => {
-        if (!map.hasImage(id)) {
+        if (wiredMaps.has(map) && !map.hasImage(id)) {
           map.addImage(id, { width: 1, height: 1, data: TRANSPARENT_1X1 });
         }
       });
@@ -214,7 +240,16 @@ export function ensureGeneratedImageHandler(map: maplibregl.Map): void {
   // Guard against stub maps (unit tests) that do not implement the event API.
   if (typeof map.on !== "function") return;
   wiredMaps.add(map);
-  activeMaps.add(new WeakRef(map));
+  const ref = new WeakRef(map);
+  activeMaps.add(ref);
+  // An image can finish loading after its map was removed. Dropping the map
+  // from both sets keeps late promises and placeholder replacements from
+  // calling into a removed map (on mapbox-gl, `addImage` would allocate a new
+  // style that nothing ever releases).
+  map.on("remove", () => {
+    wiredMaps.delete(map);
+    activeMaps.delete(ref);
+  });
   if (typeof map.setMissingStyleImageResolver === "function") {
     // MapLibre 6 fires styleimagemissing after collecting a tile's images.
     // Resolve beforehand, awaiting SVG rasterization as well as built-in tiles.
@@ -227,7 +262,7 @@ export function ensureGeneratedImageHandler(map: maplibregl.Map): void {
         ? (previous as (id: string) => void | Promise<void>)
         : undefined;
     map.setMissingStyleImageResolver((id) =>
-      factories.has(id) ? addGeneratedImage(map, id) : fallback?.(id),
+      generatedImageFactory(id) ? addGeneratedImage(map, id) : fallback?.(id),
     );
   } else {
     // Mapbox GL and older MapLibre versions still request images by event.

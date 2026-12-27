@@ -6,6 +6,12 @@ import {
 import type { Feature, Geometry } from "geojson";
 import type { QueryableProperty } from "./terria-catalog/catalog-model";
 
+export {
+  QUERYABLE_PROPERTIES_KEY,
+  isQueryableLayer,
+  queryablePropertiesOfLayer,
+} from "./queryable-layer";
+
 /**
  * Feature query over a layer's loaded features, as the old geoportal's
  * "QueryWindow" did it: the layer's `queryableProperties` say which
@@ -17,9 +23,6 @@ import type { QueryableProperty } from "./terria-catalog/catalog-model";
  *
  * Pure functions over GeoJSON features; the panel is the app's.
  */
-
-/** The layer metadata key the catalog puts the properties under. */
-export const QUERYABLE_PROPERTIES_KEY = "queryableProperties";
 
 /** Layer metadata key: the quick filters were seeded from the query properties. */
 export const QUERY_FILTERS_SEEDED_KEY = "queryFiltersSeeded";
@@ -53,23 +56,6 @@ export interface QueryFunctionOption extends QueryOption {
 }
 
 export type QueryFeature = Feature<Geometry | null>;
-
-/** The layer's queryable properties, or an empty list. */
-export function queryablePropertiesOfLayer(layer: GeoLibreLayer): QueryableProperty[] {
-  const raw = layer.metadata[QUERYABLE_PROPERTIES_KEY];
-  if (!Array.isArray(raw)) return [];
-  return raw.filter(
-    (p): p is QueryableProperty =>
-      Boolean(p) &&
-      typeof p === "object" &&
-      typeof (p as QueryableProperty).propertyName === "string",
-  );
-}
-
-/** Whether a layer can be queried: it has query properties and vector features. */
-export function isQueryableLayer(layer: GeoLibreLayer): boolean {
-  return queryablePropertiesOfLayer(layer).length > 0;
-}
 
 /** The quick filters constraining `field` right now (switched on and answered). */
 function isConstrained(filters: readonly LayerQuickFilter[] | undefined, field: string): boolean {

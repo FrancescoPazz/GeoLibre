@@ -22,7 +22,11 @@
 // Imported from the plugin's own subpath rather than the package barrel: the
 // barrel pulls in every plugin (Earth Engine among them), which a small
 // formatter has no business loading.
-import { formatEasting, formatNorthing, lngLatToUtm } from "@geolibre/plugins/maplibre-graticule";
+import {
+  formatEasting,
+  formatNorthing,
+  lngLatToUtm,
+} from "@geolibre/plugins/graticule-coordinates";
 import { lngLatToMgrs, mgrsToUsng } from "@geolibre/plugins/mgrs-reference";
 import { decimalToDdmAxis, decimalToDmsAxis } from "./dms";
 import { resolveEpsgProjection } from "@geolibre/map/epsg-proj4";
@@ -83,10 +87,17 @@ export function parseEpsgCodeInput(text: string): number | null {
 export interface ProjectedReadout {
   /** The EPSG code this readout projects into. */
   code: number;
-  /** Whether the CRS is geographic, so its values are degrees, not metres. */
+  /** Whether the CRS is geographic, so its values are angular rather than linear. */
   geographic: boolean;
-  /** Project a WGS84 lng/lat to the CRS's x/y (easting/northing order). */
+  /**
+   * Native-unit to proj4-unit coordinate scale factors (e.g. `0.9` for grads
+   * to degrees in EPSG:4807, or `1` for degree/metre CRSs).
+   */
+  conversionFactors: { x: number; y: number };
+  /** Project a WGS84 lng/lat to the CRS's native x/y (easting/northing order). */
   forward: (lng: number, lat: number) => [number, number];
+  /** Unproject a CRS native x/y (easting/northing order) back to WGS84 lng/lat. */
+  inverse: (x: number, y: number) => [number, number];
 }
 
 /**
@@ -102,11 +113,17 @@ export async function createProjectedReadout(code: number): Promise<ProjectedRea
   const projection = await resolveEpsgProjection(code);
   if (!projection) return null;
   try {
+    const { x: fx, y: fy } = projection.conversionFactors;
     const converter = projection.proj4("EPSG:4326", projection.definition);
     return {
       code,
       geographic: projection.geographic,
-      forward: (lng, lat) => converter.forward([lng, lat]) as [number, number],
+      conversionFactors: { x: fx, y: fy },
+      forward: (lng, lat) => {
+        const [px, py] = converter.forward([lng, lat]) as [number, number];
+        return [px / fx, py / fy];
+      },
+      inverse: (x, y) => converter.inverse([x * fx, y * fy]) as [number, number],
     };
   } catch {
     return null;

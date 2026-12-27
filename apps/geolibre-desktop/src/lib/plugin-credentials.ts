@@ -18,6 +18,7 @@
  * stays in memory for the session and the credential-storage warning shows.
  */
 import type { GeoLibreCredentialLocation } from "@geolibre/plugins";
+import { create } from "zustand";
 import {
   credentialStorageLocation,
   hasPendingCredential,
@@ -43,12 +44,33 @@ const LEGACY_PLUGIN_CREDENTIAL_KEYS: Readonly<Record<string, string>> = {
   "plugin.gods-eye-view.aisstream": "geolibre.godsEyeView.apiKey.aisstream",
 };
 
-function readLegacyPluginCredentials(): Record<string, { key: string; value: string }> {
-  const found: Record<string, { key: string; value: string }> = {};
+function readLegacyPluginCredentials(): Record<string, { keys: string[]; value: string }> {
+  const found: Record<string, { keys: string[]; value: string }> = {};
+  // First collect browser/mobile-prefixed plugin credentials so mobile upgrades
+  // from localStorage to the native secure store preserve every plugin secret.
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (!key || !key.startsWith(PLUGIN_CREDENTIAL_BROWSER_KEY_PREFIX)) continue;
+      const suffix = key.slice(PLUGIN_CREDENTIAL_BROWSER_KEY_PREFIX.length);
+      const account = `plugin.${suffix}`;
+      if (!isStorableCredentialAccount(account)) continue;
+      const value = window.localStorage.getItem(key)?.trim();
+      if (value) found[account] = { keys: [key], value };
+    }
+  } catch {
+    // Unreadable: skip browser-prefix scan.
+  }
+  // Pre-#2729 built-in plugin keys take precedence when both exist; retain any
+  // superseded browser-prefix keys ahead of the selected key so cleanup removes
+  // superseded keys first and never lets an older key overwrite the winner.
   for (const [account, key] of Object.entries(LEGACY_PLUGIN_CREDENTIAL_KEYS)) {
     try {
       const value = window.localStorage.getItem(key)?.trim();
-      if (value) found[account] = { key, value };
+      if (value) {
+        const priorKeys = found[account]?.keys.filter((candidate) => candidate !== key) ?? [];
+        found[account] = { keys: [...priorKeys, key], value };
+      }
     } catch {
       // Unreadable: nothing to migrate for this entry.
     }
@@ -67,8 +89,80 @@ let values: Record<string, string> = {};
 let persisted: Record<string, string> = {};
 /** Desktop: false until hydration succeeds; edits then stay in memory. */
 let writable = false;
-/** Web: values whose localStorage write failed, kept for this session. */
+/** Web: values whose localStorage write failed or session-only values kept for this session. */
 const sessionOverrides = new Map<string, string>();
+/**
+ * Web: per-tab mirror of browser-persisted plugin credentials so a sibling tab
+ * preserves active values when another tab switches to session-only mode and
+ * purges shared `localStorage` before this tab handles the `storage` event.
+ */
+const browserMirror = new Map<string, string>();
+/** Web: accounts explicitly edited in this tab while session-only mode was active. */
+const sessionWrittenAccounts = new Set<string>();
+let pluginStorageListenerAttached = false;
+
+const LEGACY_ACCOUNT_BY_KEY: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(LEGACY_PLUGIN_CREDENTIAL_KEYS).map(([account, key]) => [key, account]),
+);
+
+function attachBrowserPluginStorageListener(): void {
+  if (
+    pluginStorageListenerAttached ||
+    typeof window === "undefined" ||
+    typeof window.addEventListener !== "function"
+  ) {
+    return;
+  }
+  pluginStorageListenerAttached = true;
+  window.addEventListener("storage", (event: StorageEvent) => {
+    // Once shared mode is session-only, ignore deletions caused by the
+    // initiating tab's purge so this tab's mirror survives the handoff.
+    if (credentialStorageLocation() !== "browser") return;
+    if (event.key === null) {
+      browserMirror.clear();
+      for (const [account, { value }] of Object.entries(readLegacyPluginCredentials())) {
+        browserMirror.set(account, value);
+      }
+      return;
+    }
+    let account: string | null = null;
+    if (event.key.startsWith(PLUGIN_CREDENTIAL_BROWSER_KEY_PREFIX)) {
+      const suffix = event.key.slice(PLUGIN_CREDENTIAL_BROWSER_KEY_PREFIX.length);
+      account = `plugin.${suffix}`;
+    } else if (LEGACY_ACCOUNT_BY_KEY[event.key]) {
+      account = LEGACY_ACCOUNT_BY_KEY[event.key];
+    }
+    if (!account || !isStorableCredentialAccount(account)) return;
+    try {
+      const value = window.localStorage.getItem(event.key)?.trim() ?? "";
+      if (value) browserMirror.set(account, value);
+      else browserMirror.delete(account);
+    } catch {
+      // Keep existing mirror if localStorage is temporarily unreadable.
+    }
+  });
+}
+
+/**
+ * Populates this tab's in-memory browser mirror at startup in persistent
+ * browser mode so a later cross-tab switch to session-only preserves active
+ * plugin credentials even after the initiating tab purges localStorage.
+ */
+export function hydrateBrowserPluginCredentials(): void {
+  if (typeof window === "undefined" || credentialStorageLocation() !== "browser") return;
+  browserMirror.clear();
+  for (const [account, { value }] of Object.entries(readLegacyPluginCredentials())) {
+    browserMirror.set(account, value);
+  }
+  attachBrowserPluginStorageListener();
+}
+
+/** Incremented whenever a plugin credential changes so reactive consumers re-read. */
+export const usePluginCredentialRevision = create<{ revision: number }>(() => ({ revision: 0 }));
+
+function bumpPluginCredentialRevision(): void {
+  usePluginCredentialRevision.setState((state) => ({ revision: state.revision + 1 }));
+}
 
 /**
  * Reads the desktop account index. Throws on unreadable storage or a malformed
@@ -128,9 +222,11 @@ export async function hydratePluginCredentials(
         JSON.stringify(nextIndex),
       );
     }
-    for (const [account, { key, value }] of Object.entries(legacy)) {
+    for (const [account, { keys, value }] of Object.entries(legacy)) {
       if (stored[account] !== value) await writeSecureCredential(account, value);
-      window.localStorage.removeItem(key);
+      for (const key of keys) {
+        window.localStorage.removeItem(key);
+      }
     }
   } catch (error) {
     reportCredentialStorageError(error);
@@ -139,6 +235,7 @@ export async function hydratePluginCredentials(
   }
   persisted = { ...values };
   writable = true;
+  bumpPluginCredentialRevision();
 }
 
 /**
@@ -178,6 +275,7 @@ function getDesktop(account: string): string {
 function setDesktop(account: string, value: string): boolean {
   if (value === "") delete values[account];
   else values[account] = value;
+  bumpPluginCredentialRevision();
   if (!writable || !isStorableCredentialAccount(account)) return false;
   if (value) {
     try {
@@ -216,7 +314,10 @@ function getBrowser(account: string, key: string): string {
   const override = sessionOverrides.get(account);
   if (override !== undefined) return override;
   try {
-    return window.localStorage.getItem(key) ?? migrateLegacyBrowserCredential(account, key);
+    const value = window.localStorage.getItem(key) ?? migrateLegacyBrowserCredential(account, key);
+    if (value) browserMirror.set(account, value);
+    else browserMirror.delete(account);
+    return value;
   } catch {
     return "";
   }
@@ -243,6 +344,9 @@ function setBrowser(account: string, key: string, value: string): boolean {
     else window.localStorage.removeItem(key);
   } catch {
     sessionOverrides.set(account, value);
+    if (value) browserMirror.set(account, value);
+    else browserMirror.delete(account);
+    bumpPluginCredentialRevision();
     return false;
   }
   // A cleared or replaced token must not resurface from its pre-#2729 key.
@@ -254,11 +358,153 @@ function setBrowser(account: string, key: string, value: string): boolean {
       // Cleanup failed: without the override a later read would migrate the
       // legacy value back over a cleared or replaced token.
       sessionOverrides.set(account, value);
+      if (value) browserMirror.set(account, value);
+      else browserMirror.delete(account);
+      bumpPluginCredentialRevision();
       return false;
     }
   }
   sessionOverrides.delete(account);
+  if (value) browserMirror.set(account, value);
+  else browserMirror.delete(account);
+  bumpPluginCredentialRevision();
   return true;
+}
+
+function getSession(account: string): string {
+  const override = sessionOverrides.get(account);
+  if (override !== undefined) return override;
+  return browserMirror.get(account) ?? "";
+}
+
+function setSession(account: string, value: string): boolean {
+  sessionWrittenAccounts.add(account);
+  if (value) {
+    sessionOverrides.set(account, value);
+    browserMirror.set(account, value);
+  } else {
+    sessionOverrides.delete(account);
+    browserMirror.delete(account);
+  }
+  bumpPluginCredentialRevision();
+  return false;
+}
+
+/**
+ * Copies any browser-persisted plugin credentials (and this tab's pre-purge
+ * mirror) into memory when entering session-only mode so active plugins keep
+ * working in both the initiating tab and sibling tabs.
+ */
+export function snapshotBrowserPluginCredentialsToMemory(): void {
+  if (typeof window === "undefined" || credentialStorageLocation() === "keychain") return;
+  let changed = false;
+  // Prefer current browser storage over any older mirror copy for accounts not
+  // explicitly edited in this session, then fall back to the mirror when
+  // another tab already purged shared storage.
+  const stored = readLegacyPluginCredentials();
+  for (const [account, { value }] of Object.entries(stored)) {
+    if (!sessionWrittenAccounts.has(account) && sessionOverrides.get(account) !== value) {
+      sessionOverrides.set(account, value);
+      browserMirror.set(account, value);
+      changed = true;
+    }
+  }
+  for (const [account, value] of browserMirror) {
+    if (
+      !Object.prototype.hasOwnProperty.call(stored, account) &&
+      !sessionOverrides.has(account) &&
+      !sessionWrittenAccounts.has(account)
+    ) {
+      sessionOverrides.set(account, value);
+      changed = true;
+    }
+  }
+  if (changed) bumpPluginCredentialRevision();
+}
+
+/**
+ * Removes every browser-persisted plugin credential (current prefix and
+ * pre-#2729 legacy keys) from localStorage. Returns false if reading or
+ * removing any entry failed.
+ */
+export function purgeBrowserPluginCredentialsFromStorage(): boolean {
+  if (typeof window === "undefined") return true;
+  const keys = new Set<string>(Object.values(LEGACY_PLUGIN_CREDENTIAL_KEYS));
+  let scanSucceeded = true;
+  try {
+    const storage = window.localStorage;
+    if (typeof storage.length === "number" && typeof storage.key === "function") {
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (key && key.startsWith(PLUGIN_CREDENTIAL_BROWSER_KEY_PREFIX)) {
+          keys.add(key);
+        }
+      }
+    }
+  } catch {
+    scanSucceeded = false;
+  }
+  let allRemoved = scanSucceeded;
+  for (const key of keys) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      allRemoved = false;
+    }
+  }
+  return allRemoved;
+}
+
+/**
+ * Persists current in-memory plugin credentials to localStorage when switching
+ * from session-only mode back to persistent browser storage. When
+ * `onlyExplicitSessionWrites` is true (sibling-tab adoption), only accounts
+ * explicitly edited in this tab during session mode are written so deletions
+ * made in another tab are not resurrected.
+ */
+export function flushSessionPluginCredentialsToBrowserStorage(options?: {
+  onlyExplicitSessionWrites?: boolean;
+}): boolean {
+  if (typeof window === "undefined" || credentialStorageLocation() !== "browser") return true;
+  const onlyExplicit = options?.onlyExplicitSessionWrites === true;
+  const accountsToProcess = onlyExplicit
+    ? [...sessionWrittenAccounts]
+    : [...new Set([...sessionOverrides.keys(), ...sessionWrittenAccounts])];
+  let allPersisted = true;
+  for (const account of accountsToProcess) {
+    if (!account.startsWith("plugin.")) {
+      sessionWrittenAccounts.delete(account);
+      continue;
+    }
+    const key = `${PLUGIN_CREDENTIAL_BROWSER_KEY_PREFIX}${account.slice("plugin.".length)}`;
+    const value = sessionOverrides.get(account) ?? "";
+    const ok = setBrowser(account, key, value);
+    if (ok) {
+      sessionWrittenAccounts.delete(account);
+    } else {
+      allPersisted = false;
+    }
+  }
+  if (onlyExplicit) {
+    // Drop non-failed mirror copies copied into sessionOverrides so reads go
+    // back to shared localStorage.
+    for (const account of [...sessionOverrides.keys()]) {
+      if (!sessionWrittenAccounts.has(account)) sessionOverrides.delete(account);
+    }
+  }
+  hydrateBrowserPluginCredentials();
+  bumpPluginCredentialRevision();
+  return allPersisted;
+}
+
+/** Clears all in-memory browser plugin credentials when a session-only page ends. */
+export function clearSessionPluginCredentials(): void {
+  const hadAny =
+    sessionOverrides.size > 0 || browserMirror.size > 0 || sessionWrittenAccounts.size > 0;
+  sessionOverrides.clear();
+  browserMirror.clear();
+  sessionWrittenAccounts.clear();
+  if (hadAny) bumpPluginCredentialRevision();
 }
 
 /**
@@ -273,16 +519,18 @@ export const pluginCredentialHost: {
 } = {
   get: (name, ownerPluginId) => {
     const account = validate(name, ownerPluginId);
-    return credentialStorageLocation() === "keychain"
-      ? getDesktop(account)
-      : getBrowser(account, browserKey(ownerPluginId as string, name));
+    const location = credentialStorageLocation();
+    if (location === "keychain") return getDesktop(account);
+    if (location === "session") return getSession(account);
+    return getBrowser(account, browserKey(ownerPluginId as string, name));
   },
   set: (name, value, ownerPluginId) => {
     const account = validate(name, ownerPluginId);
     if (typeof value !== "string") throw new TypeError("Credential values must be strings.");
-    return credentialStorageLocation() === "keychain"
-      ? setDesktop(account, value)
-      : setBrowser(account, browserKey(ownerPluginId as string, name), value);
+    const location = credentialStorageLocation();
+    if (location === "keychain") return setDesktop(account, value);
+    if (location === "session") return setSession(account, value);
+    return setBrowser(account, browserKey(ownerPluginId as string, name), value);
   },
   location: (): GeoLibreCredentialLocation => credentialStorageLocation(),
 };

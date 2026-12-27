@@ -1,9 +1,10 @@
 import type { FeatureCollection, Geometry } from "geojson";
 import {
   antimeridianAwareBbox,
+  antimeridianAwareGeoArrowBbox,
   type GeoLibreLayer,
   isGeoArrowBatch,
-  computeGeoArrowBBox,
+  resolveLayerGeoArrow,
   type GeoArrowBatch,
 } from "@geolibre/core";
 
@@ -15,6 +16,8 @@ export interface GeometryProfile {
   hasPolygon: boolean;
 }
 
+const geometryProfileCache = new WeakMap<FeatureCollection | GeoArrowBatch, GeometryProfile>();
+
 export function detectGeometryProfile(
   data: FeatureCollection | GeoArrowBatch | undefined,
 ): GeometryProfile {
@@ -25,17 +28,26 @@ export function detectGeometryProfile(
   };
   if (!data) return profile;
 
+  const cached = geometryProfileCache.get(data);
+  if (cached) return { ...cached };
+
   if (isGeoArrowBatch(data)) {
     const t = data.geometryType;
     if (t === "Point" || t === "MultiPoint") profile.hasPoint = true;
     if (t === "LineString" || t === "MultiLineString") profile.hasLine = true;
     if (t === "Polygon" || t === "MultiPolygon") profile.hasPolygon = true;
+    geometryProfileCache.set(data, { ...profile });
     return profile;
   }
 
   for (const feature of data.features ?? []) {
-    if (feature.geometry) addGeometryToProfile(profile, feature.geometry);
+    const geometry = feature.geometry;
+    if (geometry) {
+      addGeometryToProfile(profile, geometry);
+      if (profile.hasPoint && profile.hasLine && profile.hasPolygon) break;
+    }
   }
+  geometryProfileCache.set(data, { ...profile });
   return profile;
 }
 
@@ -73,10 +85,6 @@ export function getLayerBounds(layer: GeoLibreLayer): [number, number, number, n
     const stored = storedLayerBounds(layer);
     if (stored) return stored;
   }
-  if (layer.geoarrow) {
-    const box = computeGeoArrowBBox(layer.geoarrow);
-    if (box) return box;
-  }
   if (layer.geojson?.features?.length) {
     // A collection whose features all carry a null geometry (e.g. a delimited
     // text file imported as an attribute table, or a non-spatial SQL result)
@@ -92,6 +100,11 @@ export function getLayerBounds(layer: GeoLibreLayer): [number, number, number, n
     // (GeoLibre#3469). A consumer that needs RFC 7946 longitudes converts with
     // `toRfc7946Bbox`.
     const box = antimeridianAwareBbox(layer.geojson);
+    if (box) return box;
+  }
+  const geoarrow = resolveLayerGeoArrow(layer);
+  if (geoarrow) {
+    const box = antimeridianAwareGeoArrowBbox(geoarrow);
     if (box) return box;
   }
   return storedLayerBounds(layer);

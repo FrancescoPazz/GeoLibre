@@ -14,22 +14,27 @@ import { useTranslation } from "react-i18next";
 import {
   BLANK_BASEMAP,
   DEFAULT_BASEMAP,
+  getLayerFeatureCount,
   getPlanetaryBasemapById,
   getPlanetaryBasemapByStyleUrl,
   PLANET_SWITCHER_OPTIONS,
+  normalizeArcgisWkid,
   useAppStore,
   layerGroupDepth,
   layerGroupMoveability,
   layerGroupSortability,
   layerPanelGroupHeaders,
+  topMostSelectedGroupIds,
+  visibleLayerGroupOrder,
+  withoutHistory,
 } from "@geolibre/core";
 import type { EllipsoidId, GeoLibreLayer, LayerGroup } from "@geolibre/core";
+import { BASEMAP_CONTROL_PLUGIN_ID } from "@geolibre/plugins/plugin-ids";
 import {
-  BASEMAP_CONTROL_PLUGIN_ID,
   getTemporalLayersVersion,
   subscribeTemporalLayers,
-} from "@geolibre/plugins";
-import { rendererCapabilities, type MapEngine } from "@geolibre/map";
+} from "@geolibre/plugins/temporal-layers";
+import { arcgisSceneMode, rendererCapabilities, type MapEngine } from "@geolibre/map";
 import { getIsMobileViewport } from "../../hooks/useIsMobileViewport";
 import { useSideSheet } from "../../hooks/useSideSheet";
 import type { ThemeMode } from "../../hooks/useThemeMode";
@@ -37,21 +42,37 @@ import { usePluginRegistry } from "../../hooks/usePlugins";
 import { useDesktopSettingsStore } from "../../hooks/useDesktopSettings";
 import { useLayoutOptions } from "../../hooks/useLayoutOptions";
 import { entryMenuOffered } from "../../lib/deployment-gates";
+import { isLayerEffectivelyVisible } from "../../lib/layer-refresh";
 import { isMobile } from "../../lib/is-mobile";
 import { masHidesDataSource } from "../../lib/mas-build";
+import { shouldSuppressNativeContextMenu } from "../../lib/webview-context-guard";
 import {
   activeInterfaceProfile,
   isDataSourceVisible,
   isMenuVisible,
   isPluginVisible,
 } from "../../lib/ui-profile";
-import { Button, ScrollArea, Separator } from "@geolibre/ui";
-import { Layers, PanelLeftOpen } from "lucide-react";
-import { PasteStyleDialog } from "./PasteStyleDialog";
+import {
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  ScrollArea,
+  Separator,
+} from "@geolibre/ui";
+import { Folder, FolderMinus, Layers, PanelLeftOpen, X } from "lucide-react";
 import { participantCanEditLayer } from "../../lib/collab-protocol";
 import type { CollaborationApi } from "../../hooks/useCollaboration";
-import { BasemapPickerDialog } from "./BasemapPickerDialog";
+import {
+  BasemapPickerDialog,
+  LazyDialogMount,
+  PasteStyleDialog,
+  WarehousePushdownDialog,
+} from "../layout/toolbar/LazyDialogs";
 import { LayerPanelPlaceSearch } from "./LayerPanelPlaceSearch";
+import { AppControlsPanel } from "./AppControlsPanel";
 import { useMapCapabilities } from "../../hooks/useMapCapabilities";
 import {
   ADD_DATA_DIALOG_SOURCES,
@@ -77,7 +98,20 @@ import type { LayerRefresh } from "./layer-panel/useLayerRefresh";
 import { useLayerRename } from "./layer-panel/useLayerRename";
 import { useLayerSelection } from "./layer-panel/useLayerSelection";
 import { useTimeSliderBinding } from "./layer-panel/useTimeSliderBinding";
+import type { WarehouseDialogSection } from "./layer-panel/WarehousePushdownDialog";
 import { setLayersPanelCollapsed } from "../../lib/layer-panel-collapse";
+import { notify } from "../../lib/notify";
+import {
+  applyWarehouseRefreshCompletion,
+  approveWarehouseAutoRefresh,
+  beginWarehouseLayerRequest,
+  executeManualWarehouseRefresh,
+  getInflightWarehouseLayerIds,
+  getWarehouseSessionStateVersion,
+  parseWarehouseMetadata,
+  subscribeWarehouseSessionState,
+  warehouseAutoRefreshFingerprint,
+} from "../../lib/warehouse-client";
 
 interface LayerPanelProps {
   themeMode: ThemeMode;
@@ -208,6 +242,14 @@ export function LayerPanel({
   // rather than only reported by the map's error banner once it is visible.
   // eslint-disable-next-line local/no-renderer-kind-checks -- selects the engine's layer support table
   const mapboxPrimary = useAppStore((s) => s.primaryRenderer === "mapbox");
+  const arcgisScene = useAppStore(
+    (s) =>
+      arcgisSceneMode(
+        s.preferences.map.projection,
+        s.preferences.map.terrainEnabled,
+        normalizeArcgisWkid(s.preferences.map.arcgisWkid) !== undefined,
+      ) !== "2d",
+  );
   // Same for the ArcGIS view's support table.
   // eslint-disable-next-line local/no-renderer-kind-checks -- selects the engine's layer support table
   const arcgisPrimary = useAppStore((s) => s.primaryRenderer === "arcgis");
@@ -216,11 +258,12 @@ export function LayerPanel({
   const capabilities = useMapCapabilities(mapControllerRef);
   const setLayerGroupVisibility = useAppStore((s) => s.setLayerGroupVisibility);
   const selectedLayerId = useAppStore((s) => s.selectedLayerId);
+  const layerSelectionVersion = useAppStore((s) => s.layerSelectionVersion);
   const selectLayer = useAppStore((s) => s.selectLayer);
   const selectedFeatureCount = useAppStore((s) => s.selectedFeatureIds.length);
   // Select by Location needs a second layer to compare against (see EditMenu).
   const hasTwoSelectableLayers = useAppStore(
-    (s) => s.layers.filter((layer) => (layer.geojson?.features?.length ?? 0) > 0).length >= 2,
+    (s) => s.layers.filter((layer) => getLayerFeatureCount(layer) > 0).length >= 2,
   );
   const identifyLayerId = useAppStore((s) => s.identifyLayerId);
   const basemapVisible = useAppStore((s) => s.basemapVisible);
@@ -294,6 +337,19 @@ export function LayerPanel({
   // The layer a pasted style is destined for, or null when the box is closed. Keyed by id
   // rather than a boolean so text pasted for one layer can never land on another.
   const [pasteStyleLayerId, setPasteStyleLayerId] = useState<string | null>(null);
+  const [warehouseDialog, setWarehouseDialog] = useState<{
+    layerId: string;
+    section: WarehouseDialogSection;
+  } | null>(null);
+  // Subscribe to session-local warehouse token, approval, and in-flight refresh
+  // updates so rows, menus, badges, and spinner state stay synchronized across
+  // both manual and automatic refreshes.
+  useSyncExternalStore(
+    subscribeWarehouseSessionState,
+    getWarehouseSessionStateVersion,
+    getWarehouseSessionStateVersion,
+  );
+  const warehouseRefreshingIds = getInflightWarehouseLayerIds();
   // A layer becomes temporal when its renderer finishes resolving a time axis
   // (a Zarr cube loads its `time` coordinate asynchronously), which happens
   // outside the store, so the menu subscribes to the adapter registry to offer
@@ -344,7 +400,19 @@ export function LayerPanel({
     }
   }, [autoCollapse, internalCollapsed, isControlled]);
   const visibleLayers = useMemo(() => [...layers].reverse(), [layers]);
-  const selection = useLayerSelection({ layers, visibleLayers, selectedLayerId, selectLayer });
+  const visibleGroups = useMemo(
+    () => visibleLayerGroupOrder(layers, layerGroups),
+    [layers, layerGroups],
+  );
+  const moveLayerGroupsToGroup = useAppStore((s) => s.moveLayerGroupsToGroup);
+  const selection = useLayerSelection({
+    layers,
+    visibleLayers,
+    visibleGroups,
+    selectedLayerId,
+    layerSelectionVersion,
+    selectLayer,
+  });
   // Delete opens the removal prompt for the selected layer. Bound to the
   // expanded panel (not the document) so the key only acts while focus is in
   // the layer list, never on the map, the attribute table or other panels.
@@ -357,7 +425,8 @@ export function LayerPanel({
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
-      event.shiftKey
+      event.shiftKey ||
+      selection.selectedGroupIds.size > 0
     ) {
       return;
     }
@@ -370,6 +439,7 @@ export function LayerPanel({
     ) {
       return;
     }
+    if (!selectedLayerId || !selection.selectedLayerIds.has(selectedLayerId)) return;
     const layer = layers.find((candidate) => candidate.id === selectedLayerId);
     if (!layer || !canEditLayer(layer.id)) return;
     event.preventDefault();
@@ -422,19 +492,21 @@ export function LayerPanel({
     },
     [groupById],
   );
-  const groupMoveTargets = useCallback(
-    (group: LayerGroup) =>
-      layerGroups.filter((candidate) => {
-        if (candidate.id === group.id) return false;
+  const groupsMoveTargets = useCallback(
+    (movingIds: readonly string[]) => {
+      const movingSet = new Set(movingIds);
+      return layerGroups.filter((candidate) => {
+        if (movingSet.has(candidate.id)) return false;
         let parentId: string | undefined = candidate.parentId;
         const visited = new Set<string>();
         while (parentId && !visited.has(parentId)) {
-          if (parentId === group.id) return false;
+          if (movingSet.has(parentId)) return false;
           visited.add(parentId);
           parentId = groupById.get(parentId)?.parentId;
         }
         return true;
-      }),
+      });
+    },
     [groupById, layerGroups],
   );
   // Every group header — the group a row belongs to, the organizers above it
@@ -487,21 +559,146 @@ export function LayerPanel({
     if (basemap) applyPlanetaryBasemap(basemap);
   };
 
+  const selectedGroupIdsList = useMemo(
+    () =>
+      visibleGroups
+        .filter((group) => selection.selectedGroupIds.has(group.id))
+        .map((group) => group.id),
+    [visibleGroups, selection.selectedGroupIds],
+  );
+  const effectiveSelectedMoveRoots = useMemo(
+    () => topMostSelectedGroupIds(selectedGroupIdsList, layerGroups),
+    [selectedGroupIdsList, layerGroups],
+  );
+  const selectedGroupsMoveTargets = useMemo(
+    () => (selectedGroupIdsList.length > 1 ? groupsMoveTargets(selectedGroupIdsList) : []),
+    [selectedGroupIdsList, groupsMoveTargets],
+  );
+  const singleGroupMoveTargets = useMemo(() => {
+    const map = new Map<string, LayerGroup[]>();
+    for (const group of layerGroups) {
+      map.set(group.id, groupsMoveTargets([group.id]));
+    }
+    return map;
+  }, [layerGroups, groupsMoveTargets]);
+  const anySelectedGroupHasParent = useMemo(
+    () => effectiveSelectedMoveRoots.some((id) => Boolean(groupById.get(id)?.parentId)),
+    [effectiveSelectedMoveRoots, groupById],
+  );
+
   const renderGroupHeader = (group: LayerGroup) => {
     if (hasCollapsedAncestor(group)) return null;
+    const isSelected = selection.selectedGroupIds.has(group.id);
+    const useMultiSelection = isSelected && selectedGroupIdsList.length > 1;
+    const movingIds = useMultiSelection ? selectedGroupIdsList : [group.id];
+    const effectiveMovingRoots = useMultiSelection ? effectiveSelectedMoveRoots : [group.id];
+    const anyMovedHasParent = useMultiSelection
+      ? anySelectedGroupHasParent
+      : Boolean(group.parentId);
+    const headerMoveTargets = useMultiSelection
+      ? selectedGroupsMoveTargets
+      : (singleGroupMoveTargets.get(group.id) ?? []);
     return (
       <LayerGroupHeader
         group={group}
         depth={groupDepth(group)}
+        selected={isSelected}
+        moveGroupIds={movingIds}
+        anyMovedGroupHasParent={anyMovedHasParent}
+        allMovedGroupsHaveParent={(targetId) =>
+          effectiveMovingRoots.every((id) => groupById.get(id)?.parentId === targetId)
+        }
+        onSelect={selection.handleGroupSelection}
+        onGroupsMoved={selection.clearGroupSelection}
         isDropTarget={drag.dropTargetGroupId === group.id}
         moveability={groupMoveability.get(group.id)}
         sortability={groupSortability.get(group.id)}
-        moveTargets={groupMoveTargets(group)}
+        moveTargets={headerMoveTargets}
         addDataGroupSources={addDataGroupSources}
         rename={rename}
       />
     );
   };
+
+  const handleRefreshWarehouseLayer = useCallback(
+    async (layer: GeoLibreLayer) => {
+      const meta = parseWarehouseMetadata(layer.metadata);
+      if (!meta) return;
+      const engine = mapControllerRef.current;
+      const bounds = engine?.getViewBounds() ?? null;
+      if (!bounds) {
+        notify.warning(t("addData.warehouse.errorNoMapBounds"), {
+          dedupeKey: `warehouse-refresh:${layer.id}`,
+        });
+        return;
+      }
+      const storeBefore = useAppStore.getState();
+      const zoom = engine?.readView().zoom ?? storeBefore.mapView.zoom;
+      const requestProjectGen = storeBefore.projectGeneration;
+      const requestQueryFingerprint = warehouseAutoRefreshFingerprint(meta);
+      const { controller, isTimedOut, release } = beginWarehouseLayerRequest(layer.id);
+      try {
+        const outcome = await executeManualWarehouseRefresh({
+          layerId: layer.id,
+          metadata: meta,
+          bounds,
+          zoom,
+          signal: controller.signal,
+        });
+        const failure = applyWarehouseRefreshCompletion({
+          layerId: layer.id,
+          controller,
+          requestProjectGen,
+          requestQueryFingerprint,
+          completion: outcome.ok
+            ? { ok: true, result: outcome.result, syncedAt: outcome.nextMetadata.lastSyncedAt }
+            : {
+                ok: false,
+                error: isTimedOut()
+                  ? t("addData.warehouse.errorTimeout")
+                  : outcome.errorCode === "invalid_endpoint"
+                    ? t("addData.warehouse.errorEndpoint")
+                    : outcome.error,
+              },
+          getStoreState: useAppStore.getState,
+          runWithoutHistory: withoutHistory,
+        });
+        if (failure) {
+          notify.warning(t("addData.warehouse.refreshFailed", { name: failure.layerName }), {
+            description: failure.errorMessage,
+            dedupeKey: `warehouse-refresh:${layer.id}`,
+          });
+        }
+      } finally {
+        release();
+      }
+    },
+    [mapControllerRef, t],
+  );
+
+  const handleApproveWarehouseAutoRefresh = useCallback((layer: GeoLibreLayer) => {
+    const meta = parseWarehouseMetadata(layer.metadata);
+    if (!meta) return;
+    // Approving transitions the session store; useWarehousePushdown observes
+    // the newly-approved visible layer and triggers a single shared-ownership
+    // viewport sync automatically (avoiding duplicate manual + auto queries).
+    approveWarehouseAutoRefresh(layer.id, meta);
+  }, []);
+
+  const handleOpenWarehouseDialog = useCallback(
+    (layerId: string, section: WarehouseDialogSection = "inspect") => {
+      setWarehouseDialog({ layerId, section });
+    },
+    [],
+  );
+
+  const warehouseDialogLayer = useMemo(
+    () =>
+      warehouseDialog
+        ? (layers.find((candidate) => candidate.id === warehouseDialog.layerId) ?? null)
+        : null,
+    [layers, warehouseDialog],
+  );
 
   // What every row's actions menu shares; the per-row flags are derived in the row.
   const menu: LayerActionsMenuShared = {
@@ -528,6 +725,10 @@ export function LayerPanel({
     onOpenRasterStylePanel,
     onOpenStylePanel,
     onOpenRasterSubset,
+    warehouseRefreshingIds,
+    onRefreshWarehouseLayer: handleRefreshWarehouseLayer,
+    onApproveWarehouseAutoRefresh: handleApproveWarehouseAutoRefresh,
+    onOpenWarehouseDialog: handleOpenWarehouseDialog,
   };
 
   if (isCollapsed) {
@@ -572,6 +773,14 @@ export function LayerPanel({
     <aside
       aria-label={t("sharedRail.layers")}
       onKeyDown={handlePanelKeyDown}
+      onContextMenu={(e) => {
+        if (e.defaultPrevented) return;
+        // Intentional on both desktop and web: keeps Layers panel right-click
+        // behavior consistent and avoids exposing the browser's Reload menu.
+        if (shouldSuppressNativeContextMenu(e.target, window.getSelection())) {
+          e.preventDefault();
+        }
+      }}
       className="relative grid max-h-[min(24rem,42vh)] supports-[max-height:1dvh]:max-h-[min(24rem,42dvh)] w-full shrink-0 grid-rows-[auto_minmax(0,1fr)] border-b bg-card max-md:absolute max-md:inset-x-0 max-md:top-0 max-md:z-30 max-md:shadow-xl md:max-h-none md:w-[var(--layer-panel-width)] md:border-b-0 md:border-e"
     >
       <div
@@ -596,6 +805,70 @@ export function LayerPanel({
           onCollapse={() => setIsCollapsed(true)}
         />
         <LayerHoverControls className="border-b px-3 py-1.5" />
+        {selectedGroupIdsList.length > 1 && (
+          <div
+            data-testid="multi-group-selection-bar"
+            className="flex items-center justify-between gap-2 border-b bg-primary/5 px-3 py-1.5 text-xs"
+          >
+            <span className="truncate font-medium">
+              {t("layers.selectedGroupsCount", { count: selectedGroupIdsList.length })}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              {(selectedGroupsMoveTargets.length > 0 || anySelectedGroupHasParent) && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button variant="outline" size="sm" className="h-6 px-2 text-xs">
+                      <Folder className="me-1 h-3 w-3" />
+                      {t("layers.moveToGroup")}
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    {selectedGroupsMoveTargets.map((target) => (
+                      <DropdownMenuItem
+                        key={target.id}
+                        disabled={effectiveSelectedMoveRoots.every(
+                          (id) => groupById.get(id)?.parentId === target.id,
+                        )}
+                        onSelect={() => {
+                          moveLayerGroupsToGroup(selectedGroupIdsList, target.id);
+                          selection.clearGroupSelection();
+                        }}
+                      >
+                        {target.name}
+                      </DropdownMenuItem>
+                    ))}
+                    {selectedGroupsMoveTargets.length > 0 && anySelectedGroupHasParent && (
+                      <DropdownMenuSeparator />
+                    )}
+                    {anySelectedGroupHasParent && (
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          moveLayerGroupsToGroup(selectedGroupIdsList, null);
+                          selection.clearGroupSelection();
+                        }}
+                      >
+                        <FolderMinus className="me-2 h-3.5 w-3.5" />
+                        {t("layers.removeSelectedGroupsFromGroup", {
+                          count: selectedGroupIdsList.length,
+                        })}
+                      </DropdownMenuItem>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-6 w-6"
+                title={t("layers.clearGroupSelection")}
+                aria-label={t("layers.clearGroupSelection")}
+                onClick={selection.clearGroupSelection}
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
       <ScrollArea
         className="min-h-0 [&_[data-radix-scroll-area-viewport]]:touch-pan-y [&_[data-radix-scroll-area-viewport]]:overscroll-contain [&_[data-radix-scroll-area-viewport]>div]:block! [&_[data-radix-scroll-area-viewport]>div]:w-full! [&_[data-radix-scroll-area-viewport]>div]:min-w-0!"
@@ -644,12 +917,14 @@ export function LayerPanel({
                     onPointerUp={drag.handlePointerUp}
                     onPointerCancel={drag.resetDragState}
                     onSelect={selection.handleLayerSelection}
+                    onSelectOnly={selection.selectOnlyLayer}
                     editing={rename.editingLayerId === layer.id}
                     editingName={rename.editingName}
                     setEditingName={rename.setEditingName}
                     commitRename={rename.commitRename}
                     cancelRename={rename.cancelRename}
                     transientRefreshStatus={refresh.refreshStatuses[layer.id]}
+                    lastReloadRequestedAt={refresh.tileReloadRequestedAt[layer.id]}
                     identifyLayerId={identifyLayerId}
                     geometryEditLayerId={geometryEditLayerId}
                     onToggleGeometryEdit={onToggleGeometryEdit}
@@ -657,6 +932,7 @@ export function LayerPanel({
                     cesiumPrimary={cesiumPrimary}
                     mapboxPrimary={mapboxPrimary}
                     arcgisPrimary={arcgisPrimary}
+                    arcgisScene={arcgisScene}
                     deckOverlay={capabilities.deckOverlay}
                     canEditLayer={canEditLayer}
                     onOpenMetadata={metadata.openMetadata}
@@ -681,9 +957,16 @@ export function LayerPanel({
           />
         </div>
       </ScrollArea>
+      <AppControlsPanel
+        mapControllerRef={mapControllerRef}
+        editable
+        className="max-h-[min(22rem,42vh)] overflow-y-auto"
+      />
       <Separator />
       <LayerPanelPlaceSearch mapControllerRef={mapControllerRef} />
-      <BasemapPickerDialog open={basemapPickerOpen} onOpenChange={setBasemapPickerOpen} />
+      <LazyDialogMount open={basemapPickerOpen}>
+        <BasemapPickerDialog open={basemapPickerOpen} onOpenChange={setBasemapPickerOpen} />
+      </LazyDialogMount>
       <BackgroundAppearanceDialog
         open={backgroundAppearanceOpen}
         onOpenChange={setBackgroundAppearanceOpen}
@@ -694,29 +977,60 @@ export function LayerPanel({
         settings={refreshSettings}
         setRefreshInterval={refresh.setRefreshInterval}
         setRefreshFailurePolicy={refresh.setRefreshFailurePolicy}
+        refreshStatus={
+          refreshSettings.refreshSettingsLayer
+            ? refresh.refreshStatuses[refreshSettings.refreshSettingsLayer.id]
+            : undefined
+        }
+        lastReloadRequestedAt={
+          refreshSettings.refreshSettingsLayer
+            ? refresh.tileReloadRequestedAt[refreshSettings.refreshSettingsLayer.id]
+            : undefined
+        }
+        isLayerHidden={
+          refreshSettings.refreshSettingsLayer
+            ? !isLayerEffectivelyVisible(refreshSettings.refreshSettingsLayer, groupById)
+            : false
+        }
+        onRefreshNow={refresh.handleRefreshLayer}
       />
+      <LazyDialogMount open={warehouseDialogLayer !== null}>
+        <WarehousePushdownDialog
+          open={warehouseDialogLayer !== null}
+          layer={warehouseDialogLayer}
+          initialSection={warehouseDialog?.section}
+          refreshing={
+            warehouseDialogLayer !== null && warehouseRefreshingIds.has(warehouseDialogLayer.id)
+          }
+          onClose={() => setWarehouseDialog(null)}
+          onRefresh={handleRefreshWarehouseLayer}
+          onApproveAutoRefresh={handleApproveWarehouseAutoRefresh}
+        />
+      </LazyDialogMount>
       <LayerMetadataDialog
         metadata={metadata}
         getMap={() => mapControllerRef.current?.getMap() ?? undefined}
       />
       <RemoveLayerDialog layer={layerPendingRemoval} onClose={() => setLayerPendingRemoval(null)} />
-      <PasteStyleDialog
-        open={pasteStyleLayerId !== null}
-        onOpenChange={(open) => {
-          if (!open) setPasteStyleLayerId(null);
-        }}
-        onApply={(imported) => {
-          if (!pasteStyleLayerId) return;
-          const latest = useAppStore
-            .getState()
-            .layers.find((candidate) => candidate.id === pasteStyleLayerId);
-          // Removed while the box was open — the dialog closes rather than styling a layer that is
-          // no longer there.
-          if (!latest) return;
-          updateLayer(pasteStyleLayerId, { style: imported.apply(latest.style) });
-          actions.noteImportedStyle(pasteStyleLayerId, imported.warnings);
-        }}
-      />
+      <LazyDialogMount open={pasteStyleLayerId !== null}>
+        <PasteStyleDialog
+          open={pasteStyleLayerId !== null}
+          onOpenChange={(open) => {
+            if (!open) setPasteStyleLayerId(null);
+          }}
+          onApply={(imported) => {
+            if (!pasteStyleLayerId) return;
+            const latest = useAppStore
+              .getState()
+              .layers.find((candidate) => candidate.id === pasteStyleLayerId);
+            // Removed while the box was open — the dialog closes rather than styling a layer that is
+            // no longer there.
+            if (!latest) return;
+            updateLayer(pasteStyleLayerId, { style: imported.apply(latest.style) });
+            actions.noteImportedStyle(pasteStyleLayerId, imported.warnings);
+          }}
+        />
+      </LazyDialogMount>
     </aside>
   );
 }

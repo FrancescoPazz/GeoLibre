@@ -3,6 +3,10 @@
 !!! info "1:00 - 2:00 p.m."
     Lecture 12 min · Hands-on 38 min · Break 1:50 - 2:00
 
+<a class="video-thumb" href="https://www.youtube.com/watch?v=_urA2ZWx6Ks&amp;list=PLe4LOpcEE1lU" target="_blank" rel="noopener" title="Watch on YouTube">
+  <img src="https://i.ytimg.com/vi/_urA2ZWx6Ks/maxresdefault.jpg" alt="Recording of section 5: Analysis and Processing" loading="lazy" width="1280" height="720">
+</a>
+
 ## Learning goals
 
 By the end of this section you will be able to:
@@ -139,9 +143,9 @@ notes:
   first or the hillshade looks like crumpled paper.
 - The right-click **Quick analysis** menu runs a **viewshed** or **line of
   sight** on the map's own global terrain tiles, so it needs no DEM at all.
-  It is reconnaissance: the quick viewshed ignores Earth curvature and
-  refraction (immaterial over a few kilometers), and the terrain tiles are a
-  generalized global model that knows nothing about buildings or trees.
+  It is reconnaissance: both model Earth curvature and refraction, but the
+  terrain tiles are a generalized global model that knows nothing about
+  buildings or trees.
 
 ### From clicks to a reproducible workflow
 

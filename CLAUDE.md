@@ -8,7 +8,7 @@ GeoLibre is a single **npm workspaces monorepo** (`apps/*`, `packages/*`,
 `workers/*`) plus two non-npm components: a Python FastAPI sidecar
 (`backend/geolibre_server`) and a separate Python package (`python/`, the
 `geolibre` Jupyter anywidget). One `npm install` at the root wires up every JS
-workspace. Use **npm** (the repo tracks `package-lock.json`), Node **22+**.
+workspace. Use **npm** (the repo tracks `package-lock.json`), Node **22.19+**.
 
 The same React app ships three ways: native desktop via **Tauri v2**
 (`apps/geolibre-desktop/src-tauri`), a browser web build served by nginx
@@ -25,8 +25,8 @@ npm run lite:build     # same, but DuckDB-WASM from jsDelivr — for hosts with 
 npm run tauri:build    # desktop installers → apps/geolibre-desktop/src-tauri/target/release/bundle/
 npm run typecheck      # alias for the full build (tsc -b && vite build) — writes to dist/, not a pure type-check
 npm run ci             # full local gate: lint + ci:frontend + typecheck:tests + ci:backend + check:rust
-npm run ci:frontend    # build + frontend + worker tests (CI runs the halves as parallel jobs)
-npm run ci:backend     # backend + docker/tests (needs Python and the npm CLI, no npm install)
+npm run ci:frontend    # build + worker + frontend tests (CI splits these over parallel jobs)
+npm run ci:backend     # sidecar + identity server (coverage-gated) + docker/tests (needs Python and the npm CLI, no npm install)
 ```
 
 Tests:
@@ -37,6 +37,8 @@ npm run test:frontend:coverage                     # same, plus a coverage summa
 node --import tsx --test tests/<name>.test.ts      # a single frontend test file
 npm run test:backend                               # pytest backend/geolibre_server/tests
 npm run test:backend:coverage                      # same, plus pytest-cov (gated on a floor)
+npm run test:server-api:coverage                   # backend/geolibre_server_api suite, gated on a floor
+npm run test:python:coverage                       # python/ package suite, gated on a floor
 python -m pytest backend/geolibre_server/tests/test_x.py::test_y   # a single backend test
 npm run test:worker                                # typecheck workers/viewer
 npm run test:e2e                                   # Playwright smoke tests (e2e/) against the built web app
@@ -86,7 +88,10 @@ truth. Data flows one way:
 4. `MapCanvas` subscribes to `layers`; `MapController.syncLayers`
    (`@geolibre/map`) reconciles MapLibre sources/layers and the layer control.
    **You don't mutate MapLibre directly from UI** — change store state and let
-   sync apply it.
+   sync apply it. Transient construction and analysis previews, including
+   COGO/trace and Line of Sight, may own temporary map sources and layers.
+   Keep them outside saved project layers and remove them when the preview
+   closes or its map is replaced. Saved results still enter through the store.
 
 Rendering is MapLibre GL JS in the webview, with **deck.gl** for
 raster/point-cloud/3D overlays.
@@ -97,9 +102,13 @@ raster/point-cloud/3D overlays.
 (plugin interface + built-in plugins) · `@geolibre/embed` (typed iframe embed
 client) · `geolibre-desktop` (shell layout, Tauri I/O, composition).
 
-**Plugins:** built-in plugins live in `packages/plugins/src/plugins/`, are
-exported from that package's `index.ts`, and registered in
-`apps/geolibre-desktop/src/hooks/usePlugins.ts`. External plugins load from zips
+**Plugins:** built-in implementations live in `packages/plugins/src/plugins/`.
+Their canonical metadata is in `builtin-plugin-metadata.ts` and lazy module
+loaders are in `builtin-plugins.ts` in the same package. `usePlugins.ts`
+registers those descriptors with `manager.registerLazy`; host code uses specific
+package entrypoints. The root `index.ts` retains SDK exports. When adding a
+built-in, follow [the catalog recipe](docs/plugin-api.md#add-a-built-in-plugin-in-this-repository).
+External plugins load from zips
 or a `plugin.json` manifest; bundled drop-ins under
 `apps/geolibre-desktop/public/plugins/<id>/` bake into both web and desktop
 builds. See `docs/plugin-api.md`.
@@ -117,8 +126,8 @@ use a custom MapLibre protocol backed by Tauri commands.
 
 **MCP server** (`python/src/geolibre/mcp/`, the `geolibre-mcp` console script):
 a headless stdio MCP server that authors `.geolibre.json` files. It is layered so
-nothing duplicates: `project.py` _builds_ pieces (a layer, a plugin-state blob),
-`authoring.py` _applies_ them to a whole project (add/remove/restyle a layer,
+nothing duplicates: the `project/` package *builds* pieces (a layer, a plugin-state blob),
+`authoring.py` *applies* them to a whole project (add/remove/restyle a layer,
 move the camera, compose the legend/colorbar/swipe controls), and both `Map` and
 the MCP tools delegate to `authoring.py`. `server.py` is the only module that
 imports the `mcp` SDK (optional extra `geolibre[mcp]`), and `workspace.py`

@@ -5,19 +5,17 @@
 //! STS calls are signed here with SigV4 (header form), so role profiles and
 //! "role to assume" connections work without the AWS CLI.
 
-use hmac::{Hmac, KeyInit, Mac};
+use crate::sigv4;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::env;
-use std::time::Duration;
-
-type HmacSha256 = Hmac<Sha256>;
+use std::time::{Duration, Instant};
 
 const STS_VERSION: &str = "2011-06-15";
 /// How long an assumed role session lasts; the webview re-resolves before it ends.
 const ROLE_SESSION_SECONDS: u32 = 3600;
 const METADATA_TIMEOUT_MS: u64 = 1500;
 const STS_TIMEOUT_SECS: u64 = 20;
+const MAX_METADATA_BODY_BYTES: u64 = 1024 * 1024;
 
 /// Credentials as the STS and metadata endpoints return them.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,35 +28,12 @@ pub struct RoleCredentials {
 }
 
 // ---------------------------------------------------------------------------
-// SigV4 header signing
+// SigV4 header signing (delegated to crate::sigv4)
 // ---------------------------------------------------------------------------
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex(&Sha256::digest(data))
-}
-
-fn hmac(key: &[u8], data: &str) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(data.as_bytes());
-    mac.finalize().into_bytes().to_vec()
-}
 
 /// RFC 3986 encoding, as SigV4 canonicalizes query strings and form bodies.
 pub fn uri_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
+    sigv4::uri_encode(value)
 }
 
 /// One request to sign. Header names must be lower-case.
@@ -68,64 +43,39 @@ struct SignRequest<'a> {
     path: &'a str,
     /// Already-canonical (sorted, encoded) query string.
     query: &'a str,
-    /// Extra headers to sign besides `host` and `x-amz-date`.
+    /// Extra headers to sign besides `host`, `x-amz-date`, and optional `x-amz-security-token`.
     headers: Vec<(&'a str, String)>,
     payload: &'a [u8],
     region: &'a str,
     service: &'a str,
     /// `YYYYMMDDTHHMMSSZ`.
     amz_date: &'a str,
+    session_token: Option<&'a str>,
 }
 
 /// Returns the `Authorization` header value for `request`.
 fn authorization(request: &SignRequest, access_key_id: &str, secret_access_key: &str) -> String {
-    let mut headers: Vec<(String, String)> = request
-        .headers
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.trim().to_string()))
-        .collect();
-    headers.push(("host".to_string(), request.host.to_string()));
-    headers.push(("x-amz-date".to_string(), request.amz_date.to_string()));
-    headers.sort();
-    let canonical_headers: String = headers
-        .iter()
-        .map(|(name, value)| format!("{name}:{value}\n"))
-        .collect();
-    let signed_headers = headers
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>()
-        .join(";");
-    let canonical_request = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        request.method,
-        request.path,
-        request.query,
-        canonical_headers,
-        signed_headers,
-        sha256_hex(request.payload)
-    );
-    let day = &request.amz_date[..8];
-    let scope = format!("{day}/{}/{}/aws4_request", request.region, request.service);
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{scope}\n{}",
-        request.amz_date,
-        sha256_hex(canonical_request.as_bytes())
-    );
-    let date_key = hmac(format!("AWS4{secret_access_key}").as_bytes(), day);
-    let region_key = hmac(&date_key, request.region);
-    let service_key = hmac(&region_key, request.service);
-    let signing_key = hmac(&service_key, "aws4_request");
-    let signature = hex(&hmac(&signing_key, &string_to_sign));
-    format!(
-        "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
-    )
+    let payload_hash = sigv4::sha256_hex(request.payload);
+    sigv4::sign_request(&sigv4::SigV4Request {
+        method: request.method,
+        host: request.host,
+        canonical_uri: request.path,
+        canonical_query: request.query,
+        extra_headers: &request.headers,
+        payload_hash: &payload_hash,
+        include_content_sha256_header: false,
+        region: request.region,
+        service: request.service,
+        amz_date: request.amz_date,
+        access_key_id,
+        secret_access_key,
+        session_token: request.session_token,
+    })
+    .authorization
 }
 
 fn amz_now() -> String {
-    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-        .format("%Y%m%dT%H%M%SZ")
-        .to_string()
+    sigv4::amz_now()
 }
 
 // ---------------------------------------------------------------------------
@@ -176,11 +126,7 @@ fn parse_sts_response(status: u16, body: &str) -> Result<RoleCredentials, String
 }
 
 fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .user_agent("GeoLibre Desktop")
-        .build()
-        .map_err(|error| error.to_string())
+    crate::http_client::blocking_client(timeout).map_err(String::from)
 }
 
 /// AWS regions are lower-case letters, digits, and dashes. Checked before a
@@ -276,10 +222,7 @@ pub fn assume_role(
     let host = sts_host(options.region);
     let amz_date = amz_now();
     let content_type = "application/x-www-form-urlencoded; charset=utf-8".to_string();
-    let mut headers = vec![("content-type", content_type.clone())];
-    if let Some(token) = &base.session_token {
-        headers.push(("x-amz-security-token", token.clone()));
-    }
+    let headers = vec![("content-type", content_type.clone())];
     let auth = authorization(
         &SignRequest {
             method: "POST",
@@ -291,6 +234,7 @@ pub fn assume_role(
             region: options.region,
             service: "sts",
             amz_date: &amz_date,
+            session_token: base.session_token.as_deref(),
         },
         &base.access_key_id,
         &base.secret_access_key,
@@ -308,7 +252,11 @@ pub fn assume_role(
         .send()
         .map_err(|error| format!("Could not reach AWS STS: {error}"))?;
     let status = response.status().as_u16();
-    let text = response.text().map_err(|error| error.to_string())?;
+    let text = read_bounded_text(
+        response,
+        MAX_METADATA_BODY_BYTES,
+        Duration::from_secs(STS_TIMEOUT_SECS),
+    )?;
     parse_sts_response(status, &text)
 }
 
@@ -341,8 +289,28 @@ pub fn assume_role_with_web_identity(
         .send()
         .map_err(|error| format!("Could not reach AWS STS: {error}"))?;
     let status = response.status().as_u16();
-    let text = response.text().map_err(|error| error.to_string())?;
+    let text = read_bounded_text(
+        response,
+        MAX_METADATA_BODY_BYTES,
+        Duration::from_secs(STS_TIMEOUT_SECS),
+    )?;
     parse_sts_response(status, &text)
+}
+
+fn read_bounded_text(
+    response: reqwest::blocking::Response,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<String, String> {
+    let content_length = response.content_length();
+    let deadline = Instant::now() + timeout;
+    let bytes = crate::http_body::read_limited_body_with_deadline(
+        response,
+        content_length,
+        max_bytes,
+        deadline,
+    )?;
+    String::from_utf8(bytes).map_err(|error| format!("Response body is not valid UTF-8: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +394,27 @@ fn container_credentials_url(
     Some(Ok(full))
 }
 
+fn container_credentials_from(url: &str, token: Option<&str>) -> Result<RoleCredentials, String> {
+    let mut request = http_client(Duration::from_secs(5))?.get(url);
+    if let Some(token) = token {
+        request = request.header("authorization", token);
+    }
+    let response = request
+        .send()
+        .map_err(|error| format!("Could not reach the container credentials endpoint: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "The container credentials endpoint answered {}.",
+            response.status()
+        ));
+    }
+    from_metadata_json(&read_bounded_text(
+        response,
+        MAX_METADATA_BODY_BYTES,
+        Duration::from_secs(5),
+    )?)
+}
+
 fn container_credentials() -> Option<Result<RoleCredentials, String>> {
     let url = match container_credentials_url(
         env_value("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"),
@@ -439,22 +428,7 @@ fn container_credentials() -> Option<Result<RoleCredentials, String>> {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|value| value.trim().to_string())
     });
-    Some((|| {
-        let mut request = http_client(Duration::from_secs(5))?.get(&url);
-        if let Some(token) = token {
-            request = request.header("authorization", token);
-        }
-        let response = request.send().map_err(|error| {
-            format!("Could not reach the container credentials endpoint: {error}")
-        })?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "The container credentials endpoint answered {}.",
-                response.status()
-            ));
-        }
-        from_metadata_json(&response.text().map_err(|error| error.to_string())?)
-    })())
+    Some(container_credentials_from(&url, token.as_deref()))
 }
 
 /// EC2 instance profile through IMDSv2.
@@ -466,18 +440,39 @@ fn instance_metadata_credentials() -> Result<RoleCredentials, String> {
     }
     let base = env_value("AWS_EC2_METADATA_SERVICE_ENDPOINT")
         .unwrap_or_else(|| "http://169.254.169.254".to_string());
+    instance_metadata_credentials_from(&base)
+}
+
+fn instance_metadata_credentials_from(base: &str) -> Result<RoleCredentials, String> {
     let base = base.trim_end_matches('/');
     let client = http_client(Duration::from_millis(METADATA_TIMEOUT_MS))?;
     let not_on_ec2 = |_| {
         "No EC2 instance metadata service answered; GeoLibre is not running on EC2.".to_string()
     };
-    let token = client
+    let token_response = client
         .put(format!("{base}/latest/api/token"))
         .header("x-aws-ec2-metadata-token-ttl-seconds", "21600")
         .send()
-        .map_err(not_on_ec2)?
-        .text()
-        .map_err(|error| error.to_string())?;
+        .map_err(not_on_ec2)?;
+    if !token_response.status().is_success() {
+        return Err(format!(
+            "The instance metadata service refused the IMDSv2 token request ({}).",
+            token_response.status()
+        ));
+    }
+    let token_len = token_response.content_length();
+    let token_bytes = crate::http_body::read_limited_body_with_deadline(
+        token_response,
+        token_len,
+        MAX_METADATA_BODY_BYTES,
+        Instant::now() + Duration::from_millis(METADATA_TIMEOUT_MS),
+    )?;
+    let token = String::from_utf8(token_bytes)
+        .map_err(|error| format!("IMDSv2 token is not valid UTF-8: {error}"))?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("The instance metadata service returned an empty IMDSv2 token.".to_string());
+    }
     let get = |path: &str| -> Result<String, String> {
         let response = client
             .get(format!("{base}{path}"))
@@ -490,7 +485,15 @@ fn instance_metadata_credentials() -> Result<RoleCredentials, String> {
                 response.status()
             ));
         }
-        response.text().map_err(|error| error.to_string())
+        let content_length = response.content_length();
+        let bytes = crate::http_body::read_limited_body_with_deadline(
+            response,
+            content_length,
+            MAX_METADATA_BODY_BYTES,
+            Instant::now() + Duration::from_millis(METADATA_TIMEOUT_MS),
+        )?;
+        String::from_utf8(bytes)
+            .map_err(|error| format!("Metadata response is not valid UTF-8: {error}"))
     };
     let roles = get("/latest/meta-data/iam/security-credentials/")?;
     let role = roles
@@ -586,6 +589,7 @@ mod tests {
                 region: "us-east-1",
                 service: "iam",
                 amz_date: "20150830T123600Z",
+                session_token: None,
             },
             "AKIDEXAMPLE",
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
@@ -596,6 +600,34 @@ mod tests {
              SignedHeaders=content-type;host;x-amz-date, \
              Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
         );
+    }
+
+    #[test]
+    fn sts_authorization_signs_session_token_header_without_content_sha256() {
+        let auth = authorization(
+            &SignRequest {
+                method: "POST",
+                host: "sts.us-east-1.amazonaws.com",
+                path: "/",
+                query: "",
+                headers: vec![(
+                    "content-type",
+                    "application/x-www-form-urlencoded; charset=utf-8".to_string(),
+                )],
+                payload: b"Action=AssumeRole&Version=2011-06-15",
+                region: "us-east-1",
+                service: "sts",
+                amz_date: "20240101T000000Z",
+                session_token: Some("session-token-123"),
+            },
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+        assert!(
+            auth.contains("SignedHeaders=content-type;host;x-amz-date;x-amz-security-token,"),
+            "{auth}"
+        );
+        assert!(!auth.contains("x-amz-content-sha256"), "{auth}");
     }
 
     #[test]
@@ -666,5 +698,115 @@ mod tests {
         assert!(session_name(None).starts_with("geolibre-"));
         assert_eq!(uri_encode("a b/+="), "a%20b%2F%2B%3D");
         assert!(validate_region("evil.com/x#").is_err());
+    }
+
+    #[test]
+    fn imdsv2_rejects_non_2xx_token_response_before_fetching_credentials() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response =
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let err = instance_metadata_credentials_from(&format!("http://{addr}")).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("403"), "{err}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "must not issue follow-up metadata GET after failed IMDSv2 token fetch"
+        );
+    }
+
+    #[test]
+    fn imdsv2_accepts_2xx_token_and_parses_role_credentials() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let responses = [
+                ("PUT /latest/api/token", "200 OK", "imds-token-123"),
+                (
+                    "GET /latest/meta-data/iam/security-credentials/",
+                    "200 OK",
+                    "GeoLibreRole\n",
+                ),
+                (
+                    "GET /latest/meta-data/iam/security-credentials/GeoLibreRole",
+                    "200 OK",
+                    r#"{"AccessKeyId":"ASIA123","SecretAccessKey":"SECRET","Token":"TOK","Expiration":"2026-01-01T00:00:00Z"}"#,
+                ),
+            ];
+            for (expected_prefix, status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.starts_with(expected_prefix),
+                    "expected {expected_prefix}, got {req}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let creds = instance_metadata_credentials_from(&format!("http://{addr}")).unwrap();
+        server.join().unwrap();
+        assert_eq!(creds.access_key_id, "ASIA123");
+        assert_eq!(creds.secret_access_key, "SECRET");
+        assert_eq!(creds.session_token.as_deref(), Some("TOK"));
+    }
+
+    #[test]
+    fn container_credentials_rejects_oversized_response_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let oversize_len = (MAX_METADATA_BODY_BYTES as usize) + 64;
+        let padding = "x".repeat(oversize_len);
+        let body = format!(
+            r#"{{"AccessKeyId":"ASIA123","SecretAccessKey":"SECRET","Padding":"{padding}"}}"#
+        );
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+
+        let err = container_credentials_from(&format!("http://{addr}/creds"), None)
+            .expect_err("oversized container credentials body must be rejected");
+        server.join().unwrap();
+        assert!(err.contains("download limit"), "{err}");
     }
 }

@@ -17,7 +17,6 @@
 [![FlatPark](https://img.shields.io/badge/FlatPark-GeoLibre-4A90D9?logo=flatpak)](https://flatpark.org/apps/app.geolibre.GeoLibre/)
 [![image](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.20785400.svg)](https://doi.org/10.5281/zenodo.20785400)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/opengeos/GeoLibre)
 
 A free and open-source, lightweight, cloud-native GIS platform for visualizing, exploring, and analyzing geospatial data. It runs everywhere you do, in the web browser, on the desktop, on mobile, and inside Jupyter notebooks, all while keeping your data local and private.
 
@@ -44,7 +43,7 @@ capabilities, credentials, and current compatibility.
 - **[Get started](https://geolibre.app/getting-started/)** — install, run from source, and configure
 - **[Features](https://geolibre.app/features/)** — the complete feature list
 - **[Rendering engines](https://geolibre.app/user-guide/rendering-engines/)** — compare MapLibre, Mapbox, Cesium, and ArcGIS and learn how to switch or combine them.
-- **[Open data gallery](https://geolibre.app/gallery/)** — 105 live projects built from public open data, grouped by theme: health, natural hazards, climate, oceans and water, nature, transport, cities, energy, space, history and culture, society and economy, and food.
+- **[Open data gallery](https://geolibre.app/gallery/)** — 106 live projects built from public open data, grouped by theme: health, natural hazards, climate, oceans and water, nature, transport, cities, energy, space, history and culture, society and economy, and food.
 
 ## Statement of need
 
@@ -61,7 +60,7 @@ It is built for researchers and students who need to inspect and analyze geospat
 | Android and iOS | Google Play and the App Store (links above). |
 | Python and Jupyter | `pip install geolibre` or `conda install -c conda-forge geolibre`; optional extras such as `geolibre[all]` are described in the [Python guide](https://geolibre.app/python/). |
 | R | See the [R package](https://r.geolibre.app/) website. |
-| From source | `git clone https://github.com/opengeos/GeoLibre.git && cd GeoLibre && npm install && npm run dev` (Node.js 22+; the desktop build also needs Rust). See [Run from source](https://geolibre.app/getting-started/#run-from-source). |
+| From source | `git clone https://github.com/opengeos/GeoLibre.git && cd GeoLibre && npm install && npm run dev` (Node.js 22.19+; the desktop build also needs Rust). See [Run from source](https://geolibre.app/getting-started/#run-from-source). |
 | Docker / self-hosting | See [Run with Docker](https://geolibre.app/getting-started/#run-with-docker) and [Self-hosting](https://geolibre.app/self-hosting/). |
 
 JavaScript dependencies are pinned in `package-lock.json` and installed by `npm install`; Python dependencies are declared in `python/pyproject.toml` and `backend/geolibre_server/pyproject.toml`.

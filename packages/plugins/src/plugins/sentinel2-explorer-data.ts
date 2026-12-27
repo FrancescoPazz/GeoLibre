@@ -25,6 +25,7 @@ import { parquetMetadata, parquetReadObjects } from "hyparquet";
 import { compressors } from "hyparquet-compressors";
 import { PbfReader } from "pbf";
 import { PMTiles } from "pmtiles";
+import { S2_SCENE_HOSTS } from "./sentinel2-scene";
 
 /** The catalog root on Source Cooperative's HTTPS gateway. */
 export const S2_CATALOG_URL = "https://data.source.coop/tge-labs/s2-stac-geoparquet";
@@ -806,16 +807,6 @@ export function timeSeriesIndex(
 // ---------------------------------------------------------------------------
 
 /**
- * The buckets Earth Search keeps Sentinel-2 L2A COGs in: Collection 1 and the
- * original collection. A scene directory anywhere else is refused, so a
- * crafted project or tile URL cannot point the reader at another host.
- */
-export const S2_SCENE_HOSTS: ReadonlySet<string> = new Set([
-  "e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com",
-  "sentinel-cogs.s3.us-west-2.amazonaws.com",
-]);
-
-/**
  * The directory holding a scene's COGs (`TCI.tif`, `B04.tif`, `SCL.tif`, ...),
  * derived from its thumbnail URL so the wide `assets` column is never read.
  *
@@ -871,44 +862,6 @@ export const S2_MASK_BANDS: readonly S2Band[] = [
   { key: "CLD_20m", label: "Cloud probability", res: 20 },
   { key: "SNW_20m", label: "Snow probability", res: 20 },
 ];
-
-/**
- * The BOA offset a scene's reflectance DN carry: 1000 from processing
- * baseline 04.00 (January 2022) on, else 0 (also when the baseline is unknown).
- *
- * @param baseline - The scene's processing baseline, e.g. `"05.11"`.
- * @returns 1000 or 0.
- */
-export function baselineOffset(baseline: string | null): number {
-  return baseline && /^\d\d\.\d\d$/.test(baseline) && baseline >= "04.00" ? 1000 : 0;
-}
-
-/**
- * The display range of a single band, in stored DN. Reflectance is DN/10000,
- * plus a BOA offset of 1000 from processing baseline 04.00 (January 2022) on.
- *
- * @param band - Band key.
- * @param baseline - The scene's processing baseline, when known.
- * @returns `[min, max]` for the contrast stretch.
- */
-export function bandRescale(band: string, baseline: string | null): [number, number] {
-  if (band === "CLD_20m" || band === "SNW_20m") return [0, 100];
-  // tab20 has 20 entries, so 0..19 gives each class value its own color.
-  if (band === "SCL") return [0, 19];
-  if (band === "AOT") return [0, 1000];
-  if (band === "WVP") return [0, 6000];
-  const offset = baselineOffset(baseline);
-  // Visible land sits below ~0.3 reflectance; vegetation reaches ~0.5 in the
-  // red edge and NIR, and ~0.4 in SWIR 1.
-  const top = /^B0[5-8]$|^B8A$/.test(band)
-    ? 6000
-    : band === "B11"
-      ? 5000
-      : band === "B12"
-        ? 4000
-        : 3000;
-  return [offset, offset + top];
-}
 
 // ---------------------------------------------------------------------------
 // MGRS stats for the choropleth
@@ -1193,4 +1146,87 @@ export async function loadMonthSlices(
     }),
   );
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Globe culling
+// ---------------------------------------------------------------------------
+
+/** A west, south, east, north box in degrees. */
+export type S2Box = [number, number, number, number];
+
+const geometryBoxes = new WeakMap<Geometry, S2Box | null>();
+
+/** Every vertex of a geometry, flattened out of its nesting. */
+function eachPosition(coords: unknown, visit: (lng: number, lat: number) => void): void {
+  if (!Array.isArray(coords)) return;
+  if (typeof coords[0] === "number") {
+    visit(coords[0], coords[1] as number);
+    return;
+  }
+  for (const child of coords) eachPosition(child, visit);
+}
+
+/**
+ * The bounding box of a geometry, memoized on the geometry object so a
+ * repaint (which copies each feature but keeps its geometry) costs nothing.
+ *
+ * @param geometry - A GeoJSON geometry with coordinates.
+ * @returns Its box, or null when it has no vertices.
+ */
+export function geometryBox(geometry: Geometry): S2Box | null {
+  const cached = geometryBoxes.get(geometry);
+  if (cached !== undefined) return cached;
+  let box: S2Box | null = null;
+  if ("coordinates" in geometry) {
+    eachPosition(geometry.coordinates, (lng, lat) => {
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) return;
+      if (!box) box = [lng, lat, lng, lat];
+      else {
+        if (lng < box[0]) box[0] = lng;
+        if (lat < box[1]) box[1] = lat;
+        if (lng > box[2]) box[2] = lng;
+        if (lat > box[3]) box[3] = lat;
+      }
+    });
+  }
+  geometryBoxes.set(geometry, box);
+  return box;
+}
+
+/** Whether two boxes overlap, trying the view one turn either way round. */
+function boxesOverlap(cell: S2Box, view: S2Box): boolean {
+  if (cell[1] > view[3] || cell[3] < view[1]) return false;
+  // A view unwrapped across the antimeridian runs past 180 (or below -180).
+  for (const shift of [0, -360, 360]) {
+    if (cell[0] <= view[2] + shift && cell[2] >= view[0] + shift) return true;
+  }
+  return false;
+}
+
+/**
+ * The grid cells a globe view needs to draw: those whose box meets the view,
+ * or none when there are more than `max`. The globe draws a plugin's GeoJSON
+ * overlay as one ground-clamped entity per cell and ring, and the whole MGRS
+ * grid (~35k cells) stalls it for seconds a frame, so it only draws the cells
+ * in view once the view is close enough to hold a bounded number of them.
+ *
+ * @param features - The painted grid.
+ * @param view - The view's west, south, east, north; east may exceed 180.
+ * @param max - The most cells to return.
+ * @returns The cells in view, and whether the view held too many to draw.
+ */
+export function cellsInView<F extends Feature<Geometry | null>>(
+  features: readonly F[],
+  view: S2Box,
+  max: number,
+): { cells: F[]; tooMany: boolean } {
+  const cells: F[] = [];
+  for (const feature of features) {
+    const box = feature.geometry ? geometryBox(feature.geometry) : null;
+    if (!box || !boxesOverlap(box, view)) continue;
+    if (cells.length >= max) return { cells: [], tooMany: true };
+    cells.push(feature);
+  }
+  return { cells, tooMany: false };
 }

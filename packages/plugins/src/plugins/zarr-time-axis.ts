@@ -1,14 +1,14 @@
+import type { ZarrLayerSelector } from "@geolibre/core";
 import { parseTimeValue } from "./time-slider-binding";
 
 /**
  * Reading a Zarr data cube's time axis so the Time Slider can drive it.
  *
- * `@carbonplan/zarr-layer` loads every non-spatial coordinate when a layer
- * initializes, but it hands back the **raw** values: a CF-encoded time axis
- * arrives as plain numbers (`19723`), not dates. Turning those into instants
- * needs the coordinate's `units` attribute (`"days since 1970-01-01"`), which
- * lives in the store's metadata rather than in the renderer, so this module
- * fetches it and decodes the axis.
+ * `@carbonplan/zarr-layer` stores non-spatial coordinates as raw values (for
+ * example, a CF-encoded time axis arrives as plain numbers like `19723`, not
+ * dates). Turning those into instants needs the coordinate's `units` attribute
+ * (`"days since 1970-01-01"`), which lives in the store's metadata rather than
+ * in the renderer, so this module fetches it and decodes the axis.
  *
  * Everything here is deliberately independent of the renderer and of the store
  * layer: it takes a store URL, a dimension name, and raw values.
@@ -199,10 +199,25 @@ export function pickTimeDimension(
     // Require every sampled value to read as a timestamp, so a numeric index
     // dimension that happens to hold a few four-digit entries is not adopted.
     const sample = values.slice(0, 32);
-    if (sample.every((value) => parseTimeValue(value) !== null)) return name;
+    // A string must also be written as a date: labels such as "1001" (an
+    // ensemble member) or "band 1" parse as one but are not a time axis.
+    if (
+      sample.every(
+        (value) =>
+          parseTimeValue(value) !== null &&
+          (typeof value !== "string" || DATE_STRING.test(value.trim())),
+      )
+    )
+      return name;
   }
   return null;
 }
+
+/**
+ * A string starting with a year and month (`2020-01`, `2020/01/31`), or a bare
+ * year from 1600 to 2399: earlier four-digit labels are likelier to be ids.
+ */
+const DATE_STRING = /^(?:[+-]?\d{4,6}[-/]\d{1,2}(?!\d)|(?:1[6-9]|2[0-3])\d{2}$)/;
 
 /** The `units`/`calendar` attributes of a store's time coordinate. */
 export interface ZarrTimeAttributes {
@@ -278,9 +293,15 @@ async function readZarrTimeAttributes(
   const fetchJson = async (path: string): Promise<unknown> => {
     const doFetch = options.fetchImpl ?? globalThis.fetch;
     if (typeof doFetch !== "function") return null;
+    // The dimension's name comes from the store, so a `..` in it would take the
+    // request, and its headers, out of the store.
+    if (/(?:^|[\\/])(?:\.|%2e){2}(?=[\\/]|$)/i.test(path)) return null;
     try {
       const response = await doFetch(`${base}/${path}`, {
-        ...(options.headers ? { headers: options.headers } : {}),
+        // As the store reads do, never carry the headers to a redirect target.
+        ...(options.headers && Object.keys(options.headers).length
+          ? { headers: options.headers, redirect: "error" as const }
+          : {}),
         // Bound each document, so an unresponsive store aborts the walk rather
         // than hanging it. `AbortSignal.timeout` is absent in older runtimes
         // (and in some test stubs), so its absence just means no timeout.
@@ -339,7 +360,7 @@ export async function readCoordinateTimeAttributes(
 }
 
 /** Pull `units`/`calendar` out of an attributes object, if it has either. */
-function pickTimeAttributes(attributes: unknown): ZarrTimeAttributes | null {
+export function pickTimeAttributes(attributes: unknown): ZarrTimeAttributes | null {
   if (!attributes || typeof attributes !== "object") return null;
   const record = attributes as Record<string, unknown>;
   const units = typeof record.units === "string" ? record.units : undefined;
@@ -463,56 +484,115 @@ export function __resetZarrTimeAttributeCacheForTests(): void {
   attributeCache.clear();
 }
 
-/** The outcome of {@link resolveZarrSelectorDates}. */
-export interface ZarrSelectorDateResolution {
-  /** The selector with date strings swapped for indices, or null when nothing changed. */
-  selector: Record<string, number | string> | null;
-  /** Dimensions whose string value matched neither a coordinate nor a date on the axis. */
+/** The outcome of {@link resolveZarrSelector}. */
+export interface ZarrSelectorResolution {
+  /**
+   * The selector with date strings and unmatched bare numbers rewritten to
+   * explicit indices, or null when nothing changed.
+   */
+  selector: ZarrLayerSelector | null;
+  /**
+   * Dimensions whose key is not selectable or whose value matched neither a
+   * coordinate, a date on the time axis, nor (for bare numbers) an in-range
+   * index.
+   */
   unresolved: string[];
 }
 
 /**
- * Turn date strings in a Zarr selector into indices along the store's time axis.
+ * Resolve date strings and legacy bare numbers in a Zarr selector against the
+ * store's coordinate arrays.
  *
- * `@carbonplan/zarr-layer` matches a string selector value against the raw
- * coordinate values, so `{ time: "2020-08-01" }` never matches a CF time axis
- * stored as `days since 1800-01-01` numbers. It reports that only as a console
- * warning and draws nothing, while the panel has already said the layer was
- * added (#3470). This reads the date against the decoded axis instead.
+ * `@carbonplan/zarr-layer` 0.13 treats every bare number or string as a
+ * coordinate **value** and throws `SelectorResolutionError` when nothing
+ * matches:
+ * - A date string (`{ time: "2020-08-01" }`) never matches a CF time axis
+ *   stored as `days since 1800-01-01` numbers (#3470). A date is taken to its
+ *   nearest time step within one step of the axis' own span.
+ * - A bare number from an older saved project or the Zarr panel (`{ time: 36 }`)
+ *   used to fall back to an array index on 0.12 (#4108). Matching a coordinate
+ *   value first and otherwise rewriting an in-range non-negative integer to
+ *   `{ selected: n, type: "index" }` keeps 0.12's meaning on 0.13 without
+ *   shifting projects that selected a coordinate value directly.
+ * - An object value selector (`{ selected: n }` or `{ selected: n, type: "value" }`)
+ *   never falls back to a positional index when coordinates are loaded; if it
+ *   matches no coordinate it is reported as unresolved (when a dimension has no
+ *   coordinate array, `@carbonplan/zarr-layer` treats numeric values as implicit
+ *   `0..N-1` coordinates and this helper passes them through untouched). An
+ *   explicit string date on a CF time axis is still resolved to its nearest
+ *   time step.
+ * - An explicit `{ selected: n, type: "index" }` is left alone.
  *
- * A value that already names a coordinate is left alone, so a string-labelled
- * axis (`band: "prec"`) keeps matching natively. A date is taken to its nearest
- * time step, as the Time Slider does, but only within one step of the axis' own
- * span: a date years past the data is reported, not clamped to the last step.
- *
- * @param selector - The layer's selector, e.g. `{ time: "2020-08-01" }`.
+ * @param selector - The layer's selector, e.g. `{ time: "2020-08-01" }` or `{ time: 36 }`.
  * @param dimensionValues - Raw coordinate values keyed by dimension name.
  * @param axis - The decoded time axis, or null when the store has none.
+ * @param selectableDimensions - When known (from `regionRenderer.dimIndices`),
+ *   non-spatial dimension names the variable accepts; keys outside this set are
+ *   reported as unresolved.
  * @returns The rewritten selector (null when unchanged) and the dimensions whose
- *   value could not be matched at all.
+ *   key or value could not be matched.
  */
-export function resolveZarrSelectorDates(
-  selector: Record<string, number | string> | null | undefined,
+export function resolveZarrSelector(
+  selector: ZarrLayerSelector | null | undefined,
   dimensionValues: Record<string, ReadonlyArray<number | string> | undefined> | null | undefined,
   axis: ZarrTimeAxis | null,
-): ZarrSelectorDateResolution {
+  selectableDimensions?: ReadonlySet<string> | null,
+): ZarrSelectorResolution {
   const unresolved: string[] = [];
   if (!selector) return { selector: null, unresolved };
   let changed = false;
-  const next: Record<string, number | string> = { ...selector };
-  for (const [dimension, value] of Object.entries(selector)) {
-    if (typeof value !== "string") continue;
-    const raw = dimensionValues?.[dimension];
-    // The renderer only matches against values it loaded; with none loaded there
-    // is nothing to check the selector against here either.
-    if (!raw || raw.length === 0) continue;
-    if (raw.includes(value)) continue;
-    const index = axis?.dimension === dimension ? dateIndexOnAxis(axis.values, value) : -1;
-    if (index >= 0) {
-      next[dimension] = index;
-      changed = true;
-    } else {
+  const next: ZarrLayerSelector = { ...selector };
+  for (const [dimension, entry] of Object.entries(selector)) {
+    if (selectableDimensions && !selectableDimensions.has(dimension)) {
       unresolved.push(dimension);
+      continue;
+    }
+    const raw = dimensionValues?.[dimension];
+    // With no coordinates loaded for this dimension there is nothing to check
+    // against; zarr-layer 0.13 also accepts a bare number as an index when a
+    // dimension has no coordinate array.
+    if (!raw || raw.length === 0) continue;
+
+    if (entry !== null && typeof entry === "object") {
+      if (Array.isArray(entry) || entry.type === "index") continue;
+      const value = entry.selected;
+      if (typeof value === "string") {
+        if (raw.includes(value)) continue;
+        const index = axis?.dimension === dimension ? dateIndexOnAxis(axis.values, value) : -1;
+        if (index >= 0) {
+          next[dimension] = { selected: index, type: "index" };
+          changed = true;
+        } else {
+          unresolved.push(dimension);
+        }
+      } else if (typeof value === "number") {
+        // Explicit value mode never falls back to an index; zarr-layer uses
+        // `indexOf`, so non-finite values never match either.
+        if (!Number.isFinite(value) || !raw.includes(value)) unresolved.push(dimension);
+      }
+      continue;
+    }
+
+    if (typeof entry === "string") {
+      if (raw.includes(entry)) continue;
+      const index = axis?.dimension === dimension ? dateIndexOnAxis(axis.values, entry) : -1;
+      if (index >= 0) {
+        next[dimension] = { selected: index, type: "index" };
+        changed = true;
+      } else {
+        unresolved.push(dimension);
+      }
+      continue;
+    }
+
+    if (typeof entry === "number") {
+      if (Number.isFinite(entry) && raw.includes(entry)) continue;
+      if (Number.isInteger(entry) && entry >= 0 && entry < raw.length) {
+        next[dimension] = { selected: entry, type: "index" };
+        changed = true;
+      } else {
+        unresolved.push(dimension);
+      }
     }
   }
   return { selector: changed ? next : null, unresolved };
@@ -552,4 +632,111 @@ function dateIndexOnAxis(values: readonly number[], text: string): number {
   // A single-step axis has no spacing to measure; allow a day either side.
   const tolerance = step > 0 ? step : 86_400_000;
   return target >= min - tolerance && target <= max + tolerance ? best : -1;
+}
+
+/**
+ * Build the selector that reads several slices of a Zarr time axis at once.
+ *
+ * The slices are named by **position** with an explicit `type: "index"`: a bare
+ * number is first matched against the coordinate values (e.g. days since 1900)
+ * and only falls back to a position when no value matches, so an index that
+ * happens to equal a coordinate value would read the wrong slice.
+ *
+ * @param dimension - The time dimension name, e.g. `"time"`.
+ * @param indices - Positions along the axis to read.
+ * @returns A selector for `queryData`.
+ */
+export function zarrIndexSeriesSelector(
+  dimension: string,
+  indices: readonly number[],
+): Record<string, { selected: number[]; type: "index" }> {
+  return { [dimension]: { selected: [...indices], type: "index" } };
+}
+
+/**
+ * The key a Zarr query result holds the variable's values under: the variable
+ * itself when present, else the only key that is not query metadata.
+ *
+ * @param result - The query result.
+ * @param variable - The queried variable, when known.
+ * @returns The key, or undefined when the result holds no data key.
+ */
+function resolveZarrVariableKey(
+  result: Record<string, unknown>,
+  variable: string | undefined,
+): string | undefined {
+  if (variable && variable in result) return variable;
+  // Fall back only when the result holds exactly one data key: with several,
+  // guessing could read a value off the wrong array.
+  const keys = Object.keys(result).filter(
+    (name) => name !== "dimensions" && name !== "coordinates",
+  );
+  return keys.length === 1 ? keys[0] : undefined;
+}
+
+/**
+ * Pull one value per requested time index out of a Zarr point query.
+ *
+ * A multi-value selector nests the variable's values by the requested label
+ * (here the index): `{ sst: { 0: [12.3], 5: [NaN] } }`. A point usually yields
+ * one sample per slice; when it yields several (a point on a cell edge), the
+ * first finite one is kept. Fill values arrive as `NaN` and become null, as
+ * does any index missing from the result, so the chart shows a gap rather than
+ * a fabricated zero.
+ *
+ * @param result - The query result, or null when the layer was not live.
+ * @param variable - The queried variable; when absent or not in the result, the
+ *   first non-metadata key is used.
+ * @param indices - The indices that were requested.
+ * @returns The value per requested index.
+ */
+export function pointSeriesFromQueryResult(
+  result: Record<string, unknown> | null | undefined,
+  variable: string | undefined,
+  indices: readonly number[],
+): Map<number, number | null> {
+  const values = new Map<number, number | null>();
+  for (const index of indices) values.set(index, null);
+  if (!result) return values;
+  const key = resolveZarrVariableKey(result, variable);
+  const nested = key ? result[key] : undefined;
+  if (!nested || typeof nested !== "object") return values;
+  // A single requested index comes back flat rather than nested.
+  const lookup = (index: number): unknown =>
+    Array.isArray(nested)
+      ? indices.length === 1
+        ? nested
+        : undefined
+      : (nested as Record<string, unknown>)[String(index)];
+  for (const index of indices) {
+    const samples = lookup(index);
+    if (!Array.isArray(samples)) continue;
+    const value = samples.find((sample) => typeof sample === "number" && Number.isFinite(sample));
+    if (typeof value === "number") values.set(index, value);
+  }
+  return values;
+}
+
+/**
+ * Read the single value a Zarr point query returned for the slice on screen.
+ *
+ * Tells "outside the grid" (no samples at all) apart from "no data here" (a fill
+ * value, which the renderer reports as `NaN`), so Identify can stay silent for a
+ * click off the data and still say "no data" for a land cell of an ocean grid.
+ *
+ * @param result - The query result, or null when the layer was not live.
+ * @param variable - The queried variable; falls back to the first data key.
+ * @returns The value, null for a fill value, or undefined when the point is
+ *   outside the grid (or the layer was not live).
+ */
+export function zarrPointValue(
+  result: Record<string, unknown> | null | undefined,
+  variable: string | undefined,
+): number | null | undefined {
+  if (!result) return undefined;
+  const key = resolveZarrVariableKey(result, variable);
+  const samples = key ? result[key] : undefined;
+  if (!Array.isArray(samples) || samples.length === 0) return undefined;
+  const value = samples.find((sample) => typeof sample === "number" && Number.isFinite(sample));
+  return typeof value === "number" ? value : null;
 }

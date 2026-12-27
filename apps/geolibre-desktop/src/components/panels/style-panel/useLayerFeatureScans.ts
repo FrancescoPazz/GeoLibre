@@ -1,12 +1,12 @@
 import {
   DEFAULT_LAYER_STYLE,
   collectDiagramData,
-  geojsonHasZCoordinates,
   isInitialLayerStyle,
+  layerHasZCoordinates,
   styleValue,
   type GeoLibreLayer,
 } from "@geolibre/core";
-import { countAtlasDroppedDiagrams } from "@geolibre/plugins";
+import { countAtlasDroppedDiagrams } from "@geolibre/plugins/deckgl-viz/diagrams";
 import { useMemo } from "react";
 import { getAttributePropertyNames } from "../../../lib/expression-inputs";
 import { buildStyleSuggestions } from "../../../lib/style-suggestions";
@@ -56,7 +56,6 @@ export function useLayerFeatureScans(layer: GeoLibreLayer | undefined) {
   // interactions this memo exists to survive. The fields below are the only
   // ones the call actually reads, and each keeps its identity across an
   // unrelated patch.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const styleSuggestions = useMemo(() => {
     if (!layer || !isInitialLayerStyle(layer.style, layer.geojson)) return [];
     return buildStyleSuggestions(layer, getAttributePropertyNames(layer), {
@@ -64,6 +63,7 @@ export function useLayerFeatureScans(layer: GeoLibreLayer | undefined) {
       // takes `pointOnly` precisely so the caller can.
       supportsPointRenderer: supportsPointRendererFor(layer, isPointOnly),
     });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the specific layer fields read so unrelated updateLayer patches never re-run the scan
   }, [layer?.id, layer?.type, layer?.style, layer?.geojson, layer?.metadata, isPointOnly]);
   // Diagram-loss notices: whether the feature cap truncates the drawable
   // dataset (derived from the real scan — features without an anchor or a
@@ -108,8 +108,7 @@ export function useLayerFeatureScans(layer: GeoLibreLayer | undefined) {
         diagramData,
       ),
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- layer.style is
-    // intentionally represented by the specific diagram fields below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- layer.style is intentionally represented by the specific diagram fields below
   }, [
     diagramGeojson,
     diagramStyleType,
@@ -148,8 +147,14 @@ export function useLayerFeatureScans(layer: GeoLibreLayer | undefined) {
   // order stays stable.
   const supportsElevation3d = useMemo(
     () =>
-      layer?.type === "geojson" && layer.geojson ? geojsonHasZCoordinates(layer.geojson) : false,
-    [layer?.type, layer?.geojson],
+      layer?.type === "geojson"
+        ? layerHasZCoordinates({
+            geojson: layer.geojson,
+            datasetId: layer.datasetId,
+            geoarrow: layer.geoarrow,
+          })
+        : false,
+    [layer?.type, layer?.geojson, layer?.datasetId, layer?.geoarrow],
   );
 
   return {

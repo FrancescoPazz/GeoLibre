@@ -1,6 +1,7 @@
 import { type GeoLibreLayer, useAppStore, useLayer } from "@geolibre/core";
-import { getPaletteLegend, savedRasterSymbology } from "@geolibre/plugins";
-import { type RasterData, readRasterData } from "@geolibre/processing";
+import { getPaletteLegend } from "@geolibre/plugins/raster-palette";
+import { savedRasterSymbology } from "@geolibre/plugins/raster-symbology";
+import type { RasterData } from "@geolibre/processing/raster-client";
 import { Button, Input, Select } from "@geolibre/ui";
 import { FileDown, ListChecks, Paintbrush, RefreshCw, Table2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -15,11 +16,12 @@ import {
   categoricalSymbologyFromRows,
   computeValueCounts,
   gdalAuxXmlUrl,
+  measurePixelArea,
   parseGdalRat,
-  pixelAreaSquareMeters,
   ratRowsToCsv,
   savedRasterAttributeTable,
   seedRatRows,
+  tablePixelAreaM2,
 } from "../../lib/raster-attribute-table";
 import { canExportRasterLayer, rasterExportUrl } from "../../lib/raster-export";
 import { fetchableUrl } from "../../lib/url-utils";
@@ -114,6 +116,8 @@ export function RasterAttributeTable() {
   const setOpen = useAppStore((s) => s.setRasterAttributeTableOpen);
   const selectedLayerId = useAppStore((s) => s.selectedLayerId);
   const updateLayer = useAppStore((s) => s.updateLayer);
+  // The pixel area is read on the active body: render again when it changes.
+  useAppStore((s) => s.preferences.map.ellipsoidId);
 
   const layer = useLayer(selectedLayerId);
   const ratLayer = isRatLayer(layer) ? layer : null;
@@ -269,6 +273,7 @@ export function RasterAttributeTable() {
           if (!response.ok) {
             throw new Error(t("rasterAttributeTable.readError"));
           }
+          const { readRasterData } = await import("@geolibre/processing/raster-client");
           raster = await readRasterData(await response.arrayBuffer());
           rasterCacheRef.current = { key: cacheKey, raster };
         }
@@ -303,7 +308,7 @@ export function RasterAttributeTable() {
         const next: RasterAttributeTableRecord = {
           band,
           rows,
-          pixelAreaM2: pixelAreaSquareMeters(raster),
+          ...measurePixelArea(raster),
         };
         patchLayerMetadata(target.id, { rasterAttributeTable: next });
       } catch (err) {
@@ -500,7 +505,7 @@ export function RasterAttributeTable() {
     if (!ratLayer || !record) return;
     setError(null);
     try {
-      const csv = ratRowsToCsv(record.rows, record.pixelAreaM2);
+      const csv = ratRowsToCsv(record.rows, tablePixelAreaM2(record));
       await saveBinaryFileWithFallback(new TextEncoder().encode(csv), {
         defaultName: `${sanitizeExportFileName(ratLayer.name)}_classes.csv`,
         filters: [{ name: "CSV", extensions: ["csv"] }],
@@ -523,7 +528,10 @@ export function RasterAttributeTable() {
   function startResize(event: React.MouseEvent) {
     event.preventDefault();
     const startY = event.clientY;
-    const startHeight = sectionRef.current?.offsetHeight ?? panelHeight;
+    // Start from the stored preferred height, not the rendered one: a short
+    // window can shrink the panel below it (see `.geolibre-bottom-panel`), and
+    // starting from the rendered height would write that smaller size back.
+    const startHeight = panelHeight;
     const maxHeight = Math.round(window.innerHeight * 0.6);
     let nextHeight = startHeight;
     window.dispatchEvent(new Event(PANEL_RESIZE_START_EVENT));
@@ -555,7 +563,7 @@ export function RasterAttributeTable() {
 
   const rows = record?.rows ?? [];
   const totalCount = rows.reduce((sum, row) => sum + row.count, 0);
-  const pixelAreaM2 = record?.pixelAreaM2 ?? null;
+  const pixelAreaM2 = record ? tablePixelAreaM2(record) : null;
   const maxAreaM2 = pixelAreaM2 ? Math.max(0, ...rows.map((row) => row.count * pixelAreaM2)) : 0;
   const areaUnit: "m2" | "ha" | "km2" = maxAreaM2 >= 1e6 ? "km2" : maxAreaM2 >= 1e4 ? "ha" : "m2";
   const bandCount = ratLayer ? bandCountOf(ratLayer) : 1;
@@ -565,7 +573,7 @@ export function RasterAttributeTable() {
       ref={sectionRef}
       aria-label={t("rasterAttributeTable.title")}
       data-testid="raster-attribute-table"
-      className="relative flex shrink-0 flex-col border-t bg-card"
+      className="geolibre-bottom-panel relative flex shrink-0 flex-col border-t bg-card"
       style={{ height: panelHeight }}
     >
       <div

@@ -1,4 +1,8 @@
+import { BASEMAP_CONTROL_PLUGIN_ID } from "../plugin-ids";
+export { BASEMAP_CONTROL_PLUGIN_ID } from "../plugin-ids";
+import { builtInPluginProperties } from "../builtin-plugin-metadata";
 import {
+  basemapToCesiumImagery,
   getGoogleMapsApiKey,
   getMapboxAccessToken,
   getProtomapsApiKey,
@@ -13,11 +17,11 @@ import {
   type BasemapControlOptions,
   type ManagedRasterBasemap,
 } from "maplibre-gl-basemap-control";
-import { pluginDisplayTitle } from "../plugin-i18n";
+import { createPluginTranslator, pluginDisplayTitle } from "../plugin-i18n";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import { installBasemapThumbnails } from "./basemap-thumbnails";
 import { mountMapControlInPanel, unmountMapControlFromPanel } from "./dockable-map-control";
-import { getControlMap } from "./style-map";
+import { getControlMap, isCesiumHost } from "./style-map";
 
 const basemapEnv = (
   import.meta as ImportMeta & {
@@ -64,7 +68,10 @@ function getTrafficOverlayCredentials(): {
  * must not clobber a key typed there; and the region is omitted when unset so
  * the control keeps its own default region rather than GeoLibre hardcoding one.
  */
-function getAmazonCredentials(): { amazonApiKey: string; awsRegion?: string } | null {
+function getAmazonCredentials(): {
+  amazonApiKey: string;
+  awsRegion?: string;
+} | null {
   const env = getRuntimeEnvironment();
   const amazonApiKey = env.VITE_AMAZON_LOCATION_API_KEY?.trim() || "";
   if (!amazonApiKey) return null;
@@ -118,17 +125,57 @@ function getStyleProviderCredentials(): {
  * The names are stored in users' keychains: renaming one orphans saved keys.
  */
 export const PANEL_CREDENTIAL_FIELDS = [
-  { className: "basemap-control-carto-key", name: "carto", option: "cartoApiKey" },
-  { className: "basemap-control-maptiler-key", name: "maptiler", option: "mapTilerApiKey" },
-  { className: "basemap-control-mapbox-token", name: "mapbox", option: "mapboxAccessToken" },
-  { className: "basemap-control-protomaps-key", name: "protomaps", option: "protomapsApiKey" },
-  { className: "basemap-control-stadia-key", name: "stadia", option: "stadiaApiKey" },
-  { className: "basemap-control-tianditu-key", name: "tianditu", option: "tiandituApiKey" },
-  { className: "basemap-control-tomtom-key", name: "tomtom", option: "tomtomApiKey" },
+  {
+    className: "basemap-control-carto-key",
+    name: "carto",
+    option: "cartoApiKey",
+  },
+  {
+    className: "basemap-control-maptiler-key",
+    name: "maptiler",
+    option: "mapTilerApiKey",
+  },
+  {
+    className: "basemap-control-mapbox-token",
+    name: "mapbox",
+    option: "mapboxAccessToken",
+  },
+  {
+    className: "basemap-control-protomaps-key",
+    name: "protomaps",
+    option: "protomapsApiKey",
+  },
+  {
+    className: "basemap-control-stadia-key",
+    name: "stadia",
+    option: "stadiaApiKey",
+  },
+  {
+    className: "basemap-control-tianditu-key",
+    name: "tianditu",
+    option: "tiandituApiKey",
+  },
+  {
+    className: "basemap-control-tomtom-key",
+    name: "tomtom",
+    option: "tomtomApiKey",
+  },
   { className: "basemap-control-here-key", name: "here", option: "hereApiKey" },
-  { className: "basemap-control-google-key", name: "google", option: "googleMapsApiKey" },
-  { className: "basemap-control-amazon-key", name: "amazon", option: "amazonApiKey" },
-  { className: "basemap-control-aws-region", name: "aws-region", option: "awsRegion" },
+  {
+    className: "basemap-control-google-key",
+    name: "google",
+    option: "googleMapsApiKey",
+  },
+  {
+    className: "basemap-control-amazon-key",
+    name: "amazon",
+    option: "amazonApiKey",
+  },
+  {
+    className: "basemap-control-aws-region",
+    name: "aws-region",
+    option: "awsRegion",
+  },
 ] as const satisfies readonly {
   className: string;
   name: string;
@@ -155,18 +202,117 @@ function getSavedPanelCredentials(
  * field deletes the saved key, letting an env-configured one apply again.
  * Returns a disposer.
  */
-function persistPanelCredentials(app: GeoLibreAppAPI, container: HTMLElement): () => void {
+function persistPanelCredentials(
+  app: GeoLibreAppAPI,
+  container: HTMLElement,
+  onBeforePersist: (option: PanelCredentialOption, value: string) => void,
+  onPersistResult: (persisted: boolean) => void,
+): () => void {
   const handleInput = (event: Event) => {
     const input = event.target as HTMLInputElement | null;
     const wrapper = input?.parentElement;
     if (!input || !wrapper) return;
     const field = PANEL_CREDENTIAL_FIELDS.find((f) => wrapper.classList.contains(f.className));
-    // The result is ignored: on a failed write the host keeps the key for this
-    // session and raises the credential-storage warning on desktop.
-    if (field) app.credentials?.set(field.name, input.value.trim());
+    if (!field) return;
+    const trimmed = input.value.trim();
+    // Update the tracked control credentials before notifying the host, so a
+    // synchronous runtime-env refresh triggered by `app.credentials.set` sees
+    // the new value and skips rebuilding the input the user is typing into.
+    onBeforePersist(field.option, trimmed);
+    const persisted = app.credentials ? app.credentials.set(field.name, trimmed) : true;
+    onPersistResult(persisted);
   };
   container.addEventListener("input", handleInput);
   return () => container.removeEventListener("input", handleInput);
+}
+
+const STORAGE_NOTE_CLASS = "basemap-control-settings-storage-note";
+
+/**
+ * Show where the Basemaps API keys view persists credentials (OS keychain on
+ * Tauri, browser localStorage on the web, or session-only when a write fails).
+ * The upstream control rebuilds the panel body when switching into the API
+ * keys view, so this observes the panel container and updates the note in place.
+ */
+function attachCredentialStorageNote(
+  app: GeoLibreAppAPI,
+  container: HTMLElement,
+): { dispose: () => void; setSessionOnly: (sessionOnly: boolean) => void } {
+  if (!app.credentials) {
+    return { dispose: () => {}, setSessionOnly: () => {} };
+  }
+  const t = createPluginTranslator(app, BASEMAP_CONTROL_PLUGIN_ID);
+  let sessionOnly = false;
+  const noteText = () => {
+    const location = app.credentials?.location();
+    if (location === "session") {
+      return t(
+        "apiKeysStorageSession",
+        "Keys entered here are kept in memory for this page session only, never in browser storage or project files. They are cleared when the page session ends and must be re-entered next session.",
+      );
+    }
+    if (sessionOnly) {
+      return t(
+        "apiKeysStorageSessionOnly",
+        "Credential storage is unavailable; keys entered here will last only until this session closes.",
+      );
+    }
+    return location === "keychain"
+      ? t(
+          "apiKeysStorageKeychain",
+          "Keys entered here are saved in your system keychain, never in project files.",
+        )
+      : t(
+          "apiKeysStorageBrowser",
+          "Keys entered here are saved in this browser's local storage, never in project files. Scripts running on this site can read local storage.",
+        );
+  };
+  const syncNote = () => {
+    const intro = container.querySelector<HTMLElement>(".basemap-control-settings-intro");
+    if (!intro) return;
+    let note = container.querySelector<HTMLElement>(`.${STORAGE_NOTE_CLASS}`);
+    const text = noteText();
+    if (!note) {
+      note = container.ownerDocument.createElement("p");
+      note.className = STORAGE_NOTE_CLASS;
+      note.textContent = text;
+      intro.insertAdjacentElement("afterend", note);
+    } else if (note.textContent !== text) {
+      note.textContent = text;
+    }
+  };
+  syncNote();
+  const observer =
+    typeof MutationObserver !== "undefined"
+      ? new MutationObserver(() => {
+          syncNote();
+        })
+      : null;
+  observer?.observe(container, { childList: true, subtree: true });
+  // linkedom's click handler may not trigger a stubbed MutationObserver in
+  // unit tests, so also re-check right after a view toggle click.
+  const handleClick = () => syncNote();
+  container.addEventListener("click", handleClick);
+  const handleModeChange = () => syncNote();
+  if (typeof window !== "undefined") {
+    window.addEventListener("geolibre:credential-storage-mode-changed", handleModeChange);
+  }
+  const stopLocale = app.onLocaleChange?.(() => syncNote());
+  return {
+    dispose: () => {
+      observer?.disconnect();
+      container.removeEventListener("click", handleClick);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("geolibre:credential-storage-mode-changed", handleModeChange);
+      }
+      stopLocale?.();
+    },
+    setSessionOnly: (next) => {
+      if (sessionOnly === next) return;
+      sessionOnly = next;
+      syncNote();
+    },
+  };
 }
 
 const PANEL_ID = "basemaps-panel";
@@ -201,6 +347,14 @@ export function setBasemapControlLabels(next: Partial<BasemapControlLabels>): vo
 }
 
 let basemapControl: BasemapControl | null = null;
+/**
+ * Credentials currently held by the live `basemapControl` instance (from its
+ * constructor options, runtime-env updates, or direct typing in the panel).
+ * Comparing against this before invoking upstream `set*` methods prevents a
+ * redundant `_renderContent()` rebuild that would destroy an active API-key
+ * input and drop focus while the user types.
+ */
+let appliedControlCredentials: Partial<Record<PanelCredentialOption, string>> = {};
 let thumbnails: ReturnType<typeof installBasemapThumbnails> | null = null;
 // GeoLibre layer ids of registered raster basemaps, keyed by basemap id. In
 // multiple mode several raster basemaps can be registered at once.
@@ -214,8 +368,6 @@ const registeredRasterLayers = new Map<string, string>();
 // opengeos/GeoLibre#913.
 let styleChangeFallback: { attemptedUrl: string; previousUrl: string } | null = null;
 
-export const BASEMAP_CONTROL_PLUGIN_ID = "maplibre-gl-basemap-control";
-
 /**
  * The live BasemapControl instance while the plugin is active, or null when it
  * is deactivated. Mirrors getActiveTimeSliderControl; used by tests to assert
@@ -226,10 +378,8 @@ export function getActiveBasemapControl(): BasemapControl | null {
 }
 
 export const maplibreBasemapControlPlugin: GeoLibrePlugin = {
-  id: BASEMAP_CONTROL_PLUGIN_ID,
-  name: "Basemaps",
-  version: "0.3.0",
-  engines: ["maplibre", "mapbox"],
+  ...builtInPluginProperties("maplibre-gl-basemap-control"),
+
   activate: (app: GeoLibreAppAPI) => {
     if (!getControlMap(app) || !app.registerRightPanel || !app.openRightPanel) return false;
     unregisterPanel = app.registerRightPanel({
@@ -239,7 +389,8 @@ export const maplibreBasemapControlPlugin: GeoLibrePlugin = {
       defaultWidth: 340,
       deactivatePluginOnClose: true,
       render: (container) => {
-        const control = new BasemapControl(getBasemapControlOptions(app));
+        const initialCredentials = getProviderCredentials(app);
+        const control = new BasemapControl(getBasemapControlOptions(app, initialCredentials));
         control.on("basemapchange", (event) => {
           handleBasemapChange(app, event);
         });
@@ -253,7 +404,18 @@ export const maplibreBasemapControlPlugin: GeoLibrePlugin = {
           app.closeRightPanel?.(PANEL_ID),
         );
         if (!unmount) return;
-        const stopPersistingCredentials = persistPanelCredentials(app, container);
+        const storageNote = attachCredentialStorageNote(app, container);
+        appliedControlCredentials = { ...initialCredentials };
+        const stopPersistingCredentials = persistPanelCredentials(
+          app,
+          container,
+          (option, value) => {
+            appliedControlCredentials[option] = value;
+          },
+          (persisted) => {
+            storageNote.setSessionOnly(!persisted);
+          },
+        );
         basemapControl = control;
         addRuntimeEnvListener(app);
         // Re-link raster basemap layers restored from a reopened project (or kept
@@ -285,6 +447,7 @@ export const maplibreBasemapControlPlugin: GeoLibrePlugin = {
         });
         control.expand();
         return () => {
+          storageNote.dispose();
           stopPersistingCredentials();
           releaseControl();
           unmount();
@@ -319,6 +482,7 @@ function releaseControl(): void {
   thumbnails = null;
   unmountMapControlFromPanel(basemapControl);
   basemapControl = null;
+  appliedControlCredentials = {};
   // Drop any pending style-failure fallback so a later reactivation cannot
   // act on it against a fresh control instance.
   styleChangeFallback = null;
@@ -344,8 +508,25 @@ export function withoutMainlandChinaBasemaps(
 }
 
 /**
- * The basemap catalog options: the control's defaults, plus Mapbox Standard on
- * the Mapbox renderer, minus the mainland-China providers when the deployment
+ * Whether the Cesium globe can render a catalog basemap. Every raster tile
+ * source renders directly as an imagery layer, and style entries render when
+ * {@link basemapToCesiumImagery} translates their URL to a concrete imagery
+ * analogue (OpenFreeMap and supported Protomaps flavors) rather than falling
+ * back to `"default"`. Unsupported vector-only styles and `vector-overlay`
+ * entries (such as `mapbox-traffic`) are excluded.
+ */
+export function isCesiumSupportedBasemap(basemap: BasemapDefinition): boolean {
+  if (basemap.source.type === "raster") return true;
+  if (basemap.source.type === "style" || basemap.source.type === "vector-style") {
+    return basemapToCesiumImagery(basemap.source.url).kind !== "default";
+  }
+  return false;
+}
+
+/**
+ * The basemap catalog options: the control's defaults (filtered to globe-safe
+ * raster and translated style basemaps on Cesium), plus Mapbox Standard on the
+ * Mapbox renderer, minus the mainland-China providers when the deployment
  * disabled regional basemaps.
  *
  * @param app - The host app API.
@@ -354,6 +535,15 @@ export function withoutMainlandChinaBasemaps(
 function getBasemapCatalogOptions(
   app: GeoLibreAppAPI,
 ): Pick<BasemapControlOptions, "basemaps" | "includeDefaultBasemaps"> {
+  const blockRegional = useAppStore.getState().regionalBasemapPolicy === "block";
+  const isCesium = isCesiumHost(app);
+  if (isCesium) {
+    const base = blockRegional ? withoutMainlandChinaBasemaps(DEFAULT_BASEMAPS) : DEFAULT_BASEMAPS;
+    return {
+      includeDefaultBasemaps: false,
+      basemaps: base.filter(isCesiumSupportedBasemap),
+    };
+  }
   const extra: BasemapDefinition[] = app.getMapboxMap?.()
     ? [
         {
@@ -368,7 +558,7 @@ function getBasemapCatalogOptions(
         },
       ]
     : [];
-  if (useAppStore.getState().regionalBasemapPolicy === "block") {
+  if (blockRegional) {
     return {
       includeDefaultBasemaps: false,
       basemaps: [...withoutMainlandChinaBasemaps(DEFAULT_BASEMAPS), ...extra],
@@ -377,7 +567,10 @@ function getBasemapCatalogOptions(
   return extra.length > 0 ? { basemaps: extra } : {};
 }
 
-function getBasemapControlOptions(app: GeoLibreAppAPI): BasemapControlOptions {
+function getBasemapControlOptions(
+  app: GeoLibreAppAPI,
+  credentials = getProviderCredentials(app),
+): BasemapControlOptions {
   return {
     ...getBasemapCatalogOptions(app),
     collapsed: false,
@@ -391,7 +584,7 @@ function getBasemapControlOptions(app: GeoLibreAppAPI): BasemapControlOptions {
     // just reports a missing-key error instead of loading tiles. Amazon is
     // spread only when its key is set, so an unset key leaves the control's own
     // region default in place.
-    ...getProviderCredentials(app),
+    ...credentials,
     // A style basemap (e.g. OpenFreeMap 3D) swaps the whole map style and so
     // discards every stacked raster basemap. In stack mode that silently wiped
     // a carefully assembled stack, so confirm before the rasters are lost. See
@@ -435,27 +628,120 @@ function addRuntimeEnvListener(app: GeoLibreAppAPI): void {
   const handleRuntimeEnvChange = () => {
     if (!basemapControl) return;
     // A key saved in the panel still wins over env (see getProviderCredentials).
+    // Only invoke upstream setters when a value actually changed: every setter
+    // calls `_renderContent()`, which rebuilds the panel DOM and drops focus
+    // from an API-key input the user is actively typing into.
     const credentials = getProviderCredentials(app);
-    basemapControl.setGoogleMapsApiKey(credentials.googleMapsApiKey);
-    basemapControl.setTomTomApiKey(credentials.tomtomApiKey);
-    basemapControl.setHereApiKey(credentials.hereApiKey);
+    if ((appliedControlCredentials.googleMapsApiKey ?? "") !== credentials.googleMapsApiKey) {
+      appliedControlCredentials.googleMapsApiKey = credentials.googleMapsApiKey;
+      basemapControl.setGoogleMapsApiKey(credentials.googleMapsApiKey);
+    }
+    if ((appliedControlCredentials.tomtomApiKey ?? "") !== credentials.tomtomApiKey) {
+      appliedControlCredentials.tomtomApiKey = credentials.tomtomApiKey;
+      basemapControl.setTomTomApiKey(credentials.tomtomApiKey);
+    }
+    if ((appliedControlCredentials.hereApiKey ?? "") !== credentials.hereApiKey) {
+      appliedControlCredentials.hereApiKey = credentials.hereApiKey;
+      basemapControl.setHereApiKey(credentials.hereApiKey);
+    }
     // The rest are pushed only when set, so an unrelated env change never clears
     // a key typed in the panel this session. The Amazon region is left undefined
     // when unset, keeping the control's own default.
-    if (credentials.amazonApiKey) {
+    if (
+      credentials.amazonApiKey &&
+      (appliedControlCredentials.amazonApiKey !== credentials.amazonApiKey ||
+        appliedControlCredentials.awsRegion !== credentials.awsRegion)
+    ) {
+      appliedControlCredentials.amazonApiKey = credentials.amazonApiKey;
+      appliedControlCredentials.awsRegion = credentials.awsRegion;
       basemapControl.setAmazonCredentials(credentials.amazonApiKey, credentials.awsRegion);
     }
-    if (credentials.protomapsApiKey) basemapControl.setProtomapsApiKey(credentials.protomapsApiKey);
-    if (credentials.stadiaApiKey) basemapControl.setStadiaApiKey(credentials.stadiaApiKey);
-    if (credentials.mapboxAccessToken) {
+    if (
+      credentials.protomapsApiKey &&
+      appliedControlCredentials.protomapsApiKey !== credentials.protomapsApiKey
+    ) {
+      appliedControlCredentials.protomapsApiKey = credentials.protomapsApiKey;
+      basemapControl.setProtomapsApiKey(credentials.protomapsApiKey);
+    }
+    if (
+      credentials.stadiaApiKey &&
+      appliedControlCredentials.stadiaApiKey !== credentials.stadiaApiKey
+    ) {
+      appliedControlCredentials.stadiaApiKey = credentials.stadiaApiKey;
+      basemapControl.setStadiaApiKey(credentials.stadiaApiKey);
+    }
+    if (
+      credentials.mapboxAccessToken &&
+      appliedControlCredentials.mapboxAccessToken !== credentials.mapboxAccessToken
+    ) {
+      appliedControlCredentials.mapboxAccessToken = credentials.mapboxAccessToken;
       basemapControl.setMapboxAccessToken(credentials.mapboxAccessToken);
     }
-    if (credentials.tiandituApiKey) basemapControl.setTiandituApiKey(credentials.tiandituApiKey);
+    if (
+      credentials.tiandituApiKey &&
+      appliedControlCredentials.tiandituApiKey !== credentials.tiandituApiKey
+    ) {
+      appliedControlCredentials.tiandituApiKey = credentials.tiandituApiKey;
+      basemapControl.setTiandituApiKey(credentials.tiandituApiKey);
+    }
+  };
+
+  const handleSessionCleared = () => {
+    if (!basemapControl) return;
+    // Re-sync every provider key including cleared (`""`) values so a bfcache
+    // restore cannot keep using expired session-only keys held by the control.
+    const credentials = getProviderCredentials(app);
+    const nextGoogle = credentials.googleMapsApiKey ?? "";
+    if ((appliedControlCredentials.googleMapsApiKey ?? "") !== nextGoogle) {
+      appliedControlCredentials.googleMapsApiKey = nextGoogle;
+      basemapControl.setGoogleMapsApiKey(nextGoogle);
+    }
+    const nextTomTom = credentials.tomtomApiKey ?? "";
+    if ((appliedControlCredentials.tomtomApiKey ?? "") !== nextTomTom) {
+      appliedControlCredentials.tomtomApiKey = nextTomTom;
+      basemapControl.setTomTomApiKey(nextTomTom);
+    }
+    const nextHere = credentials.hereApiKey ?? "";
+    if ((appliedControlCredentials.hereApiKey ?? "") !== nextHere) {
+      appliedControlCredentials.hereApiKey = nextHere;
+      basemapControl.setHereApiKey(nextHere);
+    }
+    const nextAmazon = credentials.amazonApiKey ?? "";
+    if (
+      (appliedControlCredentials.amazonApiKey ?? "") !== nextAmazon ||
+      appliedControlCredentials.awsRegion !== credentials.awsRegion
+    ) {
+      appliedControlCredentials.amazonApiKey = nextAmazon;
+      appliedControlCredentials.awsRegion = credentials.awsRegion;
+      basemapControl.setAmazonCredentials(nextAmazon, credentials.awsRegion);
+    }
+    const nextProtomaps = credentials.protomapsApiKey ?? "";
+    if ((appliedControlCredentials.protomapsApiKey ?? "") !== nextProtomaps) {
+      appliedControlCredentials.protomapsApiKey = nextProtomaps;
+      basemapControl.setProtomapsApiKey(nextProtomaps);
+    }
+    const nextStadia = credentials.stadiaApiKey ?? "";
+    if ((appliedControlCredentials.stadiaApiKey ?? "") !== nextStadia) {
+      appliedControlCredentials.stadiaApiKey = nextStadia;
+      basemapControl.setStadiaApiKey(nextStadia);
+    }
+    const nextMapbox = credentials.mapboxAccessToken ?? "";
+    if ((appliedControlCredentials.mapboxAccessToken ?? "") !== nextMapbox) {
+      appliedControlCredentials.mapboxAccessToken = nextMapbox;
+      basemapControl.setMapboxAccessToken(nextMapbox);
+    }
+    const nextTianditu = credentials.tiandituApiKey ?? "";
+    if ((appliedControlCredentials.tiandituApiKey ?? "") !== nextTianditu) {
+      appliedControlCredentials.tiandituApiKey = nextTianditu;
+      basemapControl.setTiandituApiKey(nextTianditu);
+    }
   };
 
   window.addEventListener("geolibre:runtime-env-change", handleRuntimeEnvChange);
+  window.addEventListener("geolibre:session-credentials-cleared", handleSessionCleared);
   removeRuntimeEnvListener = () => {
     window.removeEventListener("geolibre:runtime-env-change", handleRuntimeEnvChange);
+    window.removeEventListener("geolibre:session-credentials-cleared", handleSessionCleared);
   };
 }
 
@@ -550,9 +836,9 @@ function registerRasterBasemap(
     return;
   }
 
-  // Keep the provider-resolved source so Mapbox can restore the adopted layer
-  // after a style reload without requesting literal credential placeholders.
-  const nativeSource = app.getMapboxMap?.()?.getStyle()?.sources[managedRaster.sourceId];
+  // Keep the provider-resolved source so Mapbox, MapLibre and Cesium can
+  // restore the adopted layer without requesting literal credential placeholders.
+  const nativeSource = getControlMap(app)?.getStyle()?.sources[managedRaster.sourceId];
   app.registerExternalNativeLayer({
     id: layerId,
     name: basemap.name,
@@ -564,7 +850,10 @@ function registerRasterBasemap(
       scheme: basemap.source.scheme,
       sourceId: managedRaster.sourceId,
       tileSize: basemap.source.tileSize ?? 256,
-      tiles: nativeSource?.type === "raster" ? nativeSource.tiles : basemap.source.tiles,
+      tiles:
+        nativeSource?.type === "raster" && nativeSource.tiles
+          ? nativeSource.tiles
+          : basemap.source.tiles,
       type: "raster",
     },
     nativeLayerIds: [managedRaster.layerId],

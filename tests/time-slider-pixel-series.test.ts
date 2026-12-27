@@ -5,9 +5,13 @@ import {
   downsampleSteps,
   ordinalSteps,
   type PixelTimeSeriesResult,
+  queryPixelTimeSeries,
+  registerPixelSeriesReader,
   seriesToFeatureCollection,
+  stepAxisIndices,
   valueAtBand,
 } from "../packages/plugins/src/plugins/time-slider-pixel-series";
+import { provideTimeSliderRuntime } from "../packages/plugins/src/time-slider-state";
 
 describe("downsampleSteps", () => {
   it("keeps every step when under the cap", () => {
@@ -217,5 +221,66 @@ describe("seriesToFeatureCollection", () => {
     ]);
     assert.equal(collection.features.length, 6);
     assert.equal(collection.features[3].properties?.label, "Point 2");
+  });
+});
+
+describe("stepAxisIndices", () => {
+  // A monthly cube's axis (mid-month), stepped by a month-granularity timeline.
+  const axis = [Date.UTC(2000, 0, 16), Date.UTC(2000, 1, 15), Date.UTC(2000, 2, 16)];
+
+  it("snaps each timeline step to the nearest slice, as the slider does", () => {
+    const steps = [new Date(Date.UTC(2000, 0, 1)), new Date(Date.UTC(2000, 2, 1))];
+    assert.deepEqual(stepAxisIndices(steps, axis), { perStep: [0, 1], unique: [0, 1] });
+  });
+
+  it("reads a slice once when several steps snap to it", () => {
+    // A daily timeline over a monthly cube.
+    const steps = [1, 5, 10].map((day) => new Date(Date.UTC(2000, 0, day)));
+    assert.deepEqual(stepAxisIndices(steps, axis), { perStep: [0, 0, 0], unique: [0] });
+  });
+
+  it("marks steps unreadable when the axis has no usable value", () => {
+    const steps = [new Date(Date.UTC(2000, 0, 1))];
+    assert.deepEqual(stepAxisIndices(steps, [Number.NaN]), { perStep: [-1], unique: [] });
+  });
+});
+
+describe("queryPixelTimeSeries", () => {
+  it("reads each step of a timeline range", async () => {
+    type Runtime = Parameters<typeof provideTimeSliderRuntime>[0];
+    const control = {
+      getSources: () => [{ id: "stack", name: "Stack", type: "xyz", url: "unused" }],
+      getState: () => ({
+        startDate: new Date("2020-01-01T00:00:00Z"),
+        endDate: new Date("2020-03-01T00:00:00Z"),
+        interval: 1,
+        granularity: "month",
+      }),
+    };
+    provideTimeSliderRuntime({
+      getActiveTimeSliderControl: () => control,
+      applyTimeSliderConfig: () => false,
+    } as unknown as Runtime);
+    const unregister = registerPixelSeriesReader(() => async (date) => ({
+      url: "https://example.com/stack",
+      bands: [{ index: 1, name: null, value: date.getUTCMonth(), isNodata: false }],
+    }));
+    try {
+      const result = await queryPixelTimeSeries([0, 0]);
+      assert.deepEqual(
+        result.series[0].points.map((point) => [point.date, point.bands[0].value]),
+        [
+          ["2020-01-01", 0],
+          ["2020-02-01", 1],
+          ["2020-03-01", 2],
+        ],
+      );
+    } finally {
+      unregister();
+      provideTimeSliderRuntime({
+        getActiveTimeSliderControl: () => null,
+        applyTimeSliderConfig: () => false,
+      } as unknown as Runtime);
+    }
   });
 });

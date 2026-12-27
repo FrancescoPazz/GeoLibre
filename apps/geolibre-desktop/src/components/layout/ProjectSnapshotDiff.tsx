@@ -39,7 +39,10 @@ interface ProjectSnapshotDiffProps {
    * Restores one layer from `base`; returns true on success. Offered only
    * when comparing against the current project.
    */
-  onRestoreLayer?: (snapshot: ProjectHistorySnapshot, layerId: string) => boolean;
+  onRestoreLayer?: (
+    snapshot: ProjectHistorySnapshot,
+    layerId: string,
+  ) => boolean | Promise<boolean>;
 }
 
 type DiffResult =
@@ -179,6 +182,7 @@ export function ProjectSnapshotDiff({
             content: getCurrentProjectContent,
           });
         } catch (error) {
+          if (cancelled) return;
           // Serializing the live project can fail on its own (a project too
           // large to serialize throws RangeError), which is not the
           // snapshot's fault.
@@ -206,7 +210,14 @@ export function ProjectSnapshotDiff({
       }
       // Always read oldest to newest, whichever row was picked first.
       const [older, newer] = other.createdAt < base.createdAt ? [other, base] : [base, other];
-      const outcome = await client.compare(source(older), source(newer));
+      let outcome;
+      try {
+        outcome = await client.compare(source(older), source(newer));
+      } catch {
+        if (cancelled) return;
+        settle({ ok: false, error: "snapshot" });
+        return;
+      }
       settle(
         outcome.ok
           ? {
@@ -228,8 +239,8 @@ export function ProjectSnapshotDiff({
   // date, and a restore must act on what the user is looking at.
   const restoreLayer =
     !computing && result?.ok && result.againstCurrent && onRestoreLayer
-      ? (layer: LayerDiff) => {
-          if (onRestoreLayer(base, layer.id)) {
+      ? async (layer: LayerDiff) => {
+          if (await onRestoreLayer(base, layer.id)) {
             setRestoredName(layer.name);
             setRevision((value) => value + 1);
           }

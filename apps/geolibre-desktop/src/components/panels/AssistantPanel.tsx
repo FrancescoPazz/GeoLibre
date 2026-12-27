@@ -5,12 +5,13 @@ import {
   AlertCircle,
   Eraser,
   Loader2,
+  MapPin,
   Mic,
   Send,
   Settings,
-  ShieldAlert,
   Sparkles,
   Square,
+  TriangleAlert,
   Volume2,
   VolumeX,
   Wrench,
@@ -28,13 +29,30 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { AssistantSession } from "../../lib/assistant/agent";
+import {
+  ASSISTANT_BRIEFING_EVENT,
+  ASSISTANT_PROMPT_EVENT,
+  consumePendingAssistantBriefing,
+  consumePendingAssistantPrompt,
+} from "../../lib/assistant-prompt-request";
+import {
+  briefingRadiusForViewport,
+  buildAreaBriefing,
+  buildSpatialBriefingLabels,
+  type AreaBriefing,
+} from "../../lib/spatial-briefing";
 import { renderAssistantMarkdown } from "../../lib/assistant/markdown";
 import { isOllamaNetworkFailure, withOllamaOriginHint } from "../../lib/assistant/ollama";
 import { configForProfile, selectActiveAssistantProfile } from "../../lib/assistant/profiles";
 import { openReplyLink } from "../../lib/assistant/reply-links";
 import { isSendKey } from "../../lib/assistant/send-key";
+import {
+  followsAfterScroll,
+  isAtLiveEdge,
+  maxScrollTop,
+} from "../../lib/assistant/transcript-follow";
 import { openExternalLink } from "../../lib/open-external";
-import { openSettingsSection } from "../layout/SettingsDialog";
+import { openSettingsSection } from "../layout/settings/settings-sections";
 import { bedrockAuthFromConfig, hasModelPicker } from "../../lib/assistant/model-discovery";
 import { ProviderModelPicker } from "../ProviderModelPicker";
 import { useChatGptStatus } from "../../hooks/useChatGptStatus";
@@ -58,9 +76,17 @@ import {
   listAssistantActivatablePlugins,
 } from "../../hooks/usePlugins";
 import { shouldIgnoreVoiceButtonClick, useVoiceCommands } from "../../hooks/useVoiceCommands";
-import type { VoiceMode, VoiceStatus } from "../../lib/assistant/voice-session";
 // Paired with MapCanvas so it suspends pointer interaction while dragging.
 import { PANEL_RESIZE_END_EVENT, PANEL_RESIZE_START_EVENT } from "../../lib/panel-resize";
+import {
+  describeTool,
+  loadStored,
+  saveStored,
+  voiceStatusKey,
+  type Turn,
+} from "./assistant-panel/assistant-helpers";
+import { CodeApprovalOverlay } from "./assistant-panel/CodeApprovalOverlay";
+import { SpatialBriefingCard } from "./assistant-panel/SpatialBriefingCard";
 
 const DEFAULT_PANEL_HEIGHT = 360;
 const MIN_PANEL_HEIGHT = 160;
@@ -96,72 +122,8 @@ const SETUP_PROVIDERS: ReadonlyArray<{
   { id: "custom", envs: ["OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_MODEL"] },
 ];
 
-/** Read a persisted string setting, ignoring storage failures. */
-function loadStored(key: string): string | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-/** Persist a string setting; ignore quota/privacy-mode failures. */
-function saveStored(key: string, value: string): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // Best-effort persistence only.
-  }
-}
-
-/** One rendered line in the conversation transcript. */
-interface Turn {
-  /** Stable, monotonic id — used as the React key and to target updates. */
-  id: number;
-  role: "user" | "assistant" | "tool" | "error";
-  text: string;
-  /** Tool name for `role === "tool"`. */
-  tool?: string;
-  /** Whether the fast path routed this call instead of the model. */
-  routed?: boolean;
-  /** Whether a tool call errored. */
-  failed?: boolean;
-}
-
 interface AssistantPanelProps {
   mapControllerRef: RefObject<MapEngine | null>;
-}
-
-/** Short human-readable summary of a finished tool call. */
-function describeTool(name: string, input: unknown): string {
-  if (name === "run_sql" && input && typeof input === "object") {
-    const sql = (input as { sql?: string }).sql;
-    if (sql) return sql;
-  }
-  if (input && typeof input === "object" && Object.keys(input).length > 0) {
-    try {
-      return JSON.stringify(input);
-    } catch {
-      return "";
-    }
-  }
-  return "";
-}
-
-/**
- * The catalog key describing what voice mode is doing right now.
- *
- * The strip reports the *turn*, not just that the microphone is on: push-to-talk
- * says how to send, an open mic says it is listening, and a run in flight keeps
- * saying so, because those are the moments a user wonders whether it heard them.
- */
-function voiceStatusKey(status: VoiceStatus, mode: VoiceMode | null) {
-  if (status === "executing") return "assistant.voice.working" as const;
-  if (status === "speaking") return "assistant.voice.speaking" as const;
-  if (mode === "push-to-talk") return "assistant.voice.releaseToSend" as const;
-  return "assistant.voice.listening" as const;
 }
 
 /**
@@ -179,6 +141,15 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
 
   const sectionRef = useRef<HTMLElement>(null);
   const outputRef = useRef<HTMLDivElement>(null);
+  // Whether the transcript follows new output. It does while the reader is at
+  // the bottom; scrolling up to reread stops it, and scrolling back down,
+  // sending a prompt or clearing the chat starts it again.
+  const followOutputRef = useRef(true);
+  // The transcript's scroll offset and max scroll offset at its last
+  // observation, to tell a reader scroll up from the panel's own scroll to
+  // the bottom or a browser clamp after shrinking content.
+  const lastScrollTopRef = useRef(0);
+  const lastMaxScrollTopRef = useRef(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // Session-local prompt history. `null` means the user is editing a fresh
   // draft; otherwise it is the recalled entry's index.
@@ -205,6 +176,8 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
   const [height, setHeight] = useState(DEFAULT_PANEL_HEIGHT);
 
   const [turns, setTurns] = useState<Turn[]>([]);
+  const [activeBriefing, setActiveBriefing] = useState<AreaBriefing | null>(null);
+  const [briefingRevealSeq, setBriefingRevealSeq] = useState(0);
   const [input, setInput] = useState("");
   const [running, setRunning] = useState(false);
   // Loads the ChatGPT sign-in once; a change fires the runtime-env event the
@@ -417,14 +390,61 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
     session.setSelection(activeProfile ?? null);
   }, [activeProfile, session, running]);
 
-  // Keep the latest turn in view. Skip when there is no conversation (e.g. the
-  // no-key setup card) so its heading stays pinned to the top instead of being
-  // scrolled out of view.
+  // Keep the latest turn in view while the reader is following it, so a
+  // streaming reply doesn't pull someone back down who scrolled up to reread.
+  // Skip when there is no conversation (e.g. the no-key setup card) so its
+  // heading stays pinned to the top instead of being scrolled out of view.
   useEffect(() => {
-    if (turns.length === 0) return;
+    if (turns.length === 0 || !followOutputRef.current) return;
     const el = outputRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    // Honour a reader scroll-up that has already moved scrollTop even if its
+    // scroll event has not been dispatched yet.
+    followOutputRef.current = followsAfterScroll(
+      true,
+      el,
+      lastScrollTopRef.current,
+      lastMaxScrollTopRef.current,
+    );
+    if (!followOutputRef.current) return;
+    el.scrollTop = el.scrollHeight;
+    // This scroll's event fires a frame later. Measure the reader's next scroll
+    // from where it left the transcript, so a scroll up in between still counts.
+    lastScrollTopRef.current = el.scrollTop;
+    lastMaxScrollTopRef.current = maxScrollTop(el);
   }, [turns]);
+
+  // Scroll the transcript to the top once per explicit briefing activation so
+  // the newly staged SpatialBriefingCard and its "Ask assistant" action are
+  // immediately visible even at the bottom of a long conversation, without
+  // interfering with subsequent streaming replies.
+  useEffect(() => {
+    if (briefingRevealSeq === 0) return;
+    const el = outputRef.current;
+    if (!el) return;
+    followOutputRef.current = false;
+    el.scrollTop = 0;
+    lastScrollTopRef.current = 0;
+    lastMaxScrollTopRef.current = maxScrollTop(el);
+  }, [briefingRevealSeq]);
+
+  // Making the panel taller can bring the bottom into view without a scroll
+  // event (when nothing needed clamping), so a resize that reaches the bottom
+  // starts following again. A resize never stops it: one that shrinks the
+  // panel while following is caught up by the next streamed chunk.
+  useEffect(() => {
+    const el = outputRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (isAtLiveEdge(el)) {
+        followOutputRef.current = true;
+        lastScrollTopRef.current = el.scrollTop;
+        lastMaxScrollTopRef.current = maxScrollTop(el);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   // Links in a reply open outside the app instead of navigating its webview
   // (system browser on the desktop, new tab on the web); see openReplyLink.
@@ -443,6 +463,89 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
       el.removeEventListener("auxclick", onClick);
     };
   }, []);
+
+  // Mirror of `input` for the mount-once hand-off listener below, so it can
+  // read the composer's draft without re-registering on every keystroke.
+  const inputValueRef = useRef(input);
+  useEffect(() => {
+    inputValueRef.current = input;
+  }, [input]);
+  // Set when a handed-off prompt was just placed in the composer, so the effect
+  // after it can focus the composer once React has rendered the new text.
+  const revealDraftRef = useRef(false);
+
+  const stageDraftPrompt = useCallback((pending: string) => {
+    // The prompt replaces the composer's content, so park a draft in progress
+    // in the prompt history first: Arrow Up brings it back. While Arrow Up is
+    // showing a recalled entry, the typed draft is held in promptDraftRef and
+    // the composer may hold an edited copy of the entry; park both.
+    const history = promptHistoryRef.current;
+    const recallIndex = promptHistoryIndexRef.current;
+    const visible = inputValueRef.current.trim();
+    const candidates =
+      recallIndex === null
+        ? [visible]
+        : [promptDraftRef.current.trim(), visible === history[recallIndex]?.trim() ? "" : visible];
+    for (const draft of candidates) {
+      if (draft && draft !== pending.trim() && history.at(-1) !== draft) history.push(draft);
+    }
+    promptHistoryIndexRef.current = null;
+    promptDraftRef.current = pending;
+    // A repeat request for the text already in the composer changes no state,
+    // so the reveal effect would not run and a set flag would fire on the
+    // next keystroke instead. Arm it only when the text changes, or while the
+    // code-approval dialog holds focus (the effect re-runs when it closes).
+    const awaitingApproval = codeQueueRef.current.length > 0;
+    revealDraftRef.current = awaitingApproval || pending !== inputValueRef.current;
+    setInput(pending);
+    if (!awaitingApproval) inputRef.current?.focus();
+  }, []);
+
+  // Take a prompt drafted elsewhere (the SQL Workspace's Fix and Explain
+  // buttons) or an "Explain This Area" spatial briefing from MapContextMenu:
+  // consume a parked request on mount (the panel was closed when it was
+  // requested) and apply later requests while mounted via the event. The prompt
+  // becomes the composer's draft and is not sent — a run spends the user's
+  // provider credits, so sending stays their call. With no provider configured
+  // the composer is not rendered yet; the draft waits in state and is there once
+  // the setup card gives way to it.
+  useEffect(() => {
+    const applyPendingPrompt = () => {
+      const pending = consumePendingAssistantPrompt();
+      if (pending === null) return;
+      stageDraftPrompt(pending);
+    };
+    const applyPendingBriefing = () => {
+      const pending = consumePendingAssistantBriefing();
+      if (pending === null) return;
+      setActiveBriefing(pending);
+      setBriefingRevealSeq((seq) => seq + 1);
+      stageDraftPrompt(pending.promptMarkdown);
+    };
+    applyPendingPrompt();
+    applyPendingBriefing();
+    window.addEventListener(ASSISTANT_PROMPT_EVENT, applyPendingPrompt);
+    window.addEventListener(ASSISTANT_BRIEFING_EVENT, applyPendingBriefing);
+    return () => {
+      window.removeEventListener(ASSISTANT_PROMPT_EVENT, applyPendingPrompt);
+      window.removeEventListener(ASSISTANT_BRIEFING_EVENT, applyPendingBriefing);
+    };
+  }, [stageDraftPrompt]);
+
+  const explainCurrentArea = useCallback(() => {
+    const engine = mapControllerRef.current;
+    const store = useAppStore.getState();
+    const view = engine?.readView();
+    const center = view?.center ?? store.mapView.center;
+    const zoom = view?.zoom ?? store.mapView.zoom;
+    const radiusMeters = briefingRadiusForViewport(engine?.getViewBounds(), zoom);
+    const briefing = buildAreaBriefing(center, radiusMeters, store.layers, {
+      labels: buildSpatialBriefingLabels(t),
+    });
+    setActiveBriefing(briefing);
+    setBriefingRevealSeq((seq) => seq + 1);
+    stageDraftPrompt(briefing.promptMarkdown);
+  }, [mapControllerRef, stageDraftPrompt, t]);
 
   /**
    * Runs one prompt through the agent and streams it into the transcript.
@@ -480,6 +583,12 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
     // generator from a stopped/cleared run can no longer corrupt a new one.
     const userId = (turnIdRef.current += 1);
     const assistantId = (turnIdRef.current += 1);
+    // Sending is a request to see the answer, wherever the reader had scrolled.
+    followOutputRef.current = true;
+    if (outputRef.current) {
+      lastScrollTopRef.current = outputRef.current.scrollTop;
+      lastMaxScrollTopRef.current = maxScrollTop(outputRef.current);
+    }
     setTurns((prev) => [
       ...prev,
       { id: userId, role: "user", text: prompt },
@@ -495,6 +604,29 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
               turn.id === assistantId ? { ...turn, text: turn.text + event.text } : turn,
             ),
           );
+        } else if (event.type === "warning") {
+          const warningId = (turnIdRef.current += 1);
+          const warningText = t("assistant.ollamaContextWarning", {
+            estimated: event.estimatedTokens,
+            contextLength: event.contextLength,
+            model: event.modelId,
+            recommended: event.recommendedContextLength,
+          });
+          setTurns((prev) => {
+            const index = prev.findIndex((turn) => turn.id === assistantId);
+            if (index < 0) return prev;
+            const next = [...prev];
+            // A pre-flight warning arrives before reply text and goes above the
+            // reply; a post-flight warning (cold start) goes below the reply so
+            // it lands right in view at the bottom of the transcript.
+            const insertAt = prev[index].text.length === 0 ? index : index + 1;
+            next.splice(insertAt, 0, {
+              id: warningId,
+              role: "warning",
+              text: warningText,
+            });
+            return next;
+          });
         } else {
           const label = describeTool(event.name, event.input);
           const detail = event.error ? (label ? `${label} — ${event.error}` : event.error) : label;
@@ -632,6 +764,10 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
   // message starts fresh), stopping any in-flight run first.
   const clearConversation = () => {
     stop();
+    followOutputRef.current = true;
+    lastScrollTopRef.current = 0;
+    lastMaxScrollTopRef.current = 0;
+    setActiveBriefing(null);
     setTurns([]);
     session.reset();
   };
@@ -782,11 +918,29 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
     prevShowSetupRef.current = showSetup;
   }, [showSetup]);
 
+  // Focus the composer on a handed-off draft and show it from its first line.
+  // Re-checked when the setup card gives way to the composer, which is when a
+  // draft handed off before a provider was configured first has a textarea.
+  // Focusing a textarea scrolls to the caret at the end, which would leave only
+  // the closing lines of the quoted query in the two visible rows; the opening
+  // instruction is what tells the user what they are about to send.
+  // Deferred while the code-approval dialog is open, so focus stays in its
+  // trap; re-checked when the queue empties.
+  useEffect(() => {
+    if (!revealDraftRef.current) return;
+    if (codeQueue.length > 0) return;
+    const el = inputRef.current;
+    if (!el) return;
+    revealDraftRef.current = false;
+    el.focus();
+    el.scrollTop = 0;
+  }, [input, showSetup, codeQueue.length]);
+
   return (
     <section
       ref={sectionRef}
       aria-label={t("assistant.title")}
-      className="relative flex shrink-0 flex-col border-t bg-card"
+      className="geolibre-bottom-panel relative flex shrink-0 flex-col border-t bg-card"
       style={{ height }}
     >
       <div
@@ -862,6 +1016,16 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
           ) : null}
           <Button
             variant="ghost"
+            size="sm"
+            className="h-8 gap-1 px-2 text-xs"
+            title={t("assistant.briefing.explainViewportHint")}
+            onClick={explainCurrentArea}
+          >
+            <MapPin className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{t("assistant.briefing.explainArea")}</span>
+          </Button>
+          <Button
+            variant="ghost"
             size="icon"
             className="h-8 w-8"
             title={t("assistant.clear")}
@@ -883,8 +1047,40 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
 
       <div
         ref={outputRef}
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          followOutputRef.current = followsAfterScroll(
+            followOutputRef.current,
+            el,
+            lastScrollTopRef.current,
+            lastMaxScrollTopRef.current,
+          );
+          lastScrollTopRef.current = el.scrollTop;
+          lastMaxScrollTopRef.current = maxScrollTop(el);
+        }}
         className="flex-1 space-y-2 overflow-auto px-3 py-2 text-sm leading-relaxed"
       >
+        {activeBriefing ? (
+          <SpatialBriefingCard
+            briefing={activeBriefing}
+            canSend={hasKey && !running}
+            onSend={(promptMarkdown) => {
+              // Preserve any unsent composer edits in prompt history before
+              // running the briefing card's prompt so Arrow Up can recall them.
+              const editedDraft = inputValueRef.current.trim();
+              const history = promptHistoryRef.current;
+              if (
+                editedDraft &&
+                editedDraft !== promptMarkdown.trim() &&
+                history.at(-1) !== editedDraft
+              ) {
+                history.push(editedDraft);
+              }
+              void runPrompt(promptMarkdown);
+            }}
+            onDismiss={() => setActiveBriefing(null)}
+          />
+        ) : null}
         {showSetup ? (
           // No provider yet: show only the setup card. The capability blurb and
           // input box stay hidden until a provider is configured, so we never
@@ -953,6 +1149,18 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
                     ) : null}
                     {turn.text ? ` · ${turn.text}` : ""}
                   </span>
+                </div>
+              );
+            }
+            if (turn.role === "warning") {
+              return (
+                <div
+                  key={turn.id}
+                  role="status"
+                  className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{turn.text}</span>
                 </div>
               );
             }
@@ -1146,99 +1354,5 @@ export function AssistantPanel({ mapControllerRef }: AssistantPanelProps) {
         />
       ) : null}
     </section>
-  );
-}
-
-/**
- * Modal shown before the assistant runs a `run_python` / `run_maplibre_js`
- * snippet. Displays the code and requires an explicit decision, with an opt-in
- * to skip the prompt for the rest of the session.
- */
-function CodeApprovalOverlay({
-  tool,
-  code,
-  onDecide,
-}: {
-  tool: "run_python" | "run_maplibre_js";
-  code: string;
-  onDecide: (approved: boolean, alwaysAllow: boolean) => void;
-}) {
-  const { t } = useTranslation();
-  const [alwaysAllow, setAlwaysAllow] = useState(false);
-  const language = tool === "run_python" ? "Python" : "JavaScript";
-  // Move focus to the safe default (Decline) when the prompt opens so keyboard
-  // users land inside the dialog, and let Escape dismiss it as a decline.
-  const dialogRef = useRef<HTMLDivElement>(null);
-  const declineRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    declineRef.current?.focus();
-  }, []);
-  return (
-    <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/80 p-4">
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("assistant.codeApprovalTitle")}
-        className="flex max-h-full w-full max-w-md flex-col gap-3 rounded-lg border bg-card p-4 shadow-lg"
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.stopPropagation();
-            onDecide(false, false);
-            return;
-          }
-          // Trap Tab within this security-critical dialog so a keyboard user
-          // can't move focus to background controls while the prompt is open.
-          if (event.key === "Tab") {
-            const focusables = dialogRef.current?.querySelectorAll<HTMLElement>(
-              'button, input, [href], [tabindex]:not([tabindex="-1"])',
-            );
-            if (!focusables || focusables.length === 0) return;
-            const first = focusables[0];
-            const last = focusables[focusables.length - 1];
-            const active = document.activeElement;
-            if (event.shiftKey && active === first) {
-              event.preventDefault();
-              last.focus();
-            } else if (!event.shiftKey && active === last) {
-              event.preventDefault();
-              first.focus();
-            }
-          }
-        }}
-      >
-        <div className="flex items-center gap-2">
-          <ShieldAlert className="h-4 w-4 text-amber-500" />
-          <span className="text-sm font-semibold">{t("assistant.codeApprovalTitle")}</span>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          {t("assistant.codeApprovalBody", { language })}
-        </p>
-        <pre className="max-h-48 overflow-auto rounded border bg-muted p-2 text-xs">
-          <code>{code}</code>
-        </pre>
-        <label className="flex items-center gap-2 text-xs text-muted-foreground">
-          <input
-            type="checkbox"
-            checked={alwaysAllow}
-            onChange={(event) => setAlwaysAllow(event.target.checked)}
-          />
-          {t("assistant.codeApprovalAlways")}
-        </label>
-        <div className="flex justify-end gap-2">
-          <Button
-            ref={declineRef}
-            size="sm"
-            variant="outline"
-            onClick={() => onDecide(false, false)}
-          >
-            {t("assistant.codeApprovalDecline")}
-          </Button>
-          <Button size="sm" onClick={() => onDecide(true, alwaysAllow)}>
-            {t("assistant.codeApprovalRun")}
-          </Button>
-        </div>
-      </div>
-    </div>
   );
 }

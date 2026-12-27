@@ -162,11 +162,11 @@ geoparquet, duckdb-query, deckgl-viz, video, image
 
 **科学数据格式：**
 
-| 格式             | 支持范围                                                                                                                                                                                |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Zarr**         | 远程 store URL，或本地文件夹。变量和维度选择器会显示真实坐标值。_本地文件夹在浏览器里需要 File System Access API，Firefox / Safari 用不了_                                              |
-| **NetCDF / HDF** | 两条路：远程走 **kerchunk 引用 JSON + HTTP Range**（云优化 NetCDF）；本地支持 `.nc .nc4 .cdf .h5 .hdf5`（NetCDF-3 走 netcdfjs，NetCDF-4/HDF5 走 h5wasm）。**HDF4 的 `.hdf` 明确不支持** |
-| **COG**          | 见栅格一节                                                                                                                                                                              |
+| 格式 | 支持范围 |
+|---|---|
+| **Zarr** | 远程 store URL，或本地文件夹。变量和维度选择器会显示真实坐标值。_本地文件夹在浏览器里需要 File System Access API，Firefox / Safari 用不了_ |
+| **NetCDF / HDF** | 三条路：远程走 **kerchunk 引用 JSON + HTTP Range**（云优化 NetCDF）；直接给出远程文件的 URL（NetCDF-4/HDF5 通过 HTTP Range 按需读取，NetCDF-3 整个下载，上限 256 MB）；本地支持 `.nc .nc4 .cdf .h5 .hdf5`（NetCDF-3 走 netcdfjs，NetCDF-4/HDF5 走 h5wasm）。**HDF4 的 `.hdf` 明确不支持** |
+| **COG** | 见栅格一节 |
 
 **在线数据目录（打开就能浏览的）：**
 
@@ -198,13 +198,14 @@ geoparquet, duckdb-query, deckgl-viz, video, image
 
 这条容易被忽略，但决定了你能不能将它集成到现有工作流中。
 
-| 格式                          | 扩展名                         | 方向                                                                                              |
-| ----------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------- |
-| GeoLibre 工程                 | `.geolibre` / `.geolibre.json` | 读 + 写                                                                                           |
-| **QGIS 工程**                 | `.qgz` `.qgs`                  | **只能导入**。用 DOMParser 解析 XML，不执行任何 QGIS 代码；只导入它认识的 17 种矢量格式和 GeoTIFF |
-| **Mapbox GL / MapLibre 样式** | `.json`                        | 导入 + 导出                                                                                       |
-| **OGC SLD**                   | `.sld` `.xml`                  | 导入 + 导出                                                                                       |
-| **QGIS QML**                  | `.qml`                         | 导入 + 导出                                                                                       |
+| 格式 | 扩展名 | 方向 |
+|---|---|---|
+| GeoLibre 工程 | `.geolibre` / `.geolibre.json` | 读 + 写 |
+| **QGIS 工程** | `.qgz` `.qgs` | **只能导入**。用 DOMParser 解析 XML，不执行任何 QGIS 代码；只导入它认识的 17 种矢量格式和 GeoTIFF |
+| **Mapbox GL / MapLibre 样式** | `.json` | 导入 + 导出 |
+| **OGC SLD** | `.sld` `.xml` | 导入 + 导出 |
+| **QGIS QML** | `.qml` | 导入 + 导出 |
+| **ArcGIS Pro 图层文件** | `.lyrx` | **只能导入**，支持单一符号、单字段唯一值，以及未归一化且无排除条件的分级色彩渲染器；其他渲染器以及使用 Arcade 表达式的上述渲染器会按名称拒绝 |
 
 > **关键启发：** 你在 QGIS 里配好的符号化可以搬过来，反过来也行。样式导入的格式是**按内容判断的，不看扩展名**——扔个改错后缀的文件也能认出来。
 

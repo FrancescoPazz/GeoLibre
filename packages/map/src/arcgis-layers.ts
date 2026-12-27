@@ -10,6 +10,8 @@ import {
   extrusionHeightValue,
   generatorCircleRadiusValue,
   isAdoptedVectorAwaitingFeatures,
+  isUniformOriginWmtsTms,
+  isWmtsLayerConfig,
   geojsonHasZCoordinates,
   heatmapRampColors,
   labelFieldTextField,
@@ -18,9 +20,18 @@ import {
   resolveLayerTileAddress,
   styleValue,
   transformGeojsonElevation,
+  ARCGIS_VALUE_ARROW_MAX_LENGTH,
+  VALUE_ARROW_EDGE,
+  VALUE_ARROW_STEPS,
+  valueArrowRotation,
+  valueArrowSettings,
+  valueArrowStep,
+  valueArrowSvg,
   type GeoLibreLayer,
   type LabelAnchor,
   type LayerStyle,
+  type ValueArrowSettings,
+  type WmtsLayerConfig,
 } from "@geolibre/core";
 import { createExpression, featureFilter } from "@maplibre/maplibre-gl-style-spec";
 import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
@@ -48,8 +59,11 @@ import {
 import {
   buildGeneratedGeometry,
   buildInvertedMask,
+  buildValueArrowPoints,
   lineDecorationColorValue,
   mapboxRenderableMask,
+  VALUE_ARROW_BEARING_PROPERTY,
+  VALUE_ARROW_VALUE_PROPERTY,
 } from "./derived-geometry";
 import { arcgisLineDecorationSymbol, hasLineDecoration } from "./arcgis-line-decoration";
 import { classifyLayer, hasLayerKindSupport, type SupportedLayerKinds } from "./layer-kind";
@@ -93,6 +107,8 @@ export const ARCGIS_HEIGHT_FIELD = "gl__height";
  */
 export const ARCGIS_BASE_FIELD = "gl__base";
 export const ARCGIS_WEIGHT_FIELD = "gl__weight";
+/** Degrees clockwise from north a symbol points, read by its rotation visual variable. */
+export const ARCGIS_BEARING_FIELD = "gl__bearing";
 
 /** The SDK's geometry kinds a GeoJSONLayer can hold; one layer per kind. */
 export type ArcgisGeometryKind = "point" | "polyline" | "polygon";
@@ -140,12 +156,11 @@ export type ArcgisRendererJson =
       visualVariables?: ArcgisVisualVariableJson[];
     };
 
-/** A renderer visual variable; only the extrusion height's size variable occurs. */
-export interface ArcgisVisualVariableJson {
-  type: "size";
-  field: string;
-  valueUnit: "meters";
-}
+/** A renderer visual variable: the extrusion height's size, or an arrow's bearing. */
+export type ArcgisVisualVariableJson =
+  | { type: "size"; field: string; valueUnit: "meters" }
+  | { type: "rotation"; rotationType: "geographic"; field: string }
+  | { type: "rotation"; rotationType: "geographic"; valueExpression: string };
 
 export interface ArcgisLabelingJson {
   labelExpressionInfo: { expression: string };
@@ -233,6 +248,7 @@ export type ArcgisBlendMode = "normal" | "multiply" | "screen" | "lighten" | "pl
 const ARCGIS_RASTER_PLAN_KINDS: ReadonlySet<ArcgisLayerPlan["kind"]> = new Set([
   "web-tile",
   "template-tile",
+  "wmts-matrix",
   "wms",
   "tile-service",
   "map-image",
@@ -310,6 +326,11 @@ export type ArcgisLayerPlan = ArcgisPlanBase &
       }
     | ({ kind: "template-tile"; copyright?: string } & ArcgisTileTemplateSource)
     | {
+        kind: "wmts-matrix";
+        wmts: WmtsLayerConfig;
+        copyright?: string;
+      }
+    | {
         kind: "wms";
         url: string;
         sublayers: { name: string }[];
@@ -335,6 +356,9 @@ export type ArcgisLayerPlan = ArcgisPlanBase &
     | { kind: "tile-service"; url: string }
     | { kind: "map-image"; url: string }
     | { kind: "imagery"; url: string }
+    | { kind: "scene-layer"; url: string }
+    | { kind: "integrated-mesh-3d-tiles"; url: string }
+    | { kind: "point-cloud-layer"; url: string }
     /** A tiled imagery layer whose cache holds raw (LERC) pixel values. */
     | {
         kind: "imagery-tile";
@@ -687,6 +711,13 @@ export function filterToSql(filter: unknown): string | null {
       }
       const field = sqlField(left);
       if (!field) return null;
+      // The numeric quick filter's blank guard (`quick-filters.ts`):
+      // `to-string` turns null into "", which SQL does not, and `<> ''` on a
+      // numeric column is a type error (PostgreSQL) or reads '' as 0 (SQL
+      // Server). A numeric column cannot hold '', so IS NOT NULL is the guard.
+      if (op === "!=" && right === "" && Array.isArray(left) && left[0] === "to-string") {
+        return `${field} IS NOT NULL`;
+      }
       if (right === null) {
         if (op === "==") return `${field} IS NULL`;
         if (op === "!=") return `${field} IS NOT NULL`;
@@ -1559,9 +1590,87 @@ function invertedMaskPart(
 }
 
 /**
+ * The geometry generator's arrows as a companion part: one picture per length
+ * and color, with the arrow's tail in the middle, since the SDK places and
+ * turns a picture by its middle. A bearing is read from its own field, which
+ * the SDK turns with a flat map (for a scene, see `partRenderer` in
+ * `arcgis-engine-layers.ts`); any other direction is drawn into the picture.
+ */
+function valueArrowParts(
+  source: FeatureCollection,
+  settings: ValueArrowSettings,
+): ArcgisGeoJsonPart[] {
+  const hasBearing = settings.direction === "bearing";
+  // ArcGIS caps PictureMarkerSymbol width and height at 200px, scaling larger
+  // images down. Keep the longest arrow within that box so every step stays
+  // proportional instead of flattening long arrows to the same length.
+  const maxLength = Math.min(settings.maxLength, ARCGIS_VALUE_ARROW_MAX_LENGTH);
+  const symbols = new Map<string, ArcgisSymbolJson>();
+  const arrows: { step: number; feature: Feature }[] = [];
+  for (const point of buildValueArrowPoints(source, settings).features) {
+    const value = point.properties?.[VALUE_ARROW_VALUE_PROPERTY] as number;
+    const step = valueArrowStep(settings, value);
+    if (step === 0) continue;
+    const id = `${value < 0 ? "n" : "p"}${step}`;
+    const rotation = valueArrowRotation(settings, value);
+    if (!symbols.has(id)) {
+      const length = (maxLength * step) / VALUE_ARROW_STEPS;
+      const svg = valueArrowSvg(
+        length,
+        settings.width,
+        value < 0 ? settings.negativeColor : settings.positiveColor,
+        hasBearing ? 0 : rotation,
+        true,
+      );
+      const size = `${2 * (length + VALUE_ARROW_EDGE)}px`;
+      symbols.set(id, {
+        type: "picture-marker",
+        url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`,
+        width: size,
+        height: size,
+      });
+    }
+    const bearing = (point.properties?.[VALUE_ARROW_BEARING_PROPERTY] as number) + rotation;
+    arrows.push({
+      step,
+      feature: {
+        ...point,
+        properties: {
+          [ARCGIS_SYMBOL_FIELD]: id,
+          ...(hasBearing ? { [ARCGIS_BEARING_FIELD]: bearing } : {}),
+        },
+      },
+    });
+  }
+  if (arrows.length === 0) return [];
+  // Short arrows last, so on top, where a long one would hide them.
+  arrows.sort((a, b) => b.step - a.step);
+  return [
+    {
+      geometryType: "point",
+      features: { type: "FeatureCollection", features: arrows.map(({ feature }) => feature) },
+      renderer: {
+        type: "unique-value",
+        field: ARCGIS_SYMBOL_FIELD,
+        uniqueValueInfos: [...symbols].map(([value, symbol]) => ({ value, symbol })),
+        ...(hasBearing
+          ? {
+              visualVariables: [
+                { type: "rotation", rotationType: "geographic", field: ARCGIS_BEARING_FIELD },
+              ],
+            }
+          : {}),
+      },
+      interactive: false,
+    },
+  ];
+}
+
+/**
  * The geometry generator's output (centroids, bounding boxes, convex hulls or
  * buffers) as companion parts: polygons in the generator's fill and stroke,
- * centroids as circles sized by its radius (constant or proportional).
+ * centroids as circles sized by its radius (constant or proportional). Arrows
+ * are {@link valueArrowParts}.
  */
 function generatedGeometryParts(
   source: FeatureCollection,
@@ -1570,6 +1679,10 @@ function generatedGeometryParts(
 ): ArcgisGeoJsonPart[] {
   const type = styleValue(style, "geometryGenerator");
   if (type === "none") return [];
+  if (type === "arrow") {
+    const settings = valueArrowSettings(style);
+    return settings ? valueArrowParts(source, settings) : [];
+  }
   const generated = buildGeneratedGeometry(
     source,
     type,
@@ -1957,27 +2070,39 @@ function isArcgisExternalDeckLayer(layer: GeoLibreLayer): boolean {
   }
 }
 
-/** Store layers are immutable records, so the answer is memoized per object. */
-const supportedLayerCache = new WeakMap<GeoLibreLayer, boolean>();
+/** Store layers are immutable records, so the answer is memoized per `(deckOverlay, scene)` pair. */
+const supportedLayerCaches = [
+  new WeakMap<GeoLibreLayer, boolean>(),
+  new WeakMap<GeoLibreLayer, boolean>(),
+  new WeakMap<GeoLibreLayer, boolean>(),
+  new WeakMap<GeoLibreLayer, boolean>(),
+] as const;
 
 /**
  * Whether the ArcGIS engine can draw a layer. The layer panels badge the rest
  * before the engine's error banner would report them.
  */
-export function isArcgisSupportedLayer(layer: GeoLibreLayer, deckOverlay = true): boolean {
-  if (isArcgisExternalDeckLayer(layer)) return deckOverlay;
-  const cached = supportedLayerCache.get(layer);
+export function isArcgisSupportedLayer(
+  layer: GeoLibreLayer,
+  deckOverlay = true,
+  scene = false,
+): boolean {
+  const cache = supportedLayerCaches[(scene ? 2 : 0) | (deckOverlay ? 1 : 0)];
+  const cached = cache.get(layer);
   if (cached !== undefined) return cached;
   let supported = true;
-  if (isArcgisPluginLayer(layer)) supported = false;
-  else {
+  if (!scene && isArcgisExternalDeckLayer(layer)) {
+    supported = deckOverlay;
+  } else if (!scene && isArcgisPluginLayer(layer)) {
+    supported = false;
+  } else {
     try {
-      compileArcgisLayer(layer, { probe: true });
+      compileArcgisLayer(layer, { probe: true, deckOverlay, scene });
     } catch {
       supported = false;
     }
   }
-  supportedLayerCache.set(layer, supported);
+  cache.set(layer, supported);
   return supported;
 }
 
@@ -2028,7 +2153,9 @@ function tileTemplateToken(template: string | undefined): string | undefined {
   }
 }
 
-const ARCGIS_SERVICE = /\/(FeatureServer|MapServer|ImageServer)(?:\/\d+)?\/?(?:\?|$)/i;
+const ARCGIS_SERVICE =
+  /\/(FeatureServer|MapServer|ImageServer|SceneServer)(?:\/(?:layers\/)?\d+)?\/?(?:\?|$)/i;
+const ARCGIS_SCENE_SERVER = /\/SceneServer(?:\/(?:layers\/)?\d+)?\/?(?:\?|$)/i;
 
 const zarrSignatures = new WeakMap<GeoLibreLayer["source"], string>();
 const zarrManifestIds = new WeakMap<object, number>();
@@ -2081,6 +2208,30 @@ export function compileArcgisLayer(
     effect: arcgisRasterEffect(style),
     blendMode: arcgisBlendMode(style),
   };
+  // Native 3D SceneView layers (I3S SceneLayer, OGC 3D Tiles IntegratedMesh3DTilesLayer,
+  // and PointCloudLayer) render directly inside SceneView without needing deck.gl.
+  if (options.scene === true) {
+    const rawUrl =
+      typeof layer.source.url === "string"
+        ? layer.source.url
+        : typeof layer.sourcePath === "string"
+          ? layer.sourcePath
+          : undefined;
+    if (layer.type === "3d-tiles" && rawUrl) {
+      if (layer.metadata.sourceKind === "arcgis-i3s" || ARCGIS_SCENE_SERVER.test(rawUrl)) {
+        const isPointCloud = /point\s*cloud/i.test(String(layer.metadata.arcgisLayerType ?? ""));
+        return { ...base, kind: isPointCloud ? "point-cloud-layer" : "scene-layer", url: rawUrl };
+      }
+      return { ...base, kind: "integrated-mesh-3d-tiles", url: rawUrl };
+    }
+    if (layer.type === "lidar" && rawUrl && ARCGIS_SCENE_SERVER.test(rawUrl)) {
+      return { ...base, kind: "point-cloud-layer", url: rawUrl };
+    }
+    if (layer.type === "arcgis" && rawUrl && ARCGIS_SCENE_SERVER.test(rawUrl)) {
+      const isPointCloud = /point\s*cloud/i.test(String(layer.metadata.arcgisLayerType ?? ""));
+      return { ...base, kind: isPointCloud ? "point-cloud-layer" : "scene-layer", url: rawUrl };
+    }
+  }
   if (isArcgisExternalDeckLayer(layer)) {
     if (options.deckOverlay === false)
       throw new Error("deck.gl layers require a flat ArcGIS map or local scene");
@@ -2147,6 +2298,8 @@ export function compileArcgisLayer(
     const serviceUrl = url ?? (typeof layer.sourcePath === "string" ? layer.sourcePath : undefined);
     if (!serviceUrl || !ARCGIS_SERVICE.test(serviceUrl))
       throw new Error("ArcGIS layer has no service URL the ArcGIS renderer can load");
+    if (ARCGIS_SCENE_SERVER.test(serviceUrl))
+      throw new Error("ArcGIS SceneServer layers require a 3D SceneView");
     // A FeatureServer, or one MapServer sublayer (`MapServer/2`): a feature
     // layer the SDK's FeatureLayer loads and queries directly. A MapImageLayer
     // pointed at a sublayer would request `/export` from it and fail.
@@ -2261,6 +2414,20 @@ export function compileArcgisLayer(
   const proxied = proxyWmsTiles(layer.type, tiles);
   if (layer.type === "wms" && tiles.length && isWmsGetMap(tiles[0]) && proxied[0] === tiles[0])
     return { ...base, kind: "wms", ...wmsLayerFromTemplate(proxied[0]) };
+  if (
+    layer.type === "wmts" &&
+    isWmtsLayerConfig(layer.source.wmts) &&
+    isUniformOriginWmtsTms({
+      identifier: layer.source.wmts.tileMatrixSetId,
+      supportedCrs: layer.source.wmts.crs,
+      epsgCode: layer.source.wmts.epsgCode,
+      tileMatrices: layer.source.wmts.tileMatrices,
+    })
+  ) {
+    const copyright =
+      typeof layer.source.attribution === "string" ? { copyright: layer.source.attribution } : {};
+    return { ...base, kind: "wmts-matrix", wmts: layer.source.wmts, ...copyright };
+  }
   if (classifyLayer(layer) === "raster-tiles" && (tiles.length || url)) {
     const addressed = resolveLayerTileAddress(layer, proxied.length ? proxied : [url!]);
     const templates = addressed.tiles;

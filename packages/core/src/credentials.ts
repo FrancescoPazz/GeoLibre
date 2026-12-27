@@ -1,4 +1,5 @@
 import { isHeaderReferenceOnly } from "./header-references";
+import projectConstants from "./project-constants.json";
 import type { GeoLibreProject, LayerConnection } from "./types";
 
 /**
@@ -47,33 +48,10 @@ export const PROJECT_CREDENTIAL_FIELDS = {
  * custom HTML panel the user authored by hand (`ComponentHtmlGuiEntryState`),
  * so it can carry anything, including a URL with a token in it. It is dropped
  * like any unknown blob. Mirrored by `PUBLISHABLE_PLUGIN_SETTINGS` in
- * `python/src/geolibre/project.py`; the two must agree.
+ * `python/src/geolibre/project/credentials.py`; the two must agree.
  */
-export const PUBLISHABLE_PLUGIN_SETTINGS: Readonly<Record<string, readonly string[] | null>> = {
-  "maplibre-gl-swipe": null,
-  "maplibre-gl-components": ["legend", "colorbar"],
-  // This is the source of truth for dock-owned temporal layers. Dropping it
-  // leaves only their external-native store mirrors in a shared project; those
-  // mirrors contain a MapLibre source id, not enough information to recreate
-  // the COG/mosaic/tiles for a recipient. The retained blob is still passed
-  // through redactConfigurationValue below, including every source URL.
-  "maplibre-gl-time-slider": null,
-  // Feed toggles (one boolean per feed) plus a numeric clock speed — no URLs,
-  // no keys, nothing user-authored. Listed as a whole blob rather than by key
-  // because the feed set grows with every new feed; an enumerated list would
-  // silently start counting each new toggle as a credential, which is the bug
-  // this entry fixes. Still swept by redactConfigurationValue below.
-  "gods-eye-view": null,
-  // Point class edits keyed by (node key, index): compressed numbers, no
-  // user text. Source URLs are values, so the sweep below still scrubs a
-  // credentialed one.
-  "geolibre-point-cloud-annotation": null,
-  // The server URL, the map's publish key and a layer-id-to-dataset-key map.
-  // The sub-keys are listed rather than the blob, so a key a later change stores
-  // here is dropped instead of published. Publish keys are identifiers, not
-  // credentials.
-  "maplibre-gl-geolens": ["serverUrl", "mapKey", "layerKeys"],
-};
+export const PUBLISHABLE_PLUGIN_SETTINGS: Readonly<Record<string, readonly string[] | null>> =
+  projectConstants.PUBLISHABLE_PLUGIN_SETTINGS;
 
 export interface CredentialRedactionResult {
   project: GeoLibreProject;
@@ -185,6 +163,7 @@ const URL_CREDENTIAL_PARAMS = new Set(
   [
     ...PROJECT_CREDENTIAL_FIELDS.layerConfiguration,
     "key",
+    "tk",
     "sig",
     "se",
     "sp",
@@ -192,6 +171,18 @@ const URL_CREDENTIAL_PARAMS = new Set(
     "sr",
     "st",
     "skoid",
+    "sktid",
+    "skt",
+    "ske",
+    "sks",
+    "skv",
+    "scid",
+    "awsaccesskeyid",
+    "googleaccessid",
+    "access_key",
+    "secret_key",
+    "private_key",
+    "x-api-key",
   ].map(normalizeCredentialName),
 );
 /**
@@ -207,16 +198,30 @@ export function isCredentialFieldName(name: string): boolean {
   return SENSITIVE_KEYS.has(normalizeCredentialName(name));
 }
 
-function isCredentialParam(name: string): boolean {
-  let decoded = name.replace(/\+/g, " ");
+/**
+ * A URL parameter's name as written, decoded as `URLSearchParams` decodes it:
+ * `+` as a space, then its percent escapes. A name with a malformed escape
+ * comes back as written, so it keeps its `%` and can't read as a known name.
+ */
+function decodeUrlParamName(name: string): string {
+  const spaced = name.replace(/\+/g, " ");
   try {
-    decoded = decodeURIComponent(decoded);
+    return decodeURIComponent(spaced);
   } catch {
     // Malformed names cannot match the registry, but must not break export.
+    return spaced;
   }
-  const lowered = decoded.toLowerCase();
+}
+
+function isCredentialParam(name: string): boolean {
+  const lowered = decodeUrlParamName(name).toLowerCase();
+  const normalized = normalizeCredentialName(lowered);
   return (
-    URL_CREDENTIAL_PARAMS.has(normalizeCredentialName(lowered)) || lowered.startsWith("x-amz-")
+    URL_CREDENTIAL_PARAMS.has(normalized) ||
+    lowered.startsWith("x-amz-") ||
+    lowered.startsWith("x-goog-") ||
+    normalized.startsWith("xamz") ||
+    normalized.startsWith("xgoog")
   );
 }
 
@@ -231,6 +236,81 @@ export function isCredentialUrlParam(name: string): boolean {
   return isCredentialParam(name);
 }
 
+function hasCredentialParameter(value: string): boolean {
+  return value.split("&").some((pair) => pair !== "" && isCredentialParam(pair.split("=", 1)[0]));
+}
+
+/**
+ * Whether a URL-shaped string carries userinfo (`user:pass@`) or a credential
+ * query/fragment parameter. Unlike checking `redactUrlCredentials(url) !== url`,
+ * this ignores non-secret query cleanup such as an empty trailing `&`.
+ */
+export function urlHasCredentials(value: string): boolean {
+  if (!value) return false;
+  const hashIndex = value.indexOf("#");
+  const beforeHash = hashIndex === -1 ? value : value.slice(0, hashIndex);
+  const fragment = hashIndex === -1 ? undefined : value.slice(hashIndex + 1);
+  const queryIndex = beforeHash.indexOf("?");
+  const base = queryIndex === -1 ? beforeHash : beforeHash.slice(0, queryIndex);
+  const query = queryIndex === -1 ? undefined : beforeHash.slice(queryIndex + 1);
+
+  const schemeIndex = base.indexOf("://");
+  if (schemeIndex !== -1) {
+    const authorityStart = schemeIndex + 3;
+    const authorityEnd = base.indexOf("/", authorityStart);
+    const authority = base.slice(authorityStart, authorityEnd === -1 ? undefined : authorityEnd);
+    if (authority.includes("@")) return true;
+  }
+  if (query !== undefined && hasCredentialParameter(query)) return true;
+  if (fragment !== undefined && fragment.includes("=") && hasCredentialParameter(fragment)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Whether one `name=value` pair of a URL query, as written, is a `token`
+ * parameter. ArcGIS reads parameter names in any case, so `TOKEN` counts, and
+ * the name is decoded first, so `t%6Fken` does too.
+ */
+function isTokenParam(pair: string): boolean {
+  return decodeUrlParamName(pair.split("=", 1)[0]).toLowerCase() === "token";
+}
+
+/**
+ * The token in a URL's query, as ArcGIS reads it: the first `token` parameter
+ * with a value, its name in any case or percent-encoding. An empty `token=`
+ * carries nothing, so it's passed over.
+ *
+ * @param url - The URL.
+ * @returns The token, decoded, or `undefined` when the URL has none.
+ */
+export function urlTokenParam(url: URL): string | undefined {
+  for (const pair of url.search.slice(1).split("&")) {
+    if (!isTokenParam(pair)) continue;
+    const [value] = new URLSearchParams(pair).values();
+    if (value) return value;
+  }
+  return undefined;
+}
+
+/**
+ * The URL without its `token` parameters, each read as {@link urlTokenParam}
+ * reads one, empty ones included, and with the rest of its query as written.
+ * An empty pair (`&&`) carries nothing, so it goes too.
+ *
+ * @param url - The URL.
+ * @returns The URL without them, or `null` when it has none.
+ */
+export function withoutUrlTokenParams(url: URL): string | null {
+  const pairs = url.search.slice(1).split("&").filter(Boolean);
+  const kept = pairs.filter((pair) => !isTokenParam(pair));
+  if (kept.length === pairs.length) return null;
+  const stripped = new URL(url.href);
+  stripped.search = kept.length ? `?${kept.join("&")}` : "";
+  return stripped.href;
+}
+
 function redactParameterString(value: string): string {
   return value
     .split("&")
@@ -242,7 +322,23 @@ function redactParameterString(value: string): string {
  * Remove credentials from URL-shaped values without encoding tile-template
  * placeholders such as `{z}/{x}/{y}`.
  */
-export function redactUrlCredentials(value: string): string {
+const EMBEDDED_URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
+
+function splitUnbalancedTrailingParens(url: string): [string, string] {
+  let openCount = 0;
+  for (let i = 0; i < url.length; i += 1) {
+    if (url[i] === "(") openCount += 1;
+    else if (url[i] === ")") openCount -= 1;
+  }
+  let end = url.length;
+  while (openCount < 0 && end > 0 && url[end - 1] === ")") {
+    end -= 1;
+    openCount += 1;
+  }
+  return [url.slice(0, end), url.slice(end)];
+}
+
+function redactSingleUrlCredentials(value: string): string {
   const hashIndex = value.indexOf("#");
   const beforeHash = hashIndex === -1 ? value : value.slice(0, hashIndex);
   const fragment = hashIndex === -1 ? undefined : value.slice(hashIndex + 1);
@@ -281,9 +377,48 @@ export function redactUrlCredentials(value: string): string {
   return base + (keptQuery ? `?${keptQuery}` : "") + (keptFragment ? `#${keptFragment}` : "");
 }
 
+/**
+ * Remove credentials from URL-shaped values (or free text / SQL embedding one
+ * or more URLs) without encoding tile-template placeholders such as
+ * `{z}/{x}/{y}`.
+ */
+export function redactUrlCredentials(value: string): string {
+  const firstScheme = value.indexOf("://");
+  if (firstScheme !== -1) {
+    const hasMultipleUrls = value.indexOf("://", firstScheme + 3) !== -1;
+    const isStandaloneUrl =
+      /^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !/[\s<>]/.test(value) && !hasMultipleUrls;
+    if (!isStandaloneUrl) {
+      return value.replace(EMBEDDED_URL_RE, (match) => {
+        const [candidate, trailing] = splitUnbalancedTrailingParens(match);
+        return redactSingleUrlCredentials(candidate) + trailing;
+      });
+    }
+  }
+  return redactSingleUrlCredentials(value);
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+
+/**
+ * Standard GeoJSON payload keys preserved verbatim on layer GeoJSON payloads
+ * (`layer.source`, `layer.source.data`, `layer.metadata.embeddedGeoJSON`) so
+ * feature attributes and geometries are not mutated; non-standard extra keys
+ * attached to the GeoJSON payload object are still swept for credentials.
+ */
+const GEOJSON_DATA_KEYS = new Set([
+  "type",
+  "features",
+  "geometry",
+  "properties",
+  "id",
+  "bbox",
+  "crs",
+  "geometries",
+  "coordinates",
+]);
 
 function isGeoJsonPayload(value: Record<string, unknown>): boolean {
   return (
@@ -291,6 +426,95 @@ function isGeoJsonPayload(value: Record<string, unknown>): boolean {
     value.type === "Feature" ||
     value.type === "GeometryCollection"
   );
+}
+
+/**
+ * Return a detached GeoJSON payload with non-standard extra keys (including on
+ * individual Feature entries) swept for credentials while preserving standard
+ * GeoJSON fields (including user feature `properties`) verbatim, matching the
+ * treatment of top-level `layer.geojson`.
+ */
+function redactGeoJsonPayload(
+  value: Record<string, unknown>,
+  path: string,
+  accumulator: RedactionAccumulator,
+  depth: number,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (key === "__proto__") continue;
+    const nestedPath = path ? `${path}.${key}` : key;
+    if (key === "features" && Array.isArray(nested)) {
+      if (depth >= MAX_REDACT_DEPTH) {
+        result[key] = [];
+      } else {
+        result[key] = nested.map((item, idx) =>
+          isPlainObject(item)
+            ? redactGeoJsonPayload(item, `${nestedPath}[${idx}]`, accumulator, depth + 1)
+            : structuredClone(item),
+        );
+      }
+      continue;
+    }
+    if (GEOJSON_DATA_KEYS.has(key)) {
+      result[key] = structuredClone(nested);
+      continue;
+    }
+    if (isCredentialFieldName(key)) {
+      recordRedaction(accumulator, nestedPath, nested);
+      continue;
+    }
+    result[key] = redactConfigurationValue(nested, nestedPath, accumulator, depth + 1);
+  }
+  return result;
+}
+
+function isCoordinateTree(value: unknown, depth = 0): boolean {
+  if (depth > 8) return false;
+  if (typeof value === "number") return true;
+  return Array.isArray(value) && value.every((item) => isCoordinateTree(item, depth + 1));
+}
+
+function redactLayerConfigField(
+  field: "source" | "metadata",
+  value: unknown,
+  path: string,
+  accumulator: RedactionAccumulator,
+): unknown {
+  if (!isPlainObject(value)) {
+    return redactConfigurationValue(value, path, accumulator, 0);
+  }
+  if (field === "source" && isGeoJsonPayload(value)) {
+    return redactGeoJsonPayload(value, path, accumulator, 0);
+  }
+  if (field === "source" && isPlainObject(value.data) && isGeoJsonPayload(value.data)) {
+    const rest: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k !== "data") rest[k] = v;
+    }
+    const swept = redactConfigurationValue(rest, path, accumulator, 0) as Record<string, unknown>;
+    swept.data = redactGeoJsonPayload(value.data, `${path}.data`, accumulator, 1);
+    return swept;
+  }
+  if (
+    field === "metadata" &&
+    isPlainObject(value.embeddedGeoJSON) &&
+    isGeoJsonPayload(value.embeddedGeoJSON)
+  ) {
+    const rest: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k !== "embeddedGeoJSON") rest[k] = v;
+    }
+    const swept = redactConfigurationValue(rest, path, accumulator, 0) as Record<string, unknown>;
+    swept.embeddedGeoJSON = redactGeoJsonPayload(
+      value.embeddedGeoJSON,
+      `${path}.embeddedGeoJSON`,
+      accumulator,
+      1,
+    );
+    return swept;
+  }
+  return redactConfigurationValue(value, path, accumulator, 0);
 }
 
 function redactConfigurationValue(
@@ -319,10 +543,13 @@ function redactConfigurationValue(
     );
   }
   if (!isPlainObject(value)) return value;
-  if (isGeoJsonPayload(value)) return structuredClone(value);
 
   const result: Record<string, unknown> = {};
   for (const [key, nested] of Object.entries(value)) {
+    if (key === "coordinates" && Array.isArray(nested) && isCoordinateTree(nested)) {
+      result[key] = structuredClone(nested);
+      continue;
+    }
     const nestedPath = path ? `${path}.${key}` : key;
     const normalizedKey = normalizeCredentialName(key);
     if (
@@ -331,7 +558,7 @@ function redactConfigurationValue(
     ) {
       // `Bearer ${TOKEN}` names a variable instead of carrying a secret, so it
       // survives; any other header value is dropped. Mirrors `_redact_config`
-      // in python/src/geolibre/project.py.
+      // in python/src/geolibre/project/credentials.py.
       const kept: Record<string, string> = {};
       const removed: Record<string, unknown> = {};
       for (const [name, headerValue] of Object.entries(nested)) {
@@ -343,6 +570,9 @@ function redactConfigurationValue(
       }
       if (Object.keys(removed).length > 0) recordRedaction(accumulator, nestedPath, removed);
       if (Object.keys(kept).length > 0) result[key] = kept;
+      continue;
+    }
+    if (key === "__proto__") {
       continue;
     }
     if (isCredentialFieldName(key)) {
@@ -370,7 +600,7 @@ function countLeafValues(value: unknown): number {
  * keyed by plugin id. `null` keeps the whole blob. Populated at runtime by the
  * host from the curated plugin registry, never from the project file itself,
  * so a project cannot vouch for its own state. The Python mirror in
- * `python/src/geolibre/project.py` only knows the static built-in list, so a
+ * `python/src/geolibre/project/credentials.py` only knows the static built-in list, so a
  * project redacted there still drops these plugins' state.
  */
 const registryPublishableSettings = new Map<string, readonly string[] | null>();
@@ -451,6 +681,13 @@ export function redactProjectCredentials(project: GeoLibreProject): CredentialRe
         recordRedaction(accumulator, `preferences.geocoding.${field}`, endpoint);
       }
     }
+    if ("locators" in geocoding && geocoding.locators !== undefined) {
+      geocoding.locators = redactConfigurationValue(
+        geocoding.locators,
+        "preferences.geocoding.locators",
+        accumulator,
+      ) as typeof geocoding.locators;
+    }
   }
   // The Mapbox-only style is a URL like the shared basemap and can carry an
   // access token; sweep it the same way so the save prompt counts it and a
@@ -522,7 +759,8 @@ export function redactProjectCredentials(project: GeoLibreProject): CredentialRe
     // opened. Stripping those would ship a layer that cannot render at all;
     // whether that is the right trade is tracked in the docs' caveat.
     const isNoExport = layer.capabilities?.export === false;
-    const cleanMetadata = redactConfigurationValue(
+    const cleanMetadata = redactLayerConfigField(
+      "metadata",
       layer.metadata,
       `layers[${index}].metadata`,
       accumulator,
@@ -530,15 +768,37 @@ export function redactProjectCredentials(project: GeoLibreProject): CredentialRe
     if (isNoExport && "embeddedGeoJSON" in cleanMetadata) {
       delete cleanMetadata.embeddedGeoJSON;
     }
+    const cleanDescriptiveMetadata = layer.descriptiveMetadata
+      ? {
+          ...layer.descriptiveMetadata,
+          ...(Array.isArray(layer.descriptiveMetadata.links)
+            ? {
+                links: layer.descriptiveMetadata.links.map((link, linkIndex) => {
+                  if (!link || typeof link.href !== "string") return link;
+                  const redactedHref = redactUrlCredentials(link.href);
+                  if (redactedHref === link.href) return link;
+                  recordRedaction(
+                    accumulator,
+                    `layers[${index}].descriptiveMetadata.links[${linkIndex}].href`,
+                    link.href,
+                  );
+                  return { ...link, href: redactedHref };
+                }),
+              }
+            : {}),
+        }
+      : undefined;
     return {
       ...layer,
       ...(isNoExport ? { geojson: undefined } : {}),
-      source: redactConfigurationValue(
+      source: redactLayerConfigField(
+        "source",
         layer.source,
         `layers[${index}].source`,
         accumulator,
       ) as Record<string, unknown>,
       metadata: cleanMetadata,
+      ...(cleanDescriptiveMetadata ? { descriptiveMetadata: cleanDescriptiveMetadata } : {}),
       ...(typeof layer.sourcePath === "string"
         ? {
             sourcePath: redactConfigurationValue(
@@ -559,6 +819,24 @@ export function redactProjectCredentials(project: GeoLibreProject): CredentialRe
               `layers[${index}].connection`,
               accumulator,
             ) as LayerConnection,
+          }
+        : {}),
+      ...(layer.streaming
+        ? {
+            streaming: redactConfigurationValue(
+              layer.streaming,
+              `layers[${index}].streaming`,
+              accumulator,
+            ) as typeof layer.streaming,
+          }
+        : {}),
+      ...(layer.derivation
+        ? {
+            derivation: redactConfigurationValue(
+              layer.derivation,
+              `layers[${index}].derivation`,
+              accumulator,
+            ) as typeof layer.derivation,
           }
         : {}),
     };
@@ -625,6 +903,51 @@ export function redactProjectCredentials(project: GeoLibreProject): CredentialRe
       ...(preferences ? { preferences } : {}),
       layers,
       ...(plugins ? { plugins } : {}),
+      ...(project.storymap
+        ? {
+            storymap: redactConfigurationValue(
+              project.storymap,
+              "storymap",
+              accumulator,
+            ) as typeof project.storymap,
+          }
+        : {}),
+      ...(project.models
+        ? {
+            models: redactConfigurationValue(
+              project.models,
+              "models",
+              accumulator,
+            ) as typeof project.models,
+          }
+        : {}),
+      ...(project.processingHistory
+        ? {
+            processingHistory: redactConfigurationValue(
+              project.processingHistory,
+              "processingHistory",
+              accumulator,
+            ) as typeof project.processingHistory,
+          }
+        : {}),
+      ...(project.obia
+        ? {
+            obia: redactConfigurationValue(
+              project.obia,
+              "obia",
+              accumulator,
+            ) as typeof project.obia,
+          }
+        : {}),
+      ...(project.appParameters
+        ? {
+            appParameters: redactConfigurationValue(
+              project.appParameters,
+              "appParameters",
+              accumulator,
+            ) as typeof project.appParameters,
+          }
+        : {}),
       ...(project.metadata
         ? {
             metadata: redactConfigurationValue(project.metadata, "metadata", accumulator) as Record<

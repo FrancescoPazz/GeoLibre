@@ -25,6 +25,18 @@ export const MAX_CHAT_STORAGE_BYTES = 100_000;
 export const SESSION_LOG_LIMIT = 5000;
 export const MAX_SESSION_LOG_STORAGE_BYTES = 100_000;
 export const MIN_CHAT_INTERVAL_MS = 250;
+/** Maximum time an accepted WebSocket may remain open without completing `join`. */
+export const PRE_JOIN_TIMEOUT_MS = 15_000;
+/** Tight UTF-8 byte cap applied to frames received before `join` completes. */
+export const MAX_PRE_JOIN_FRAME_BYTES = 16 * 1024;
+/** Framing headroom permitted above `maxSnapshotBytes` for post-join messages. */
+export const MAX_FRAME_OVERHEAD_BYTES = 64_000;
+/** Aggregate UTF-8 bytes allowed in a single peer's pending frame queue. */
+export const MAX_PENDING_FRAME_BYTES = 16 * 1024 * 1024;
+/** Maximum concurrent WebSocket connections allowed in a single session. */
+export const MAX_PEERS_PER_SESSION = 64;
+/** Maximum invite tokens that may be stored for a single session. */
+export const MAX_INVITES_PER_SESSION = 128;
 
 /**
  * Transport-neutral state attached to one connection. Adapters may keep this
@@ -38,8 +50,20 @@ export interface SessionParticipant {
   editOverride?: boolean;
   identity?: ParticipantIdentity | null;
   inviteToken?: string | null;
+  /** True when the invite allows more than one use (unlimited or maxUses > 1). */
+  inviteShared?: boolean;
   lastChatTs?: number;
   lastCommentTs?: number;
+  /** True when the client joined with the op-level `crdt-v1` protocol. */
+  crdt?: boolean;
+  /** True when the client negotiated binary Yjs WebSocket framing (`crdt-bin-v1`). */
+  crdtBinary?: boolean;
+  /**
+   * Set when a snapshot-protocol client was not sent the project because it
+   * outgrew the frame cap; its snapshots are refused from then on, since
+   * writing one would delete everything it never received.
+   */
+  snapshotWithheld?: boolean;
 }
 
 export function participantCanEdit(
@@ -66,21 +90,23 @@ export function participantCanEditLayer(
  * Stable-ish key a host's block and persisted edit override are recorded
  * against.
  *
- * Only the identity and invite forms are durable. The `anon:` fallback keys on
- * a `clientId` the relay mints fresh on every join, so for an anonymous guest
- * both a block and an override are forgotten the moment they reconnect. That is
- * a known limit, not an oversight: without an identity or an invite there is
- * nothing about an anonymous joiner to remember, and any client-supplied handle
- * is trivially reset. Blocking is a moderation convenience, not a security
- * boundary — see the *Moderation* section of `docs/collaboration.md`.
+ * Only the signed-in identity (`user:`) form is durable across reconnects.
+ * Single-use invites (`maxUses: 1`) key on `invite:<token>` only while unclaimed
+ * (exhausted invites are ignored on reconnect), and anonymous guests including
+ * those joining via shared multi-use invite links (`inviteShared: true`) fall
+ * back to `anon:<clientId>` so blocking or setting an edit override on one guest
+ * does not affect other guests sharing the same link. Blocking is a moderation
+ * convenience, not a security boundary; enforceable per-user bans require
+ * `requireIdentity` with a configured identity provider (see *Moderation* in
+ * `docs/collaboration.md`).
  */
 export function getParticipantKey(
-  participant: Pick<SessionParticipant, "clientId" | "identity" | "inviteToken">,
+  participant: Pick<SessionParticipant, "clientId" | "identity" | "inviteToken" | "inviteShared">,
 ): string {
   if (participant.identity?.userId) {
     return `user:${participant.identity.userId}`;
   }
-  if (participant.inviteToken) {
+  if (participant.inviteToken && !participant.inviteShared) {
     return `invite:${participant.inviteToken}`;
   }
   return `anon:${participant.clientId}`;
@@ -359,4 +385,26 @@ export function parseStoredChat(raw: unknown): CollabChatMessage[] {
     }
   }
   return Array.isArray(raw) ? raw.filter(isValidChatMessage) : [];
+}
+
+/** Minimum gap between two session-log entries for one origin's edits. */
+export const DOC_LOG_INTERVAL_MS = 30_000;
+
+/**
+ * Whether a document change from `origin` goes in the host's session log.
+ * Op-level clients send one update per edit, so logging each would rewrite
+ * the bounded log constantly and push joins and leaves out of it; one entry
+ * per origin per {@link DOC_LOG_INTERVAL_MS} keeps who-edited-when. Relay-made
+ * changes (reverts, comments) are not logged as edits. Updates `lastLogged`.
+ */
+export function shouldLogDocUpdate(
+  lastLogged: Map<string, number>,
+  origin: string,
+  now: number,
+): boolean {
+  if (origin === "relay") return false;
+  const last = lastLogged.get(origin);
+  if (last !== undefined && now - last < DOC_LOG_INTERVAL_MS) return false;
+  lastLogged.set(origin, now);
+  return true;
 }

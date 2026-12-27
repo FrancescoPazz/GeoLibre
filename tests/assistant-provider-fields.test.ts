@@ -7,6 +7,7 @@ import {
   type RuntimeEnv,
 } from "../apps/geolibre-desktop/src/lib/assistant/provider";
 import {
+  MCP_DOCS_URL,
   PROVIDER_DOCS_URL,
   PROVIDER_FIELDS,
   type ProviderField,
@@ -25,9 +26,11 @@ function envFrom(provider: AssistantProviderId, envKeys: readonly string[]): Run
   return env;
 }
 
-// A ChatGPT plan is signed in to, not configured with fields
-// (assistant-chatgpt.test.ts covers it).
-const KEYED_PROVIDER_IDS = ASSISTANT_PROVIDER_IDS.filter((provider) => provider !== "chatgpt");
+// ChatGPT (signed in) and WebGPU (zero-key opt-in local runtime) require no
+// credential fields.
+const KEYED_PROVIDER_IDS = ASSISTANT_PROVIDER_IDS.filter(
+  (provider) => provider !== "chatgpt" && provider !== "webgpu",
+);
 
 describe("PROVIDER_FIELDS", () => {
   it("defines at least one field for every keyed provider", () => {
@@ -122,5 +125,6 @@ describe("PROVIDER_FIELDS", () => {
     for (const url of Object.values(PROVIDER_DOCS_URL)) {
       assert.match(url, /^https:\/\//);
     }
+    assert.match(MCP_DOCS_URL, /^https:\/\//);
   });
 });

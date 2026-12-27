@@ -53,15 +53,25 @@ export function splitDesktopSettingsSecrets(settings: DesktopSettings): {
     publicSettings[field] = "";
   }
   publicSettings.aiProfiles = settings.aiProfiles.map((profile) => {
+    const secretKeys = new Set<string>(
+      (profile.configuredSecretKeys ?? []).filter((key) =>
+        isSecretAssistantField(profile.provider, key),
+      ),
+    );
     const fieldValues: Record<string, string> = {};
     for (const [key, value] of Object.entries(profile.fieldValues)) {
       if (!isSecretAssistantField(profile.provider, key)) {
         fieldValues[key] = value;
       } else if (value) {
         secrets[aiProfileSecretAccount(profile.id, key)] = value;
+        secretKeys.add(key);
       }
     }
-    return { ...profile, fieldValues };
+    const sortedSecretKeys = [...secretKeys].sort();
+    const { configuredSecretKeys: _ignored, ...rest } = profile;
+    return sortedSecretKeys.length > 0
+      ? { ...rest, fieldValues, configuredSecretKeys: sortedSecretKeys }
+      : { ...rest, fieldValues };
   });
   publicSettings.s3Connections = settings.s3Connections.map((connection) => {
     const stripped = { ...connection };
@@ -75,6 +85,22 @@ export function splitDesktopSettingsSecrets(settings: DesktopSettings): {
   return { publicSettings, secrets };
 }
 
+/**
+ * Removes every secret field AND `configuredSecretKeys` metadata from
+ * `settings` for browser session-only storage (issue #4183), so neither secret
+ * values nor configured-key names are written to localStorage.
+ */
+export function stripDesktopSettingsSecretsForSession(settings: DesktopSettings): DesktopSettings {
+  const { publicSettings } = splitDesktopSettingsSecrets(settings);
+  return {
+    ...publicSettings,
+    aiProfiles: publicSettings.aiProfiles.map((profile) => {
+      const { configuredSecretKeys: _ignored, ...rest } = profile;
+      return rest;
+    }),
+  };
+}
+
 /** Restores `secrets` into `settings`; secrets for unknown profiles are ignored. */
 export function mergeDesktopSettingsSecrets(
   settings: DesktopSettings,
@@ -86,12 +112,22 @@ export function mergeDesktopSettingsSecrets(
     if (value !== undefined) merged[field] = value;
   }
   merged.aiProfiles = settings.aiProfiles.map((profile) => {
+    const { configuredSecretKeys, ...rest } = profile;
     const fieldValues = { ...profile.fieldValues };
     for (const key of secretFieldKeys(profile.provider)) {
       const value = secrets[aiProfileSecretAccount(profile.id, key)];
       if (value !== undefined) fieldValues[key] = value;
     }
-    return { ...profile, fieldValues };
+    // Preserve unresolved configured-key markers when hydration misses an
+    // account (e.g. a new window booting before another window's keychain
+    // write finishes) so mount-time saves do not advertise the profile as
+    // intentionally keyless to other windows.
+    const unresolvedSecretKeys = (configuredSecretKeys ?? []).filter(
+      (key) => isSecretAssistantField(profile.provider, key) && !fieldValues[key]?.trim(),
+    );
+    return unresolvedSecretKeys.length > 0
+      ? { ...rest, fieldValues, configuredSecretKeys: unresolvedSecretKeys }
+      : { ...rest, fieldValues };
   });
   merged.s3Connections = settings.s3Connections.map((connection) => {
     const restored = { ...connection };

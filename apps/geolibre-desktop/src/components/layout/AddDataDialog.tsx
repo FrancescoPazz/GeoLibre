@@ -11,6 +11,7 @@ import { CadSource } from "./add-data/sources/CadSource";
 import { CesiumIonSource } from "./add-data/sources/CesiumIonSource";
 import { CzmlSource } from "./add-data/sources/CzmlSource";
 import { KmlSource } from "./add-data/sources/KmlSource";
+import { CityJsonSource } from "./add-data/sources/CityJsonSource";
 import { IndoorGmlSource } from "./add-data/sources/IndoorGmlSource";
 import { LandXmlSource } from "./add-data/sources/LandXmlSource";
 import { DeckVizSource } from "./add-data/sources/DeckVizSource";
@@ -20,17 +21,21 @@ import { GeoBoundariesSource } from "./add-data/sources/GeoBoundariesSource";
 import { GeoRssSource } from "./add-data/sources/GeoRssSource";
 import { GpxSource } from "./add-data/sources/GpxSource";
 import { IcebergSource } from "./add-data/sources/IcebergSource";
+import { StreamingSource } from "./add-data/sources/StreamingSource";
+import { WarehouseSource } from "./add-data/sources/WarehouseSource";
 import { RasterSource } from "./add-data/sources/RasterSource";
 import { ZarrSource } from "./add-data/sources/ZarrSource";
 import { PmtilesSource } from "./add-data/sources/PmtilesSource";
 import { MbtilesSource } from "./add-data/sources/MbtilesSource";
 import { OgcFeaturesSource } from "./add-data/sources/OgcFeaturesSource";
+import { OgcCoveragesSource } from "./add-data/sources/OgcCoveragesSource";
 import { OgcVectorTilesSource } from "./add-data/sources/OgcVectorTilesSource";
 import { PhotosSource } from "./add-data/sources/PhotosSource";
 import { PolylineSource } from "./add-data/sources/PolylineSource";
 import { PostgresSource } from "./add-data/sources/PostgresSource";
 import { MssqlSource } from "./add-data/sources/MssqlSource";
 import { VideoSource } from "./add-data/sources/VideoSource";
+import { GeoPdfSource } from "./add-data/sources/GeoPdfSource";
 import { WfsSource } from "./add-data/sources/WfsSource";
 import { WcsSource } from "./add-data/sources/WcsSource";
 import { WmsSource } from "./add-data/sources/WmsSource";
@@ -73,6 +78,11 @@ interface AddDataDialogProps {
   initialStyleUrl?: string;
   /** Search term a saved CSW connection was stored with. */
   initialKeyword?: string;
+  /**
+   * Access token for the ArcGIS source's Authentication field, such as one the
+   * Add Data hub took out of a pasted URL.
+   */
+  initialToken?: string;
   /** Group this dialog session's layers are moved into, when opened via
    * "Add data to group". */
   targetGroupId?: string | null;
@@ -92,6 +102,7 @@ function renderSource(
   initialLayer: string | undefined,
   initialStyleUrl: string | undefined,
   initialKeyword: string | undefined,
+  initialToken: string | undefined,
 ) {
   switch (kind) {
     case "xyz":
@@ -114,6 +125,8 @@ function renderSource(
       return <WmtsSource initialUrl={initialUrl} />;
     case "ogc-features":
       return <OgcFeaturesSource initialUrl={initialUrl} />;
+    case "ogc-coverages":
+      return <OgcCoveragesSource initialUrl={initialUrl} />;
     case "ogc-vector-tiles":
       return (
         <OgcVectorTilesSource
@@ -124,8 +137,12 @@ function renderSource(
       );
     case "gpx":
       return <GpxSource />;
+    case "geopdf":
+      return <GeoPdfSource />;
     case "landxml":
       return <LandXmlSource />;
+    case "cityjson":
+      return <CityJsonSource />;
     case "indoorgml":
       return <IndoorGmlSource />;
     case "georss":
@@ -133,7 +150,7 @@ function renderSource(
     case "geoboundaries":
       return <GeoBoundariesSource />;
     case "delimited-text":
-      return <DelimitedTextSource />;
+      return <DelimitedTextSource initialUrl={initialUrl} />;
     case "cad":
       return <CadSource />;
     case "gdb":
@@ -141,9 +158,9 @@ function renderSource(
     case "photos":
       return <PhotosSource />;
     case "raster":
-      return <RasterSource />;
+      return <RasterSource initialUrl={initialUrl} />;
     case "zarr":
-      return <ZarrSource />;
+      return <ZarrSource initialUrl={initialUrl} />;
     case "pmtiles":
       return <PmtilesSource initialUrl={initialUrl} />;
     case "mbtiles":
@@ -151,13 +168,17 @@ function renderSource(
     case "polyline":
       return <PolylineSource />;
     case "arcgis":
-      return <ArcGISSource initialUrl={initialUrl} />;
+      return <ArcGISSource initialUrl={initialUrl} initialToken={initialToken} />;
     case "postgres":
       return <PostgresSource initialPostgres={initialPostgres} />;
     case "mssql":
       return <MssqlSource initialMssql={initialMssql} />;
     case "iceberg":
       return <IcebergSource />;
+    case "warehouse":
+      return <WarehouseSource initialUrl={initialUrl} />;
+    case "streaming":
+      return <StreamingSource initialUrl={initialUrl} />;
     case "video":
       return <VideoSource />;
     case "deckgl-viz":
@@ -183,6 +204,7 @@ export function AddDataDialog({
   initialLayer,
   initialStyleUrl,
   initialKeyword,
+  initialToken,
   targetGroupId = null,
 }: AddDataDialogProps) {
   const { t } = useTranslation();
@@ -265,6 +287,7 @@ export function AddDataDialog({
               initialLayer,
               initialStyleUrl,
               initialKeyword,
+              initialToken,
             )}
           </AddDataShellProvider>
         ) : null}

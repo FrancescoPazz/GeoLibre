@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
 import {
   DEFAULT_LAYER_STYLE,
   PROJECT_CREDENTIAL_FIELDS,
   createEmptyProject,
+  redactConfigurationCredentials,
   redactCredentials,
   redactProjectCredentials,
   redactUrlCredentials,
   serializeProject,
   setRegistryPublishableSettings,
+  urlTokenParam,
+  withoutUrlTokenParams,
   type GeoLibreProject,
 } from "@geolibre/core";
 
@@ -109,6 +114,12 @@ describe("project credential redaction", () => {
     assert.equal(
       redactUrlCredentials("https://example.com/tiles?token=secret"),
       "https://example.com/tiles",
+    );
+    assert.equal(
+      redactUrlCredentials(
+        "https://t0.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk=tdt-secret",
+      ),
+      "https://t0.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}",
     );
     const result = redactProjectCredentials({
       ...createEmptyProject("Survey"),
@@ -533,6 +544,204 @@ describe("registry-declared publishable plugin settings", () => {
       assert.equal(pluginSetting(out, "maplibre-gl-components")?.html, undefined);
     } finally {
       setRegistryPublishableSettings([]);
+    }
+  });
+
+  it("redacts multiple embedded URLs in SQL strings and sweeps storymap, derivation, and models", () => {
+    const sql =
+      "SELECT * FROM read_parquet('https://a.example/1.parquet?foo=1') " +
+      "JOIN read_parquet('https://b.example/2.parquet?token=SECRET_KEY')";
+    const redactedSql = redactUrlCredentials(sql);
+    assert.ok(!redactedSql.includes("SECRET_KEY"), redactedSql);
+    assert.ok(redactedSql.includes("foo=1"), redactedSql);
+    assert.ok(
+      redactedSql.includes("JOIN read_parquet('https://b.example/2.parquet')"),
+      redactedSql,
+    );
+
+    const project = createEmptyProject("Deep Redaction");
+    project.layers = [
+      {
+        id: "l1",
+        name: "SQL Layer",
+        type: "geojson",
+        visible: true,
+        opacity: 1,
+        source: {},
+        style: DEFAULT_LAYER_STYLE,
+        metadata: {},
+        derivation: {
+          kind: "sql-query",
+          engine: "duckdb",
+          sql,
+          autoUpdate: false,
+        },
+      },
+    ];
+    project.storymap = {
+      title: "Story",
+      chapters: [
+        {
+          id: "c1",
+          title: "Ch 1",
+          description: "Desc",
+          image: "https://cdn.example/img.png?access_token=STORY_SECRET",
+          center: [0, 0],
+          zoom: 4,
+          bearing: 0,
+          pitch: 0,
+        },
+      ],
+    } as unknown as GeoLibreProject["storymap"];
+    project.models = [
+      {
+        id: "m1",
+        name: "Model",
+        steps: [{ id: "s1", toolId: "x", parameters: { apiKey: "MODEL_SECRET" } }],
+      },
+    ] as unknown as GeoLibreProject["models"];
+
+    const { project: safe } = redactProjectCredentials(project);
+    const dumped = JSON.stringify(safe);
+    assert.ok(!dumped.includes("SECRET_KEY"));
+    assert.ok(!dumped.includes("STORY_SECRET"));
+    assert.ok(!dumped.includes("MODEL_SECRET"));
+  });
+
+  it("redacts credentials after parentheses in embedded URLs while preserving outer prose parens", () => {
+    assert.equal(
+      redactUrlCredentials("see https://h.example/a(1).png?token=SECRET"),
+      "see https://h.example/a(1).png",
+    );
+    assert.equal(
+      redactUrlCredentials("(see https://h.example/tile.png?token=SECRET)"),
+      "(see https://h.example/tile.png)",
+    );
+    assert.equal(
+      redactUrlCredentials("(https://h.example/a(1).png?token=SECRET)"),
+      "(https://h.example/a(1).png)",
+    );
+    assert.equal(redactUrlCredentials("https://h.example/x?token='SECRET'"), "https://h.example/x");
+  });
+
+  it("redacts expanded Azure SAS and cloud auth URL parameters", () => {
+    const azureUrl =
+      "https://acct.blob.core.windows.net/data/file.tif?keep=1&skoid=oid&sktid=tid&skt=2026-01-01&ske=2026-01-02&sks=b&skv=2020-08-04&scid=cid";
+    assert.equal(
+      redactUrlCredentials(azureUrl),
+      "https://acct.blob.core.windows.net/data/file.tif?keep=1",
+    );
+
+    const cloudUrl =
+      "https://storage.example/obj?awsaccesskeyid=AKIA&googleaccessid=svc&access_key=ak&secret_key=sk&private_key=pk&layer=roads";
+    assert.equal(redactUrlCredentials(cloudUrl), "https://storage.example/obj?layer=roads");
+  });
+
+  it("redacts credentials and embedded credentialed URLs inside appParameters", () => {
+    const project = createEmptyProject("Parameterized App");
+    project.appParameters = [
+      {
+        id: "endpoint",
+        label: "Endpoint",
+        type: "select",
+        value: "https://user:secret-pass@api.example.com/tiles?api_key=param-key&style=day",
+        defaultValue: "https://api.example.com/tiles?token=default-tok",
+        options: [
+          {
+            value: "https://api.example.com/tiles?access_token=opt-tok&layer=a",
+            label: "Option A",
+          },
+        ],
+      },
+    ];
+    const { project: safe, redactedPaths, redactedCount } = redactProjectCredentials(project);
+    const serialized = serializeProject(safe);
+    for (const secret of ["secret-pass", "param-key", "default-tok", "opt-tok"]) {
+      assert.ok(!serialized.includes(secret), `redacted ${secret}`);
+    }
+    assert.match(serialized, /style=day/);
+    assert.match(serialized, /layer=a/);
+    assert.ok(redactedPaths.some((p) => p.startsWith("appParameters")));
+    assert.ok(redactedCount >= 3);
+  });
+});
+
+describe("URL token parameters", () => {
+  it("reads the first token with a value, its name in any case or percent-encoding", () => {
+    const token = (url: string) => urlTokenParam(new URL(url));
+    assert.equal(token("https://host/x?token=abc"), "abc");
+    assert.equal(token("https://host/x?TOKEN=abc"), "abc");
+    assert.equal(token("https://host/x?t%6Fken=abc"), "abc");
+    assert.equal(token("https://host/x?token=&Token=abc&token=def"), "abc");
+    assert.equal(token("https://host/x?token=a%2Bb+c"), "a+b c");
+    assert.equal(token("https://host/x?token=&tokens=abc&%zztoken=abc"), undefined);
+    assert.equal(token("https://host/x#token=abc"), undefined);
+  });
+
+  it("drops every token, an empty one too, and empty pairs, and keeps the rest of the URL as written", () => {
+    const strip = (url: string) => withoutUrlTokenParams(new URL(url));
+    assert.equal(strip("https://host/x?token=abc"), "https://host/x");
+    assert.equal(
+      strip("https://host/x?a=b%2Fc&TOKEN=abc&t%6Fken=&d=e+f#part"),
+      "https://host/x?a=b%2Fc&d=e+f#part",
+    );
+    assert.equal(strip("https://host/x?%zz=1&token=abc"), "https://host/x?%zz=1");
+    // An empty pair carries nothing, so it goes with the token. A URL with no
+    // token comes back as null, empty pairs and all.
+    assert.equal(strip("https://host/x?a=1&&token=abc&"), "https://host/x?a=1");
+    assert.equal(strip("https://host/x?a=1&&b=2"), null);
+    assert.equal(strip("https://host/x?a=1&tokens=2"), null);
+    assert.equal(strip("https://host/x"), null);
+  });
+});
+
+interface CredentialVectorFixture {
+  urlVectors: Array<{ name: string; input: string; expected: string }>;
+  configVectors: Array<{ name: string; input: unknown; expected: unknown }>;
+  projectVectors: Array<{ name: string; input: GeoLibreProject; expected: unknown }>;
+}
+
+describe("shared TS/Python credential redaction test vectors", () => {
+  const rootDir = path.resolve(import.meta.dirname, "..");
+  const canonicalPath = path.join(rootDir, "tests/fixtures/credential-redaction-vectors.json");
+  const pythonCopyPath = path.join(
+    rootDir,
+    "python/tests/fixtures/credential-redaction-vectors.json",
+  );
+  const canonicalRaw = fs.readFileSync(canonicalPath, "utf8");
+  const fixture = JSON.parse(canonicalRaw) as CredentialVectorFixture;
+
+  it("keeps the canonical and Python test-vector fixtures byte-for-byte identical", () => {
+    assert.equal(
+      fs.readFileSync(pythonCopyPath, "utf8"),
+      canonicalRaw,
+      "Run `node scripts/sync-project-constants.mjs` to sync credential-redaction-vectors.json",
+    );
+  });
+
+  it("matches every shared URL redaction vector", () => {
+    for (const vec of fixture.urlVectors) {
+      assert.equal(redactUrlCredentials(vec.input), vec.expected, `urlVector: ${vec.name}`);
+    }
+  });
+
+  it("matches every shared config redaction vector", () => {
+    for (const vec of fixture.configVectors) {
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(redactConfigurationCredentials(vec.input))),
+        vec.expected,
+        `configVector: ${vec.name}`,
+      );
+    }
+  });
+
+  it("matches every shared project redaction vector", () => {
+    for (const vec of fixture.projectVectors) {
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(redactCredentials(vec.input))),
+        vec.expected,
+        `projectVector: ${vec.name}`,
+      );
     }
   });
 });

@@ -1,6 +1,8 @@
 import { useAppStore, type GeoLibreLayer } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
-import { RASTER_SOURCE_KIND, readRasterWindow, savedRasterSymbology } from "@geolibre/plugins";
+import { RASTER_SOURCE_KIND } from "@geolibre/plugins/raster-symbology-texture";
+import { readRasterWindow } from "@geolibre/plugins/maplibre-raster";
+import { savedRasterSymbology } from "@geolibre/plugins/raster-symbology";
 import { useEffect, useRef } from "react";
 import type { RefObject } from "react";
 import {
@@ -17,11 +19,12 @@ export function useRasterViewportStretch(
   const requests = useRef(new Map<string, AbortController>());
 
   useEffect(() => {
+    const activeRequests = requests.current;
     const run = async (): Promise<void> => {
       const bounds = mapControllerRef.current?.getViewBounds?.();
       if (!bounds) return;
       const layers = useAppStore.getState().layers.filter(isAutoStretchLayer);
-      await Promise.all(layers.map((layer) => stretchLayer(layer.id, bounds, requests.current)));
+      await Promise.all(layers.map((layer) => stretchLayer(layer.id, bounds, activeRequests)));
     };
 
     const stop = mapControllerRef.current?.onCameraIdle(() => {
@@ -45,8 +48,8 @@ export function useRasterViewportStretch(
     return () => {
       stop?.();
       unsubscribe();
-      for (const controller of requests.current.values()) controller.abort();
-      requests.current.clear();
+      for (const controller of activeRequests.values()) controller.abort();
+      activeRequests.clear();
     };
   }, [mapControllerRef, mapReadyGeneration]);
 }

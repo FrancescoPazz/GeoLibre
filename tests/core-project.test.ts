@@ -9,6 +9,7 @@ import {
   createSampleStoryMap,
   normalizeModelGraph,
   parseProject,
+  parseProjectWithDiagnostics,
   parseStoryMapCsv,
   parseStoryMapJson,
   applyProjectToStore,
@@ -1109,7 +1110,6 @@ describe("project serialization", () => {
 
   it("writes a sparse array's holes as null, matching JSON.stringify", () => {
     const project = createEmptyProject("Sparse");
-    // eslint-disable-next-line no-sparse-arrays
     project.metadata = { gappy: [1, , 2] };
     const text = serializeProject(project);
     assert.equal(text, JSON.stringify(project, null, 2));
@@ -1129,11 +1129,8 @@ describe("project serialization", () => {
   it("unwraps boxed primitives the way JSON.stringify does", () => {
     const project = createEmptyProject("Boxed");
     project.metadata = {
-      // eslint-disable-next-line no-new-wrappers
       count: new Number(7),
-      // eslint-disable-next-line no-new-wrappers
       label: new String("x"),
-      // eslint-disable-next-line no-new-wrappers
       flag: new Boolean(true),
     };
     const text = serializeProject(project);
@@ -2229,5 +2226,442 @@ describe("print layout persistence", () => {
 
     useAppStore.getState().setPrintLayout({ ...createDefaultPrintLayout(), title: "Edited" });
     assert.equal(useAppStore.getState().isDirty, true);
+  });
+});
+
+describe("parseProject and applyProjectToStore hardening", () => {
+  it("rejects non-object JSON inputs cleanly and clamps invalid opacities", () => {
+    for (const raw of ["null", "[]", '"hello"', "42"]) {
+      assert.throws(() => parseProject(raw), /Invalid GeoLibre project/);
+    }
+    const project = {
+      ...createEmptyProject(),
+      basemapOpacity: 5,
+      layers: [
+        geojsonLayer({
+          id: "l1",
+          opacity: -3,
+          style: { labels: { enabled: true, field: "name" } } as unknown as ReturnType<
+            typeof geojsonLayer
+          >["style"],
+        }),
+      ],
+    };
+    const parsed = parseProject(JSON.stringify(project));
+    assert.equal(parsed.basemapOpacity, 1);
+    assert.equal(parsed.layers[0].opacity, 0);
+    assert.equal(parsed.layers[0].style.labels.enabled, true);
+    assert.equal(parsed.layers[0].style.labels.field, "name");
+    assert.equal(parsed.layers[0].style.labels.size, DEFAULT_LAYER_STYLE.labels.size);
+  });
+
+  it("scrubs orphan layer IDs from secondaryMapViews and storymap in applyProjectToStore", () => {
+    const project = createEmptyProject();
+    project.layers = [geojsonLayer({ id: "kept" })];
+    project.mapLayout = { rows: 1, cols: 2, syncView: false };
+    project.secondaryMapViews = [
+      {
+        id: "pane-2",
+        view: project.mapView,
+        layerVisibility: { kept: true, ghost: false },
+      },
+    ];
+    project.storymap = {
+      title: "Demo",
+      chapters: [
+        chapter({
+          id: "ch1",
+          onChapterEnter: [
+            { layerId: "kept", opacity: 1 },
+            { layerId: "ghost", opacity: 0.5 },
+          ],
+          onChapterExit: [{ layerId: "ghost", opacity: 0 }],
+        }),
+      ],
+    } as unknown as typeof project.storymap;
+    const applied = applyProjectToStore(project);
+    assert.deepEqual(applied.secondaryMapViews[0].layerVisibility, { kept: true });
+    assert.deepEqual(applied.storymap?.chapters[0].onChapterEnter, [
+      { layerId: "kept", opacity: 1 },
+    ]);
+    assert.deepEqual(applied.storymap?.chapters[0].onChapterExit, []);
+  });
+
+  it("preserves group contiguity in addLayer(beforeLayerId) and moves across groups in reorderLayer", () => {
+    useAppStore.getState().newProject();
+    const gid = useAppStore.getState().addLayerGroup("Group");
+    useAppStore.getState().addLayer(geojsonLayer({ id: "g1", groupId: gid }));
+    useAppStore.getState().addLayer(geojsonLayer({ id: "g2", groupId: gid }));
+    useAppStore.getState().addLayer(geojsonLayer({ id: "free" }), "g2");
+    const afterAdd = useAppStore.getState().layers.map((l) => l.id);
+    // Group members g1 and g2 remain adjacent after inserting an ungrouped layer before g2.
+    assert.deepEqual(afterAdd, ["g1", "g2", "free"]);
+
+    // Moving an ungrouped layer down toward a group skips the entire group.
+    useAppStore.getState().reorderLayer("free", "down");
+    assert.deepEqual(
+      useAppStore.getState().layers.map((l) => l.id),
+      ["free", "g1", "g2"],
+    );
+
+    // Moving it back up skips past the entire group again.
+    useAppStore.getState().reorderLayer("free", "up");
+    assert.deepEqual(
+      useAppStore.getState().layers.map((l) => l.id),
+      ["g1", "g2", "free"],
+    );
+
+    // Moving a layer within the same group stays a single-position swap.
+    useAppStore.getState().reorderLayer("g1", "up");
+    assert.deepEqual(
+      useAppStore.getState().layers.map((l) => l.id),
+      ["g2", "g1", "free"],
+    );
+  });
+});
+
+describe("parseProjectWithDiagnostics", () => {
+  it("returns ok: true with zero diagnostics for a valid serialized project", () => {
+    const project = createEmptyProject("Clean Project");
+    project.layers = [geojsonLayer({ id: "cities", name: "Cities" })];
+
+    const fromString = parseProjectWithDiagnostics(serializeProject(project));
+    assert.equal(fromString.ok, true);
+    if (!fromString.ok) return;
+    assert.equal(fromString.project.name, "Clean Project");
+    assert.deepEqual(fromString.errors, []);
+    assert.deepEqual(fromString.warnings, []);
+    assert.deepEqual(fromString.diagnostics, []);
+
+    const fromObject = parseProjectWithDiagnostics(JSON.parse(serializeProject(project)));
+    assert.equal(fromObject.ok, true);
+    if (!fromObject.ok) return;
+    assert.deepEqual(fromObject.diagnostics, []);
+  });
+
+  it("reports structured fatal errors with JSON paths for invalid JSON, bad root, and missing fields", () => {
+    const badJson = parseProjectWithDiagnostics("{not valid json");
+    assert.equal(badJson.ok, false);
+    if (badJson.ok) return;
+    assert.equal(badJson.project, null);
+    assert.equal(badJson.errors.length, 1);
+    assert.equal(badJson.errors[0].code, "invalid-json");
+    assert.equal(badJson.errors[0].path, "$");
+
+    const badRoot = parseProjectWithDiagnostics("[]");
+    assert.equal(badRoot.ok, false);
+    if (badRoot.ok) return;
+    assert.equal(badRoot.errors[0].code, "invalid-root");
+    assert.equal(badRoot.errors[0].path, "$");
+
+    const missing = parseProjectWithDiagnostics(JSON.stringify({ version: "", mapView: [] }));
+    assert.equal(missing.ok, false);
+    if (missing.ok) return;
+    assert.deepEqual(
+      missing.errors.map((e) => [e.code, e.path]),
+      [
+        ["missing-required-field", "$.version"],
+        ["missing-required-field", "$.name"],
+        ["missing-required-field", "$.mapView"],
+      ],
+    );
+  });
+
+  it("captures non-fatal clamped values, dropped fields, dangling refs, unknown layer types, and legacy migrations", () => {
+    const raw = {
+      version: "3.13.0",
+      name: "Hand Edited",
+      mapView: { center: [250, -95], zoom: 40, pitch: 100, bearing: -45, bbox: [1, 2] },
+      basemapOpacity: 1.5,
+      blankBackgroundColor: "purple",
+      primaryRenderer: "leaflet",
+      dashboardColumns: 99,
+      selectedLayerId: "missing-layer",
+      layerGroups: [
+        { id: "g1", name: "Group 1", opacity: 2, parentId: "missing-parent" },
+        { id: "", name: "Invalid" },
+      ],
+      layers: [
+        null,
+        {
+          id: "l1",
+          name: "Legacy I3S",
+          type: "3d-tiles",
+          opacity: -0.5,
+          groupId: "nonexistent-group",
+          source: {
+            type: "3d-tiles",
+            url: "https://tiles.arcgis.com/tiles/org/arcgis/rest/services/Buildings/SceneServer",
+          },
+          metadata: {
+            sourceKind: "3d-tiles-url",
+            localBytesUrl: "blob:expired",
+          },
+          filterExpression: ["not-a-real-op", 1],
+        },
+        {
+          id: "l2",
+          name: "Unknown Kind",
+          type: "mystery-layer",
+          source: {},
+        },
+      ],
+      preferences: {
+        map: {
+          bounds: [-220, -90, 220, 90],
+          minZoom: "nope",
+          scaleUnit: "furlongs",
+          terrainExaggeration: -2,
+          terrainSource: "file:///tmp/dem.tif",
+        },
+        environmentVariables: [{ key: "bad key", value: "x", enabled: true }],
+      },
+      plugins: {
+        manifestUrls: ["http://insecure.example/plugin.json"],
+        mapControlPositions: { swipe: "middle" },
+      },
+      processingHistory: [
+        {
+          id: "run-1",
+          kind: "vector",
+          toolId: "h3-grid",
+          toolName: "H3 Grid",
+          engine: "js",
+          parameters: {},
+          startedAt: "2026-01-01T00:00:00Z",
+          status: "success",
+        },
+        { id: "", kind: "vector", toolId: "buffer" },
+      ],
+      widgets: [{ id: "w-bad", layerId: "l1", type: "radar" }],
+      bookmarks: [{ id: "b-bad", lng: 999, lat: 0, zoom: 2 }],
+      comments: [{ id: "c-bad", anchor: { type: "unknown" } }],
+      models: [{ id: "", name: "Missing id", steps: [] }],
+    };
+
+    const result = parseProjectWithDiagnostics(JSON.stringify(raw));
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.warnings.length, result.diagnostics.length);
+
+    const has = (code: string, path: string) =>
+      result.warnings.some((d) => d.code === code && d.path === path);
+
+    // Camera & top-level
+    assert.ok(has("value-clamped", "$.mapView.center[0]"));
+    assert.ok(has("value-clamped", "$.mapView.center[1]"));
+    assert.ok(has("value-clamped", "$.mapView.zoom"));
+    assert.ok(has("value-clamped", "$.mapView.pitch"));
+    assert.ok(has("value-normalized", "$.mapView.bearing"));
+    assert.ok(has("field-dropped", "$.mapView.bbox"));
+    assert.ok(has("value-clamped", "$.basemapOpacity"));
+    assert.ok(has("field-dropped", "$.blankBackgroundColor"));
+    assert.ok(has("value-normalized", "$.primaryRenderer"));
+    assert.ok(has("value-clamped", "$.dashboardColumns"));
+    assert.ok(has("dangling-reference", "$.selectedLayerId"));
+
+    // Layer groups
+    assert.ok(has("value-clamped", "$.layerGroups[0].opacity"));
+    assert.ok(has("dangling-reference", "$.layerGroups[0].parentId"));
+    assert.ok(has("entry-dropped", "$.layerGroups[1]"));
+
+    // Layers
+    assert.ok(has("entry-dropped", "$.layers[0]"));
+    assert.ok(has("value-clamped", "$.layers[1].opacity"));
+    assert.ok(has("field-dropped", "$.layers[1].metadata.localBytesUrl"));
+    assert.ok(has("legacy-migrated", "$.layers[1]"));
+    assert.ok(has("field-dropped", "$.layers[1].filterExpression"));
+    assert.ok(has("dangling-reference", "$.layers[1].groupId"));
+    assert.ok(has("unknown-layer-type", "$.layers[2].type"));
+
+    // Preferences, plugins, processing history, collections
+    assert.ok(has("value-clamped", "$.preferences.map.bounds"));
+    assert.ok(has("invalid-field-type", "$.preferences.map.minZoom"));
+    assert.ok(has("value-normalized", "$.preferences.map.scaleUnit"));
+    assert.ok(has("field-dropped", "$.preferences.map.terrainExaggeration"));
+    assert.ok(has("field-dropped", "$.preferences.map.terrainSource"));
+    assert.ok(has("entry-dropped", "$.preferences.environmentVariables[0]"));
+    assert.ok(has("entry-dropped", "$.plugins.manifestUrls[0]"));
+    assert.ok(has("field-dropped", "$.plugins.mapControlPositions.swipe"));
+    assert.ok(has("legacy-migrated", "$.processingHistory[0].toolId"));
+    assert.ok(has("entry-dropped", "$.processingHistory[1]"));
+    assert.ok(has("entry-dropped", "$.widgets[0]"));
+    assert.ok(has("entry-dropped", "$.bookmarks[0]"));
+    assert.ok(has("entry-dropped", "$.comments[0]"));
+    assert.ok(has("entry-dropped", "$.models[0]"));
+
+    // Normalized project matches parseProject() identically.
+    assert.deepEqual(result.project, parseProject(JSON.stringify(raw)));
+  });
+
+  it("does not treat Object.prototype keys in processingHistory.toolId as legacy H3 migrations", () => {
+    const raw = {
+      version: "3.13.0",
+      name: "Prototype Key Safety",
+      mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+      processingHistory: [
+        {
+          id: "run-ctor",
+          kind: "vector",
+          toolId: "constructor",
+          toolName: "Constructor",
+          engine: "js",
+          parameters: {},
+          startedAt: "2026-01-01T00:00:00Z",
+          status: "success",
+        },
+        {
+          id: "run-toString",
+          kind: "vector",
+          toolId: "toString",
+          toolName: "ToString",
+          engine: "js",
+          parameters: {},
+          startedAt: "2026-01-01T00:00:00Z",
+          status: "success",
+        },
+        {
+          id: "run-proto",
+          kind: "vector",
+          toolId: "__proto__",
+          toolName: "Proto",
+          engine: "js",
+          parameters: {},
+          startedAt: "2026-01-01T00:00:00Z",
+          status: "success",
+        },
+      ],
+    };
+
+    const result = parseProjectWithDiagnostics(JSON.stringify(raw));
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(
+      result.project.processingHistory?.map((run) => run.toolId),
+      ["constructor", "toString", "__proto__"],
+    );
+  });
+
+  it("handles non-boolean basemapVisible, null-prototype values, secondaryMapViews camera diagnostics, escaped plugin paths, and collection edge cases", () => {
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    const raw = {
+      version: "3.13.0",
+      name: "Edge Diagnostics",
+      mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+      basemapVisible: "false",
+      primaryRenderer: nullProto,
+      mapLayout: { rows: 1, cols: 2, syncView: false },
+      secondaryMapViews: [
+        { id: "", view: { center: [0, 0], zoom: 50, bearing: 0, pitch: 0 } },
+        { id: "pane-2", view: { center: [200, 0], zoom: 40, bearing: 0, pitch: 0 } },
+      ],
+      layers: [{ id: "l1", name: "Bad Type Obj", type: nullProto, source: {} }],
+      preferences: {
+        map: {
+          scaleUnit: nullProto,
+        },
+      },
+      plugins: {
+        mapControlPositions: {
+          "foo.bar": nullProto,
+        },
+      },
+      processingHistory: [
+        {
+          id: "run-0",
+          kind: "vector",
+          toolId: "h3-grid",
+          toolName: "Oldest Dropped",
+          engine: "js",
+          parameters: {},
+          startedAt: "2026-01-01T00:00:00Z",
+          status: "success",
+        },
+        ...Array.from({ length: 100 }, (_, i) => ({
+          id: `run-${i + 1}`,
+          kind: "vector",
+          toolId: i === 99 ? "h3-grid" : "buffer",
+          toolName: `Run ${i + 1}`,
+          engine: "js",
+          parameters: {},
+          startedAt: "2026-01-01T00:00:00Z",
+          status: "success",
+        })),
+      ],
+      widgets: [
+        { id: "w", layerId: "l1", type: "radar" },
+        { id: "w", layerId: "l1", type: "bar" },
+        { id: "w", layerId: "l1", type: "bar" },
+      ],
+      bookmarks: [
+        { id: "b", lng: 999, lat: 0, zoom: 4 },
+        { id: "b", lng: 10, lat: 20, zoom: 4 },
+      ],
+      comments: [
+        { id: "c", anchor: { type: "unknown" } },
+        { id: "c", anchor: { type: "point", lngLat: [0, 0] } },
+      ],
+      storymap: {
+        title: "Untrimmed ID Story",
+        chapters: [
+          { id: "ch", title: "Invalid no center" },
+          chapter({ id: "ch", title: "Valid second" }),
+          chapter({ id: " intro ", title: "Untrimmed spaces" }),
+        ],
+      },
+    };
+
+    const result = parseProjectWithDiagnostics(raw);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+
+    // Non-boolean basemapVisible defaults to true in both parseProject and applyProjectToStore.
+    assert.equal(result.project.basemapVisible, true);
+    assert.equal(
+      applyProjectToStore({
+        ...result.project,
+        basemapVisible: "false" as unknown as boolean,
+      }).basemapVisible,
+      true,
+    );
+
+    const has = (code: string, path: string) =>
+      result.warnings.some((d) => d.code === code && d.path === path);
+
+    assert.ok(has("invalid-field-type", "$.basemapVisible"));
+    assert.ok(has("value-normalized", "$.primaryRenderer"));
+    assert.ok(has("unknown-layer-type", "$.layers[0].type"));
+    assert.ok(has("value-normalized", "$.preferences.map.scaleUnit"));
+    assert.ok(has("field-dropped", '$.plugins.mapControlPositions["foo.bar"]'));
+
+    // Secondary pane camera diagnostics use original input index 1.
+    assert.ok(has("value-clamped", "$.secondaryMapViews[1].view.center[0]"));
+    assert.ok(has("value-clamped", "$.secondaryMapViews[1].view.zoom"));
+    assert.ok(!has("value-clamped", "$.secondaryMapViews[0].view.zoom"));
+
+    // 101-run processingHistory: run-0 is dropped by cap (no false legacy-migrated); run-100 migrates.
+    assert.ok(has("entry-dropped", "$.processingHistory[0]"));
+    assert.ok(!has("legacy-migrated", "$.processingHistory[0].toolId"));
+    assert.ok(has("legacy-migrated", "$.processingHistory[100].toolId"));
+
+    // Invalid-before-valid duplicate IDs report exact dropped indices.
+    assert.ok(has("entry-dropped", "$.widgets[0]"));
+    assert.ok(!has("entry-dropped", "$.widgets[1]"));
+    assert.ok(has("entry-dropped", "$.widgets[2]"));
+    assert.ok(has("entry-dropped", "$.bookmarks[0]"));
+    assert.ok(!has("entry-dropped", "$.bookmarks[1]"));
+    assert.ok(has("entry-dropped", "$.comments[0]"));
+    assert.ok(!has("entry-dropped", "$.comments[1]"));
+    assert.ok(has("entry-dropped", "$.storymap.chapters[0]"));
+    assert.ok(!has("entry-dropped", "$.storymap.chapters[1]"));
+
+    // Untrimmed storymap chapter id " intro " is retained without false drop warning.
+    assert.ok(!has("entry-dropped", "$.storymap.chapters[2]"));
+    assert.deepEqual(
+      result.project.storymap?.chapters.map((c) => c.id),
+      ["ch", " intro "],
+    );
   });
 });

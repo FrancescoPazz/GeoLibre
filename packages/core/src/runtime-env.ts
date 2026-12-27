@@ -405,3 +405,22 @@ export function getProtomapsStyleUrl(
     flavor,
   )}/en.json?key=${encodeURIComponent(key)}`;
 }
+
+/**
+ * The deployment's GeometryServer `project` URL (`VITE_COORDS_CONVERTER_URL`
+ * or the bare `COORDS_CONVERTER_URL`), or undefined when none is set or it
+ * is not an http(s) URL.
+ */
+export function getCoordsConverterUrl(
+  env?: Record<string, string | undefined>,
+): string | undefined {
+  const runtimeEnv = env ?? getRuntimeEnvironment();
+  const raw = (runtimeEnv.VITE_COORDS_CONVERTER_URL ?? runtimeEnv.COORDS_CONVERTER_URL)?.trim();
+  if (!raw) return undefined;
+  try {
+    const { protocol } = new URL(raw);
+    return protocol === "https:" || protocol === "http:" ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}

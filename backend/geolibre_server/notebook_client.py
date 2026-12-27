@@ -51,13 +51,14 @@ Usage::
 Canonical source: ``backend/geolibre_server/notebook_client.py``. The web build
 copies it into the JupyterLite contents (see ``scripts/build-jupyterlite.mjs``)
 and the desktop launcher copies it onto the kernel's import path
-(``src-tauri/src/lib.rs``); keep those copies in sync with this file.
+(``src-tauri/src/jupyter.rs``); keep those copies in sync with this file.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -85,20 +86,54 @@ __all__ = [
 _RELAY_URL_ENV = "GEOLIBRE_RELAY_URL"
 _RELAY_TOKEN_ENV = "GEOLIBRE_RELAY_TOKEN"
 
-# Loopback round-trip to the local app. Short: a hung relay must not stall a
-# notebook, and the caller only loses a fire-and-forget command.
-#
-# Read-back calls wait one second longer than this (see _request_from_relay), so
-# they stay above the relay's own RESULT_TIMEOUT_SECONDS (5.0, in
-# geolibre_server/jupyter_relay.py) and surface its precise 504 rather than
-# timing out here first. Keep the two in step if either moves.
+# Cheap fire-and-forget POSTs retain a short transport deadline. Correlated
+# requests use the same per-method budgets as the relay, with one extra second
+# for its precise 504 response to arrive before the kernel socket expires.
 _RELAY_TIMEOUT_SECONDS = 5.0
+# This client is also copied as a standalone geolibre module into kernels and
+# JupyterLite, where the sidecar package is unavailable. A drift test keeps
+# this dependency-free map aligned with geolibre_server.relay_protocol.
+_METHOD_RESULT_TIMEOUT_SECONDS: dict[str, float] = {
+    "runAlgorithm": 30 * 60.0,
+    "runWhiteboxTool": 30 * 60.0,
+    "runModelBuilder": 60 * 60.0,
+    "addRasterBytes": 120.0,
+    "addGeoJsonLayer": 60.0,
+    "getLayerFeatures": 60.0,
+    "toImage": 60.0,
+    "toLightweightHtml": 60.0,
+}
 
 _NOT_CONNECTED_HINT = (
     "The command was not delivered to a GeoLibre map. Open GeoLibre Desktop and "
     "its Notebook panel (Processing -> Jupyter Notebook) so the app is running "
     "and connected to this Jupyter server, then run the cell again."
 )
+
+
+def _validate_bounds(bounds: Sequence[float]) -> list[float]:
+    """Validate bounds, unwrapping RFC 7946 antimeridian crossings.
+
+    Mirrors ``python/src/geolibre/_map_view.py`` ``validate_bounds`` because
+    this client is copied into standalone kernels without the Python package.
+    """
+    values = [float(b) for b in bounds]
+    if len(values) != 4:
+        raise ValueError("bounds must contain [west, south, east, north]")
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("bounds must contain finite numbers")
+    west, south, east, north = values
+    if south > north:
+        raise ValueError("bounds must satisfy south <= north")
+    if west > east:
+        # The chain alone accepts [180, s, -180, n]; the extra clause rejects
+        # that zero-width box, so keep it.
+        if not -180 <= east < west <= 180 or (west == 180 and east == -180):
+            raise ValueError(
+                "bounds with west > east must cross the antimeridian with longitudes in [-180, 180]"
+            )
+        values[2] = east + 360
+    return values
 
 
 class GeoLibreNotConnectedWarning(UserWarning):
@@ -226,17 +261,28 @@ def _relay_request(url: str, message: dict[str, Any]) -> urllib.request.Request:
 
 
 def _request_from_relay(url: str, method: str, params: dict[str, Any] | None = None) -> Any:
-    """Run one scripting command and return its correlated result."""
+    """Run one scripting command with the relay's method-specific result budget.
+
+    Args:
+        url: The local relay endpoint.
+        method: The scripting command name.
+        params: The command parameters, or None.
+
+    Returns:
+        The correlated command's result value.
+    """
+    wait_seconds = _METHOD_RESULT_TIMEOUT_SECONDS.get(method, _RELAY_TIMEOUT_SECONDS)
     message = {
         "type": "geolibre:command",
         "requestId": uuid.uuid4().hex,
         "method": method,
         "params": params or {},
+        "timeoutSeconds": wait_seconds,
     }
     request = _relay_request(url, message)
     try:
         with urllib.request.urlopen(  # noqa: S310 - see above
-            request, timeout=_RELAY_TIMEOUT_SECONDS + 1
+            request, timeout=wait_seconds + 1
         ) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
@@ -245,7 +291,7 @@ def _request_from_relay(url: str, method: str, params: dict[str, Any] | None = N
         # (400 malformed, 409 duplicate id) are bugs and stay loud.
         if error.code == 504:
             raise GeoLibreTimeoutError(
-                f"GeoLibre did not return a result within {_RELAY_TIMEOUT_SECONDS:.0f}s. "
+                f"GeoLibre did not return a result within {wait_seconds:.0f}s. "
                 "The command is still running in the app."
             ) from error
         raise RuntimeError(f"GeoLibre read-back failed: {_relay_failure_reason(error)}") from error
@@ -513,8 +559,13 @@ class HostMap:
         _send("setView", params)
 
     def fit_bounds(self, bounds: Sequence[float]) -> None:
-        """Fit the camera to ``[west, south, east, north]``."""
-        _send("fitBounds", {"bounds": [float(b) for b in bounds]})
+        """Fit the camera to ``[west, south, east, north]``.
+
+        ``west > east`` is read as a box crossing the antimeridian and sent as
+        the unwrapped extent. Invalid bounds raise ``ValueError`` before anything
+        is sent to the map.
+        """
+        _send("fitBounds", {"bounds": _validate_bounds(bounds)})
 
     def zoom_to_layer(self, layer_id: str) -> None:
         """Fit the camera to a layer's extent."""

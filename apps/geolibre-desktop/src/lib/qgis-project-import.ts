@@ -12,15 +12,16 @@ import {
   type MapViewState,
 } from "@geolibre/core";
 import { importStyleText, qgisLengthToPixels } from "@geolibre/map/style-import";
-import { strFromU8, unzipSync } from "fflate";
+import { strFromU8 } from "fflate";
+import { unzipBoundedSync, ZipLimitError } from "./bounded-unzip";
 import type { FeatureCollection } from "geojson";
 import {
   createWmsTileUrl,
   normalizeWmsVersion,
-  readLimitedBody,
   stripOgcOperationParams,
 } from "../components/layout/add-data/helpers";
 import { collectionMetadata } from "./field-collection";
+import { readLimitedBody } from "./bounded-response";
 import {
   MAX_RELATION_ENTRIES,
   parseQgisLayerForm,
@@ -206,7 +207,8 @@ export async function materializeQgisRemoteLayers(
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         let data: unknown;
         if (asGeoJson) {
-          data = (await response.json()) as unknown;
+          const bytes = await readLimitedBody(response, MAX_REMOTE_VECTOR_BYTES);
+          data = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
         } else {
           const bytes = await readLimitedBody(response, MAX_REMOTE_VECTOR_BYTES);
           // The download is done. The host reader bounds its own work.
@@ -364,7 +366,7 @@ export async function materializeQgisFormRelations(
 }
 
 // SYNC: VECTOR_FILE_DIALOG_EXTENSIONS in file-io/paths.ts and
-// RESTORABLE_VECTOR_EXTENSIONS in src-tauri/src/lib.rs.
+// RESTORABLE_VECTOR_EXTENSIONS in src-tauri/src/local_files.rs.
 const SUPPORTED_VECTOR_EXTENSIONS = new Set([
   "csv",
   "dxf",
@@ -706,16 +708,21 @@ function qgisProjectXml(data: ArrayBuffer | Uint8Array | string, sourcePath: str
   if (sourcePath.toLowerCase().endsWith(".qgs")) return strFromU8(bytes);
   let entries: Record<string, Uint8Array>;
   try {
-    entries = unzipSync(bytes, {
-      filter: (entry) => {
-        if (entry.originalSize > MAX_QGS_BYTES) {
-          throw new Error("The QGIS project is too large to import safely.");
-        }
-        return entry.name.toLowerCase().endsWith(".qgs");
-      },
+    entries = unzipBoundedSync(bytes, {
+      maxEntryBytes: MAX_QGS_BYTES,
+      maxTotalBytes: MAX_QGS_BYTES,
+      filter: (entry) => entry.name.toLowerCase().endsWith(".qgs"),
     });
   } catch (error) {
-    if (error instanceof Error && error.message.includes("too large to import safely")) throw error;
+    if (error instanceof ZipLimitError) {
+      if (error.reason === "entries") {
+        throw new Error(
+          `The QGIS project contains too many archive entries (limit ${error.limit}) to import safely.`,
+        );
+      }
+      throw new Error("The QGIS project is too large to import safely.");
+    }
+    if (error instanceof Error && error.message.includes("to import safely")) throw error;
     throw new Error("Could not read the compressed QGIS project.");
   }
   const qgsName = Object.keys(entries).find((name) => name.toLowerCase().endsWith(".qgs"));
