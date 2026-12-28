@@ -127,6 +127,7 @@ export {
   setHistoryDelegate,
   type HistoryDelegate,
   reserveLayerSourceRemoval,
+  subscribeHistoryStep,
   subscribeProjectRestoreHistory,
   redo,
   undo,

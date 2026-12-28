@@ -3723,7 +3723,24 @@
     "fillColorForLayer": "Fill color for {{name}}",
     "strokeColor": "Stroke color",
     "strokeColorForLayer": "Stroke color for {{name}}",
-    "resetLayer": "Reset to primary"
+    "resetLayer": "Reset to primary",
+    "layerFilter": "{{field}}: {{value}}",
+    "clearLayerFilter": "Show all of {{name}} in this map"
+  },
+  "smallMultiples": {
+    "title": "Small multiples",
+    "description": "Split a layer into small maps that move together, one for each value of a field.",
+    "layer": "Layer",
+    "field": "Field",
+    "chooseField": "Choose a field",
+    "splitBy": "Split by",
+    "maps": "One map for each",
+    "mainMapHint": "The main map keeps showing every value.",
+    "limit": "Up to {{max}} of the {{total}} values fit beside it.",
+    "tooManyValues": "This field has too many different values. Choose one with fewer, such as a category or a year.",
+    "noLayers": "Add a vector layer first.",
+    "show_one": "Show {{count}} map",
+    "show_other": "Show {{count}} maps"
   },
   "overviewMap": {
     "title": "Overview",
@@ -4694,6 +4711,15 @@
       "osEnvField": "Read from your system environment variable {{name}}.",
       "osEnvPlaceholder": "Set in your system environment",
       "refreshModels": "Refresh model list",
+      "reasoningEffort": {
+        "label": "Reasoning effort",
+        "default": "Default",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High",
+        "xhigh": "Extra high",
+        "hint": "Higher levels can help with complex tasks but take longer and use more tokens. Available levels vary by model, and a model without this control may ignore the setting or return an error. Choose Default to use the model's own setting."
+      },
       "ollamaModelHint": "Type any model installed in Ollama, tag included (for example qwen3:8b), or pick a suggestion. Refresh the list to see the installed models.",
       "modelsFailedToLoad": "Could not load models: {{message}}",
       "modelsLoading": "Loading model catalog…",
@@ -5220,7 +5246,7 @@
         "angle": "Angle",
         "circle": "Circle"
       },
-      "unavailable": "3D measuring needs the 3D globe. Open one beside the map with View → Split View and its 3D globe toggle, or make it the map with View → Rendering engine → Cesium 3D.",
+      "unavailable": "3D measuring needs the 3D globe. Open one beside the map with View → Split view and pick Cesium in that pane's rendering engine menu, or make it the map with View → Rendering engine → Cesium.",
       "hint": {
         "line": "Click the globe to start a line.",
         "lineNext": "Click to add a vertex, click a segment to insert one, drag a vertex to move it.",
@@ -5283,7 +5309,7 @@
       "play": "Play",
       "pause": "Pause",
       "stop": "Stop and return to start",
-      "unavailable": "Play Path needs the 3D globe. Open one beside the map with View → Split View and its 3D globe toggle, or make it the map with View → Rendering engine → Cesium 3D.",
+      "unavailable": "Play Path needs the 3D globe. Open one beside the map with View → Split view and pick Cesium in that pane's rendering engine menu, or make it the map with View → Rendering engine → Cesium.",
       "noPath": "Draw a line or polygon with 3D Measure first; the flight follows it.",
       "ready": "Ready. The flight starts from whichever end of the path is nearer the camera, at the current distance and tilt.",
       "countdown": "Starting in {{seconds}}…",
@@ -5300,7 +5326,7 @@
       "title": "Viewshed area",
       "close": "Close",
       "clear": "Clear observer",
-      "unavailable": "The viewshed area tool needs the 3D globe. Open one beside the map with View → Split View and its 3D globe toggle, or make it the map with View → Rendering engine → Cesium 3D.",
+      "unavailable": "The viewshed area tool needs the 3D globe. Open one beside the map with View → Split view and pick Cesium in that pane's rendering engine menu, or make it the map with View → Rendering engine → Cesium.",
       "clickObserver": "Click the observer point on the globe.",
       "moveObserver": "Drag the observer, or click elsewhere to move it.",
       "observerHeight": "Observer height",
@@ -5319,7 +5345,7 @@
       "title": "Line of Sight",
       "close": "Close",
       "clear": "Clear points",
-      "unavailable": "The line of sight tool needs the 3D globe. Open one beside the map with View → Split View and its 3D globe toggle, or make it the map with View → Rendering engine → Cesium 3D.",
+      "unavailable": "The line of sight tool needs the 3D globe. Open one beside the map with View → Split view and pick Cesium in that pane's rendering engine menu, or make it the map with View → Rendering engine → Cesium.",
       "clickObserver": "Click the observer point on the globe.",
       "clickTarget": "Now click the target point.",
       "observerHeight": "Observer height",
@@ -5337,7 +5363,7 @@
       "title": "Globe Clipping",
       "close": "Close",
       "clear": "Fill the hole",
-      "unavailable": "Globe clipping needs the 3D globe. Open one beside the map with View → Split View and its 3D globe toggle, or make it the map with View → Rendering engine → Cesium 3D.",
+      "unavailable": "Globe clipping needs the 3D globe. Open one beside the map with View → Split view and pick Cesium in that pane's rendering engine menu, or make it the map with View → Rendering engine → Cesium.",
       "noLayers": "Add a 3D Tiles or GeoJSON layer first; the hole is sized around it.",
       "pickLayer": "Choose the layer to cut the terrain around.",
       "waiting": "Waiting for the layer's tiles to load…",
@@ -5350,7 +5376,7 @@
       "title": "Elevation Bands",
       "close": "Close",
       "clear": "Remove colours",
-      "unavailable": "Elevation bands need the 3D globe. Open one beside the map with View → Split View and its 3D globe toggle, or make it the map with View → Rendering engine → Cesium 3D.",
+      "unavailable": "Elevation bands need the 3D globe. Open one beside the map with View → Split view and pick Cesium in that pane's rendering engine menu, or make it the map with View → Rendering engine → Cesium.",
       "from": "From (m)",
       "to": "To (m)",
       "fromHeight": "Band {{index}} lower height",
@@ -5609,6 +5635,7 @@
       "resetPitch": "Reset pitch",
       "resetPitchBearing": "Reset pitch & bearing",
       "setView": "Set view",
+      "smallMultiples": "Small multiples",
       "viewComments": "View comments",
       "zoomIn": "Zoom in",
       "zoomOut": "Zoom out",
@@ -5972,6 +5999,7 @@
       "splitViewGrid2x2": "2 × 2 grid",
       "splitViewGrid2x3": "2 × 3 grid",
       "splitViewGrid3x3": "3 × 3 grid",
+      "smallMultiples": "Small multiples…",
       "splitViewSync": "Sync views",
       "splitViewSyncLayers": "Lock layers across views",
       "splitViewMirrorLayers": "Mirror primary layers",
@@ -7242,7 +7270,7 @@
         "title": "Learn the measurement tools",
         "step1": {
           "title": "Open the 3D globe",
-          "text": "The measurement tools work on the 3D globe. Open one beside the map with View → Split View and its 3D globe toggle, or make it the map with View → Rendering engine → Cesium 3D."
+          "text": "The measurement tools work on the 3D globe. Open one beside the map with View → Split view and pick Cesium in that pane's rendering engine menu, or make it the map with View → Rendering engine → Cesium."
         },
         "step2": {
           "title": "Open 3D Measure and pick a mode",
@@ -7285,7 +7313,7 @@
         "title": "Getting started with Play Path",
         "step1": {
           "title": "Where Play Path works",
-          "text": "Play Path flies the 3D globe. Open one beside the map with View → Split View and its 3D globe toggle, or make it the map with View → Rendering engine → Cesium 3D, then choose Controls → Play Path."
+          "text": "Play Path flies the 3D globe. Open one beside the map with View → Split view and pick Cesium in that pane's rendering engine menu, or make it the map with View → Rendering engine → Cesium, then choose Controls → Play Path."
         },
         "step2": {
           "title": "Draw or load a path",
