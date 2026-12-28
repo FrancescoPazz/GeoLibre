@@ -31,6 +31,12 @@ import {
 import { rer3dToolsPlugin } from "../packages/plugins/src/plugins/rer-3d-tools";
 import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 
+// @cesium/engine re-exports these classes as values only.
+type Cartesian2 = InstanceType<typeof Cesium.Cartesian2>;
+type Cartesian3 = InstanceType<typeof Cesium.Cartesian3>;
+type Cartographic = InstanceType<typeof Cesium.Cartographic>;
+type Ray = InstanceType<typeof Cesium.Ray>;
+
 // The visible-area sweep is checked on synthetic terrain where the answer
 // is known by construction — flat ground, a wall, a pit — and the tool on
 // a faked globe whose terrain read is a height function, as the other 3D
@@ -124,7 +130,7 @@ describe("viewshed sweep", () => {
     } as unknown as import("@cesium/engine").TerrainProvider;
     const C = {
       ...Cesium,
-      sampleTerrainMostDetailed: async (_p: unknown, positions: Cesium.Cartographic[]) => {
+      sampleTerrainMostDetailed: async (_p: unknown, positions: Cartographic[]) => {
         for (const c of positions) c.height = 100 + Cesium.Math.toDegrees(c.longitude) - ORIGIN.lng;
         return positions;
       },
@@ -149,8 +155,8 @@ describe("viewshed sweep", () => {
 // --- the tool on a faked globe ------------------------------------------
 
 type Entity = Record<string, unknown> & { id: string };
-type Positioned = (m: { position: Cesium.Cartesian2 }) => void;
-type Motion = (m: { endPosition: Cesium.Cartesian2 }) => void;
+type Positioned = (m: { position: Cartesian2 }) => void;
+type Motion = (m: { endPosition: Cartesian2 }) => void;
 
 function makeGlobe(options: { terrain?: (lng: number, lat: number) => number } = {}) {
   let destroyed = false;
@@ -160,7 +166,7 @@ function makeGlobe(options: { terrain?: (lng: number, lat: number) => number } =
     clientHeight: 800,
     height: 800,
   } as unknown as HTMLCanvasElement;
-  let nextGround: Cesium.Cartesian3 | null = null;
+  let nextGround: Cartesian3 | null = null;
   let underCursor: Entity | null = null;
   const controller = { enableInputs: true };
   const tileListeners: Array<(remaining: number) => void> = [];
@@ -174,7 +180,7 @@ function makeGlobe(options: { terrain?: (lng: number, lat: number) => number } =
   const scene = {
     globe: {
       ellipsoid: Cesium.Ellipsoid.WGS84,
-      pick: (ray: Cesium.Ray) =>
+      pick: (ray: Ray) =>
         nextGround && Cartesian3.equals(ray.origin, nextGround) ? nextGround : undefined,
       tileLoadProgressEvent: {
         addEventListener: (fn: (n: number) => void) => tileListeners.push(fn),
@@ -218,7 +224,7 @@ function makeGlobe(options: { terrain?: (lng: number, lat: number) => number } =
       return handlerDestroyed;
     }
   }
-  const sampleTerrainMostDetailed = async (_p: unknown, positions: Cesium.Cartographic[]) => {
+  const sampleTerrainMostDetailed = async (_p: unknown, positions: Cartographic[]) => {
     for (const c of positions) {
       c.height = options.terrain!(
         Cesium.Math.toDegrees(c.longitude),
@@ -253,7 +259,7 @@ function makeGlobe(options: { terrain?: (lng: number, lat: number) => number } =
       pitch: 0,
     }),
   } as unknown as CesiumSceneHandle;
-  const fire = (type: string, position: Cesium.Cartesian2) => {
+  const fire = (type: string, position: Cartesian2) => {
     const fn = actions.get(type);
     if (!fn) return;
     if (type === "MOUSE_MOVE") (fn as Motion)({ endPosition: position });

@@ -94,7 +94,7 @@ describe("writeGpx", () => {
     assert.equal(
       gpxHasContent({
         type: "FeatureCollection",
-        features: [{ type: "Feature", geometry: null, properties: {} }],
+        features: [{ type: "Feature", geometry: null as never, properties: {} }],
       }),
       false,
     );

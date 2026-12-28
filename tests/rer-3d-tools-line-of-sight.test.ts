@@ -26,6 +26,11 @@ import {
 import { rer3dToolsPlugin } from "../packages/plugins/src/plugins/rer-3d-tools";
 import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 
+// @cesium/engine re-exports these classes as values only.
+type Cartesian2 = InstanceType<typeof Cesium.Cartesian2>;
+type Cartesian3 = InstanceType<typeof Cesium.Cartesian3>;
+type Ray = InstanceType<typeof Cesium.Ray>;
+
 // The Cesium maths is real — Cartesian3, Cartographic, Ray — and only the
 // scene, the widget and its input handler, which need a GPU and a DOM, are
 // faked. That is the same split the environment-plugin tests use, and it is
@@ -36,7 +41,7 @@ const { Cartesian3 } = Cesium;
 /** A point in the Apennines, on the ellipsoid. */
 const ORIGIN = { lng: 11.0, lat: 44.3 };
 
-function at(lng: number, lat: number, alt: number): Cesium.Cartesian3 {
+function at(lng: number, lat: number, alt: number): Cartesian3 {
   return Cartesian3.fromDegrees(lng, lat, alt);
 }
 
@@ -45,11 +50,11 @@ function at(lng: number, lat: number, alt: number): Cesium.Cartesian3 {
  * ray passes within `radius` of, at the point of closest approach — enough to
  * stand in for terrain without a mesh.
  */
-function makeScene(obstacles: Array<{ position: Cesium.Cartesian3; radius: number }> = []) {
+function makeScene(obstacles: Array<{ position: Cartesian3; radius: number }> = []) {
   const globe = {
     ellipsoid: Cesium.Ellipsoid.WGS84,
-    pick: (ray: Cesium.Ray, _scene: unknown): Cesium.Cartesian3 | undefined => {
-      let best: { t: number; point: Cesium.Cartesian3 } | null = null;
+    pick: (ray: Ray, _scene: unknown): Cartesian3 | undefined => {
+      let best: { t: number; point: Cartesian3 } | null = null;
       for (const obstacle of obstacles) {
         const toObstacle = Cartesian3.subtract(obstacle.position, ray.origin, new Cartesian3());
         const t = Cartesian3.dot(toObstacle, ray.direction);
@@ -166,13 +171,13 @@ describe("line-of-sight geometry", () => {
 
 // --- The tool's lifecycle against a fake globe -------------------------------
 
-type ClickListener = (movement: { position: Cesium.Cartesian2 }) => void;
+type ClickListener = (movement: { position: Cartesian2 }) => void;
 
 /** A fake widget: entities, a canvas, a camera whose pick rays hit a scripted spot. */
 function makeGlobe(
   options: {
     primary?: boolean;
-    obstacles?: Array<{ position: Cesium.Cartesian3; radius: number }>;
+    obstacles?: Array<{ position: Cartesian3; radius: number }>;
   } = {},
 ) {
   let destroyed = false;
@@ -180,7 +185,7 @@ function makeGlobe(
   const entities: Array<Record<string, unknown> & { id: string }> = [];
   const canvas = { style: { cursor: "" } } as unknown as HTMLCanvasElement;
   /** What the next click lands on; tests set it before firing a click. */
-  let nextPick: Cesium.Cartesian3 | null = null;
+  let nextPick: Cartesian3 | null = null;
   const camera = {
     getPickRay: () => (nextPick ? new Cesium.Ray(nextPick, new Cartesian3(0, 0, 1)) : undefined),
     pickEllipsoid: () => undefined,
@@ -188,7 +193,7 @@ function makeGlobe(
   // `pickGlobeHit` asks `scene.globe.pick` with the camera's ray; make that
   // ray report the scripted point regardless of the obstacles.
   const realPick = scene.globe.pick;
-  scene.globe.pick = (ray: Cesium.Ray, s: unknown) => {
+  scene.globe.pick = (ray: Ray, s: unknown) => {
     if (nextPick && Cartesian3.equals(ray.origin, nextPick)) return nextPick;
     return realPick(ray, s);
   };
@@ -210,10 +215,10 @@ function makeGlobe(
     isDestroyed: () => destroyed,
   };
   const handlers: ClickListener[] = [];
-  const actions = new Map<string, (movement: Record<string, Cesium.Cartesian2>) => void>();
+  const actions = new Map<string, (movement: Record<string, Cartesian2>) => void>();
   /** The entity id `scene.pick` answers with for the next pointer event. */
   let entityUnderPointer: string | null = null;
-  (scene as unknown as { pick: (p: Cesium.Cartesian2) => unknown }).pick = () =>
+  (scene as unknown as { pick: (p: Cartesian2) => unknown }).pick = () =>
     entityUnderPointer ? { id: { id: entityUnderPointer } } : undefined;
   (
     scene as unknown as { screenSpaceCameraController: { enableInputs: boolean } }
@@ -224,7 +229,7 @@ function makeGlobe(
   class FakeHandler {
     setInputAction(fn: ClickListener, type: unknown) {
       if (type === "LEFT_CLICK") handlers.push(fn);
-      actions.set(String(type), fn as (movement: Record<string, Cesium.Cartesian2>) => void);
+      actions.set(String(type), fn as (movement: Record<string, Cartesian2>) => void);
     }
     destroy() {
       handlerDestroyed = true;
@@ -266,14 +271,14 @@ function makeGlobe(
     scene,
     entities,
     canvas,
-    click: (point: Cesium.Cartesian3) => {
+    click: (point: Cartesian3) => {
       nextPick = point;
       for (const fn of handlers) fn({ position: new Cesium.Cartesian2(1, 1) });
       nextPick = null;
     },
     settleTiles: () => scene.globe.tileLoadProgressEvent.raiseEvent(0),
     /** Press on the named point, move it to `to`, release. */
-    drag: (which: "observer" | "target", to: Cesium.Cartesian3) => {
+    drag: (which: "observer" | "target", to: Cartesian3) => {
       const px = new Cesium.Cartesian2(1, 1);
       entityUnderPointer = `geolibre-line-of-sight-${which}`;
       actions.get("LEFT_DOWN")?.({ position: px });
@@ -433,7 +438,7 @@ describe("line-of-sight tool", () => {
   it("re-asks the terrain once tile loading settles", () => {
     const observer = at(ORIGIN.lng, ORIGIN.lat, 500);
     const target = at(ORIGIN.lng + 0.05, ORIGIN.lat, 500);
-    const obstacles: Array<{ position: Cesium.Cartesian3; radius: number }> = [];
+    const obstacles: Array<{ position: Cartesian3; radius: number }> = [];
     const globe = makeGlobe({ obstacles });
     openLineOfSightPanel(globeApp(globe));
     globe.click(observer);

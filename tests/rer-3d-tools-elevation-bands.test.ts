@@ -319,7 +319,7 @@ describe("elevation bands tool", () => {
     const app = globeApp(globe);
     openElevationBandsPanel(app);
     await applyElevationBands();
-    const state = rer3dToolsPlugin.getProjectState?.(app) as Record<string, unknown>;
+    const state = rer3dToolsPlugin.getProjectState?.() as Record<string, unknown>;
     assert.equal((state.elevationBands as Record<string, unknown>).applied, true);
     rer3dToolsPlugin.deactivate?.(app);
     assert.equal(isElevationBandsPanelVisible(), false);

@@ -31,6 +31,11 @@ import {
 import { rer3dToolsPlugin } from "../packages/plugins/src/plugins/rer-3d-tools";
 import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 
+// @cesium/engine re-exports these classes as values only.
+type Cartesian2 = InstanceType<typeof Cesium.Cartesian2>;
+type Cartesian3 = InstanceType<typeof Cesium.Cartesian3>;
+type Ray = InstanceType<typeof Cesium.Ray>;
+
 // Real Cesium maths, a faked globe: the camera records every flight and
 // completes it on the next microtask, the globe reports its tiles loaded,
 // and the countdown ticks in milliseconds. The path comes from the 3D
@@ -43,17 +48,17 @@ const A = P(ORIGIN.lng, ORIGIN.lat, 100);
 const B = P(ORIGIN.lng + 0.01, ORIGIN.lat, 200);
 const Cp = P(ORIGIN.lng + 0.02, ORIGIN.lat, 150);
 
-type Positioned = (m: { position: Cesium.Cartesian2 }) => void;
+type Positioned = (m: { position: Cartesian2 }) => void;
 
 interface Flight {
-  destination: Cesium.Cartesian3;
+  destination: Cartesian3;
   heading: number;
   pitch: number;
   duration: number;
 }
 
 function makeGlobe(
-  options: { cameraAt?: Cesium.Cartesian3; pitchDeg?: number; holdTiles?: boolean } = {},
+  options: { cameraAt?: Cartesian3; pitchDeg?: number; holdTiles?: boolean } = {},
 ) {
   let destroyed = false;
   const entities: Array<Record<string, unknown> & { id: string }> = [];
@@ -62,7 +67,7 @@ function makeGlobe(
     clientHeight: 800,
     height: 800,
   } as unknown as HTMLCanvasElement;
-  let nextGround: Cesium.Cartesian3 | null = null;
+  let nextGround: Cartesian3 | null = null;
   const flights: Flight[] = [];
   let cancelled = 0;
   let pending: { complete: () => void; cancel: () => void } | null = null;
@@ -75,7 +80,7 @@ function makeGlobe(
       nextGround ? new Cesium.Ray(nextGround, new Cartesian3(0, 0, 1)) : undefined,
     pickEllipsoid: () => undefined,
     flyTo: (o: {
-      destination: Cesium.Cartesian3;
+      destination: Cartesian3;
       orientation: { heading: number; pitch: number };
       duration: number;
       complete?: () => void;
@@ -110,7 +115,7 @@ function makeGlobe(
   const scene = {
     globe: {
       ellipsoid: Cesium.Ellipsoid.WGS84,
-      pick: (ray: Cesium.Ray) =>
+      pick: (ray: Ray) =>
         nextGround && Cartesian3.equals(ray.origin, nextGround) ? nextGround : undefined,
       tileLoadProgressEvent: new Cesium.Event(),
       tilesLoaded: !options.holdTiles,

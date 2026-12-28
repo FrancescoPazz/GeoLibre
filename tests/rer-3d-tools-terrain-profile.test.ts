@@ -15,6 +15,9 @@ import {
 } from "../packages/plugins/src/plugins/rer-3d-tools/terrain-profile";
 import { geodesicMeters } from "../packages/plugins/src/plugins/rer-3d-tools/draw-geometry";
 
+// @cesium/engine re-exports these classes as values only.
+type Cartographic = InstanceType<typeof Cesium.Cartographic>;
+
 // The sampling-step cases are the geoportal's own, kept verbatim so the
 // resolution of a profile taken here matches one taken before the migration.
 // The terrain read is faked with a height function so the distances can be
@@ -155,7 +158,7 @@ function fakeTerrain(heightAt: (lngDeg: number, latDeg: number) => number) {
   const calls: number[] = [];
   const C = {
     ...Cesium,
-    sampleTerrainMostDetailed: async (_provider: unknown, positions: Cesium.Cartographic[]) => {
+    sampleTerrainMostDetailed: async (_provider: unknown, positions: Cartographic[]) => {
       calls.push(positions.length);
       for (const p of positions) {
         p.height = heightAt(Cesium.Math.toDegrees(p.longitude), Cesium.Math.toDegrees(p.latitude));

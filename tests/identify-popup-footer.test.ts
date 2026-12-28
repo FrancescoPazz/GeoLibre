@@ -84,7 +84,7 @@ describe("resolveIdentifyPopupFooter", () => {
         return true;
       },
     };
-    const feature = { type: "Feature" as const, geometry: null, properties: { a: 1 } };
+    const feature = { type: "Feature" as const, geometry: null as never, properties: { a: 1 } };
     const footer = resolveIdentifyPopupFooter(extras, null, "roads", feature, "f7");
     footer?.onDownload?.();
     assert.deepEqual(calls, [["roads", { a: 1 }, "f7"]]);
@@ -115,13 +115,13 @@ describe("the popup footer element", () => {
     const copy = footer.querySelector<HTMLButtonElement>(".geolibre-identify-popup-copy");
     assert.ok(copy);
     assert.equal(copy.title, "Copy");
-    copy.dispatchEvent(new (globalThis.window as Window).Event("click", { bubbles: true }));
+    copy.dispatchEvent(new globalThis.window.Event("click", { bubbles: true }));
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(copied, ["44.65432, 11.12346, 53.6 m"]);
     const download = footer.querySelector<HTMLButtonElement>(".geolibre-identify-popup-download");
     assert.ok(download);
     assert.equal(download.textContent, "Download");
-    download.dispatchEvent(new (globalThis.window as Window).Event("click", { bubbles: true }));
+    download.dispatchEvent(new globalThis.window.Event("click", { bubbles: true }));
     assert.equal(downloads, 1);
   });
 

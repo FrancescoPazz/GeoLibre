@@ -21,6 +21,9 @@ import {
 import { rer3dToolsPlugin } from "../packages/plugins/src/plugins/rer-3d-tools";
 import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 
+// @cesium/engine re-exports these classes as values only.
+type BoundingSphere = InstanceType<typeof Cesium.BoundingSphere>;
+
 // Real Cesium maths for the planes and spheres; a faked globe whose
 // primitives hold stand-in tilesets and whose tile-loading event can be
 // raised by hand. Layers come from the real app store.
@@ -31,9 +34,9 @@ const BOLOGNA = { lng: 11.34, lat: 44.49 };
 /** A stand-in tileset: only what the module reads (`root`, `boundingSphere`, `resource.url`). */
 class FakeTileset {
   root: object | undefined;
-  boundingSphere: Cesium.BoundingSphere;
+  boundingSphere: BoundingSphere;
   resource: { url: string };
-  constructor(url: string, sphere: Cesium.BoundingSphere, loaded = true) {
+  constructor(url: string, sphere: BoundingSphere, loaded = true) {
     this.resource = { url };
     this.boundingSphere = sphere;
     this.root = loaded ? {} : undefined;
@@ -314,7 +317,8 @@ describe("globe clipping tool", () => {
     openGlobeClippingPanel(globeApp(globe));
     setGlobeClippingLayer("tiles");
     assert.equal(getGlobeClippingSnapshot().pending, true);
-    assert.equal(globe.globe.clippingPlanes, undefined);
+    // Compared as a boolean so the type is not narrowed to undefined below.
+    assert.equal(globe.globe.clippingPlanes === undefined, true);
 
     tileset.root = {};
     globe.settleTiles();
@@ -423,7 +427,7 @@ describe("globe clipping tool", () => {
     const app = globeApp(globe, { pts: [square(BOLOGNA.lng, BOLOGNA.lat, 0.001)] });
     openGlobeClippingPanel(app);
     setGlobeClippingLayer("pts");
-    const state = rer3dToolsPlugin.getProjectState?.(app) as Record<string, unknown>;
+    const state = rer3dToolsPlugin.getProjectState?.() as Record<string, unknown>;
     assert.deepEqual(state.globeClipping, { open: true, layerId: "pts" });
     rer3dToolsPlugin.deactivate?.(app);
     assert.equal(isGlobeClippingPanelVisible(), false);

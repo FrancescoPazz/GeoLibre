@@ -275,6 +275,7 @@ describe("parseTerriaCatalog", () => {
             hideWhenUnauthorized: false,
             useAuthentication: false,
             clustering: false,
+            disableExport: false,
             extra: {},
           },
           {
@@ -290,6 +291,7 @@ describe("parseTerriaCatalog", () => {
             hideWhenUnauthorized: false,
             useAuthentication: false,
             clustering: false,
+            disableExport: false,
             extra: {},
           },
         ],
@@ -328,6 +330,7 @@ describe("parseTerriaCatalog", () => {
             hideWhenUnauthorized: false,
             useAuthentication: false,
             clustering: false,
+            disableExport: false,
             extra: {},
           },
         ],
@@ -915,7 +918,7 @@ describe("Google tile maps items", () => {
     assert.equal(tiles.options?.attribution, "Google");
     assert.equal(tiles.options?.maxzoom, 22);
     assert.equal(await addCatalogItem(GOOGLE_URL, "nokey"), null, "no key, no layer");
-    assert.ok(getTerriaCatalogState().status.includes("No key"));
+    assert.ok(getTerriaCatalogState().status?.includes("No key"));
   });
 });
 

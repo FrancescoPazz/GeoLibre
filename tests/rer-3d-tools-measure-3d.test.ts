@@ -45,6 +45,12 @@ import { rer3dToolsPlugin } from "../packages/plugins/src/plugins/rer-3d-tools";
 import { restoreLineOfSight } from "../packages/plugins/src/plugins/rer-3d-tools/line-of-sight";
 import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 
+// @cesium/engine re-exports these classes as values only.
+type Cartesian2 = InstanceType<typeof Cesium.Cartesian2>;
+type Cartesian3 = InstanceType<typeof Cesium.Cartesian3>;
+type Cartographic = InstanceType<typeof Cesium.Cartographic>;
+type Ray = InstanceType<typeof Cesium.Ray>;
+
 // As with the line-of-sight tests: real Cesium maths, a faked widget. The
 // fake's input handler records the four pointer actions the engine installs
 // so a test can script clicks, moves and drags, and its `scene.pick` answers
@@ -57,8 +63,8 @@ const at = (p: { lng: number; lat: number; alt: number }) =>
   Cartesian3.fromDegrees(p.lng, p.lat, p.alt);
 
 type Entity = Record<string, unknown> & { id: string };
-type Positioned = (m: { position: Cesium.Cartesian2 }) => void;
-type Motion = (m: { endPosition: Cesium.Cartesian2 }) => void;
+type Positioned = (m: { position: Cartesian2 }) => void;
+type Motion = (m: { endPosition: Cartesian2 }) => void;
 
 function makeGlobe(
   options: {
@@ -78,7 +84,7 @@ function makeGlobe(
     clientHeight: 800,
     height: 800,
   } as unknown as HTMLCanvasElement;
-  let nextGround: Cesium.Cartesian3 | null = null;
+  let nextGround: Cartesian3 | null = null;
   let underCursor: Entity | null = null;
   const controller = { enableInputs: true };
   const mpp = options.metersPerPixel ?? 0;
@@ -95,7 +101,7 @@ function makeGlobe(
   const scene = {
     globe: {
       ellipsoid: Cesium.Ellipsoid.WGS84,
-      pick: (ray: Cesium.Ray) =>
+      pick: (ray: Ray) =>
         nextGround && Cartesian3.equals(ray.origin, nextGround) ? nextGround : undefined,
     },
     screenSpaceCameraController: controller,
@@ -132,7 +138,7 @@ function makeGlobe(
       return handlerDestroyed;
     }
   }
-  const sampleTerrainMostDetailed = async (_p: unknown, positions: Cesium.Cartographic[]) => {
+  const sampleTerrainMostDetailed = async (_p: unknown, positions: Cartographic[]) => {
     if (options.holdTerrain) await new Promise<void>((resolve) => heldReads.push(resolve));
     for (const c of positions) {
       c.height = options.terrain!(
@@ -168,7 +174,7 @@ function makeGlobe(
       pitch: 0,
     }),
   } as unknown as CesiumSceneHandle;
-  const fire = (type: string, position: Cesium.Cartesian2) => {
+  const fire = (type: string, position: Cartesian2) => {
     const fn = actions.get(type);
     if (!fn) return;
     if (type === "MOUSE_MOVE") (fn as Motion)({ endPosition: position });
@@ -288,7 +294,9 @@ describe("CesiumDrawing", () => {
     globe.click(B);
     d.setOptions({ showLabels: false, clampToGround: false });
     assert.ok(!globe.ids().some((id) => id.includes("label")));
-    const line = globe.entity("geolibre-draw-line") as { polyline: { clampToGround: boolean } };
+    const line = globe.entity("geolibre-draw-line") as unknown as {
+      polyline: { clampToGround: boolean };
+    };
     assert.equal(line.polyline.clampToGround, false);
   });
 
@@ -971,11 +979,12 @@ describe("measure-3d from a layer's features", () => {
     restoreMeasure3d(mapLessApp, undefined);
   });
 
-  const line = (coords: number[][]) => ({
+  const feature = (type: string, coordinates: unknown) => ({
     type: "Feature",
-    geometry: { type: "LineString", coordinates: coords },
+    geometry: { type, coordinates },
     properties: {},
   });
+  const line = (coords: number[][]) => feature("LineString", coords);
 
   it("loads each line as a path, opens the panel and samples the first", async () => {
     const globe = makeGlobe({ terrain: () => 50 });
@@ -986,20 +995,13 @@ describe("measure-3d from a layer's features", () => {
           [A.lng, A.lat, 12],
           [B.lng, B.lat],
         ]),
-        {
-          type: "Feature",
-          geometry: {
-            type: "MultiLineString",
-            coordinates: [
-              [
-                [C.lng, C.lat],
-                [D.lng, D.lat],
-              ],
-              [[A.lng, A.lat]],
-            ],
-          },
-          properties: {},
-        },
+        feature("MultiLineString", [
+          [
+            [C.lng, C.lat],
+            [D.lng, D.lat],
+          ],
+          [[A.lng, A.lat]],
+        ]),
       ],
       { sourceName: "track.gpx" },
     );
@@ -1029,12 +1031,7 @@ describe("measure-3d from a layer's features", () => {
       [C.lng, C.lat],
       [A.lng, A.lat],
     ];
-    assert.equal(
-      loadMeasure3dPathFromFeatures(globeApp(globe), [
-        { type: "Feature", geometry: { type: "Polygon", coordinates: [ring] }, properties: {} },
-      ]),
-      1,
-    );
+    assert.equal(loadMeasure3dPathFromFeatures(globeApp(globe), [feature("Polygon", [ring])]), 1);
     let s = getMeasure3dSnapshot();
     assert.equal(s.mode, "polygon");
     assert.equal(s.geometry.closed, true);
@@ -1042,17 +1039,10 @@ describe("measure-3d from a layer's features", () => {
     assert.ok(s.measures.areaSqm! > 0);
     assert.equal(
       loadMeasure3dPathFromFeatures(globeApp(globe), [
-        {
-          type: "Feature",
-          geometry: {
-            type: "MultiPoint",
-            coordinates: [
-              [A.lng, A.lat],
-              [B.lng, B.lat],
-            ],
-          },
-          properties: {},
-        },
+        feature("MultiPoint", [
+          [A.lng, A.lat],
+          [B.lng, B.lat],
+        ]),
       ]),
       1,
     );

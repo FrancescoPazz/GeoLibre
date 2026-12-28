@@ -16,6 +16,9 @@ import {
 } from "../packages/plugins/src/plugins/rer-3d-tools/measure-export";
 import { buildTerrainProfile } from "../packages/plugins/src/plugins/rer-3d-tools/terrain-profile";
 
+// @cesium/engine re-exports these classes as values only.
+type Cartographic = InstanceType<typeof Cesium.Cartographic>;
+
 const P = (lng: number, lat: number, alt = 0) => ({ lng, lat, alt });
 const A = P(11, 44.3, 100);
 const B = P(11.01, 44.3, 150);
@@ -137,7 +140,7 @@ describe("buildMeasureFeatureCollection", () => {
     const measures = computeMeasures(Cesium, geometry);
     const C = {
       ...Cesium,
-      sampleTerrainMostDetailed: async (_p: unknown, positions: Cesium.Cartographic[]) => {
+      sampleTerrainMostDetailed: async (_p: unknown, positions: Cartographic[]) => {
         for (const c of positions) c.height = 100;
         return positions;
       },

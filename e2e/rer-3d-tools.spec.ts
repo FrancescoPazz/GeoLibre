@@ -62,7 +62,9 @@ test("the tools bind to a globe in a grid pane while the 2D map stays primary", 
   await page.getByRole("menuitem", { name: "Split View" }).click();
   await page.getByRole("menuitemradio", { name: "Two columns" }).click();
   await expect(page.getByTestId("map-grid")).toBeVisible();
-  await page.getByRole("button", { name: "Show map 2 as a 3D globe" }).click();
+  const engineMenu = page.getByRole("button", { name: "Rendering engine for map 2" });
+  await engineMenu.click();
+  await page.getByRole("menuitemradio", { name: "Cesium" }).click();
   await expect(page.getByTestId("cesium-canvas").locator("canvas")).toBeVisible({
     timeout: 60_000,
   });
@@ -74,7 +76,8 @@ test("the tools bind to a globe in a grid pane while the 2D map stays primary", 
   ).toBeVisible({ timeout: 60_000 });
 
   // And lets go of it when the pane returns to a 2D map.
-  await page.getByRole("button", { name: "Show map 2 as a 2D map" }).click();
+  await engineMenu.click();
+  await page.getByRole("menuitemradio", { name: "MapLibre" }).click();
   await expect(page.getByTestId("line-of-sight-panel").getByText("3D globe")).toBeVisible({
     timeout: 30_000,
   });
