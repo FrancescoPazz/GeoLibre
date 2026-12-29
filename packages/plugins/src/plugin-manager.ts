@@ -227,6 +227,13 @@ export class PluginManager {
   private lastActivationErrors = new Map<string, unknown>();
   private activationGenerations = new Map<string, number>();
   private activationResults = new Map<string, Promise<boolean>>();
+  /**
+   * What the last restore wants on if a pending activation fails: the plugin of
+   * the same exclusive group that the project lists. An empty list means that it
+   * lists none, so nothing comes up. Without an entry, no restore has named this
+   * activation, so the plugins that it displaced come back.
+   */
+  private readonly restoredFallbacks = new WeakMap<Promise<boolean>, string[]>();
   private activating = new Set<string>();
   private version = 0;
   private lazyPlugins = new Map<string, ReturnType<typeof createLazyPlugin>>();
@@ -817,8 +824,10 @@ export class PluginManager {
     this.lastActivationErrors.delete(id);
     this.notifyBeforeActivate(id);
     const displaced = this.deactivateExclusiveSiblings(id, plugin, app);
+    let result: Promise<boolean> | null = null;
     const restoreDisplaced = () => {
-      for (const displacedId of displaced) {
+      const fallback = result ? this.restoredFallbacks.get(result) : undefined;
+      for (const displacedId of fallback ?? displaced) {
         try {
           void this.activate(displacedId, app);
         } catch (restoreError) {
@@ -863,7 +872,7 @@ export class PluginManager {
     this.deferredActive.delete(id);
     this.active.add(id);
     this.notify();
-    const result = this.watchAsyncActivation(id, activated, app, generation, restoreDisplaced);
+    result = this.watchAsyncActivation(id, activated, app, generation, restoreDisplaced);
     if (!result) return true;
     this.trackActivationResult(id, result);
     return result;
@@ -1145,7 +1154,23 @@ export class PluginManager {
   restoreProjectState(
     state: ProjectPluginState | null,
     app: GeoLibreAppAPI,
-    options: { resetMissingSettings?: boolean; mapReplaced?: boolean } = {},
+    options: {
+      resetMissingSettings?: boolean;
+      mapReplaced?: boolean;
+      /**
+       * This project was already restored onto this map, and only the map style
+       * was reloaded (a basemap change). Active plugins stay on, where they are,
+       * and are given their live state again, which some need to redraw what the
+       * style dropped: `state` can be older, or have nothing for them.
+       */
+      styleReloaded?: boolean;
+      /**
+       * Plugins switched on in this project that `state` does not list yet,
+       * because they are still loading. They stay on, unless the map was
+       * replaced or changed its engine under them.
+       */
+      keepLoading?: readonly string[];
+    } = {},
   ): void {
     const restorePass = ++this.restorePass;
     const renderer = app.getMapRenderer?.() ?? "maplibre";
@@ -1197,6 +1222,8 @@ export class PluginManager {
       ...(state?.activePluginIds ??
         Array.from(this.defaultActive).filter((id) => !this.disabled.has(id))),
       ...pendingSessions,
+      // Last, so the newest choice wins its exclusive group.
+      ...(options.keepLoading ?? []).filter((id) => this.activationResults.has(id)),
     ];
     const targetActive = new Set<string>();
     const exclusiveTargets = new Map<string, string>();
@@ -1247,8 +1274,22 @@ export class PluginManager {
       const group = plugin.exclusiveGroup;
       const previous = group ? exclusiveTargets.get(group) : undefined;
       if (previous) targetActive.delete(previous);
+      const pending = this.activationResults.get(id);
+      if (pending && previous !== id) {
+        this.restoredFallbacks.set(pending, previous ? [previous] : []);
+      }
       if (group) exclusiveTargets.set(group, id);
       targetActive.add(id);
+    }
+    if (options.styleReloaded) {
+      // A plugin can be on without the store listing it yet, such as one that
+      // another plugin activated.
+      for (const id of this.active) {
+        const group = this.plugins.get(id)?.exclusiveGroup;
+        const stored = group ? exclusiveTargets.get(group) : undefined;
+        if (stored) targetActive.delete(stored);
+        targetActive.add(id);
+      }
     }
     let changed = false;
 
@@ -1328,8 +1369,11 @@ export class PluginManager {
       // One scoped app per plugin so any menu it (re)registers from
       // setMapControlPosition/applyProjectState is owner-tagged correctly.
       const scopedApp = scopeForRestore(id);
+      const keepLive = Boolean(options.styleReloaded) && this.active.has(id);
       const defaultPosition = this.defaultMapControlPositions.get(id);
-      const targetPosition = state?.mapControlPositions[id] ?? defaultPosition;
+      const targetPosition = keepLive
+        ? undefined
+        : (state?.mapControlPositions[id] ?? defaultPosition);
       if (targetPosition && plugin.setMapControlPosition) {
         try {
           const currentPosition = plugin.getMapControlPosition?.();
@@ -1346,18 +1390,22 @@ export class PluginManager {
       // project resets can opt into clearing cached state for every plugin,
       // and a plugin whose state is project data (not a preference) opts into
       // being cleared by any load that does not carry it.
+      // A style reload hands every live plugin its state, stored or not: a line
+      // drawn since the last save has to be drawn again on the new style too.
       const hasSetting =
         Boolean(state?.settings) && Object.prototype.hasOwnProperty.call(state?.settings, id);
       if (
         plugin.applyProjectState &&
-        (hasSetting || options.resetMissingSettings || plugin.clearsStateOnProjectLoad)
+        (keepLive || hasSetting || options.resetMissingSettings || plugin.clearsStateOnProjectLoad)
       ) {
         try {
-          const updated = plugin.applyProjectState(
-            scopedApp,
-            hasSetting ? state?.settings[id] : undefined,
-          );
-          if (updated !== false) changed = true;
+          const stored = hasSetting ? state?.settings[id] : undefined;
+          const next = keepLive ? plugin.getProjectState?.() : stored;
+          // Nothing to give back to a live plugin: `undefined` would clear it.
+          if (!keepLive || next !== undefined) {
+            const updated = plugin.applyProjectState(scopedApp, next);
+            if (updated !== false) changed = true;
+          }
         } catch (error) {
           console.warn(`[GeoLibre] Plugin '${id}' threw while restoring project state.`, error);
         }
