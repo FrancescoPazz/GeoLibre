@@ -111,7 +111,7 @@ import {
   type PluginPolicyDenial,
 } from "../lib/plugin-policy";
 import { fetchPluginRegistryShared } from "../lib/plugin-registry";
-import { bundleFromZipBytes } from "../lib/plugin-archive-unpack";
+import { bundleFromZipBytes, isExternalPluginManifest } from "../lib/plugin-archive-unpack";
 import {
   getPaneCesiumEngines,
   getPrimaryCesiumControlHost,
@@ -125,6 +125,7 @@ import type {
   GeoLibrePlugin,
 } from "@geolibre/plugins";
 import { invoke } from "@tauri-apps/api/core";
+import i18next from "i18next";
 import { readFile } from "@tauri-apps/plugin-fs";
 import type { RefObject } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -516,6 +517,7 @@ let externalPluginsLoaded = false;
 let externalPluginsLoadPromise: Promise<void> | null = null;
 let externalPluginsLoadKey: string | null = null;
 type ExternalPluginLoadIssueDisplay = {
+  pluginId?: string;
   message: string;
   policyDenial?: PluginPolicyDenial;
 };
@@ -657,6 +659,12 @@ export async function installPluginArchive(
       "read_external_plugin_archive_manifest",
       { sourcePath },
     );
+    // Rust passes on fields that only the web side checks, such as `assistant`.
+    // The scan after the install would refuse a bad one, but only once the
+    // archive has replaced a working copy.
+    if (!isExternalPluginManifest(manifest)) {
+      throw new Error(i18next.t("managePlugins.errorManifestInvalid"));
+    }
     assertPluginApiCompatible(manifest, resolveHostPluginApiVersion(app));
   }
   const pluginId = await invoke<string>("install_external_plugin_archive", {
@@ -670,6 +678,12 @@ export async function installPluginArchive(
   await ensureExternalPluginsLoadedWithSettings(desktopSettings, app, {
     force: true,
   });
+  // Unless a newer scan took over, a plugin that is still missing did not load.
+  if (externalPluginsLoaded && !manager.list().some((plugin) => plugin.id === pluginId)) {
+    const issue = [...externalPluginLoadIssues.values()].find((item) => item.pluginId === pluginId);
+    const message = i18next.t("managePlugins.errorInstalledNotLoaded", { id: pluginId });
+    throw new Error(issue ? `${message} ${issue.message}` : message);
+  }
   if (wasActive && !manager.isActive(pluginId)) {
     try {
       await manager.activate(pluginId, app);
@@ -787,24 +801,56 @@ export function listPluginArchivesFromFile(): Promise<InstalledWebPlugin[]> {
 const toggledActivations = new WeakMap<Promise<boolean>, { project: number; map: unknown }>();
 
 /**
- * The plugins the user switched on in the open project that are still loading.
- * The project does not list them yet, because `toggle` saves a choice only once
- * the plugin has mounted, so a restore in the meantime has to be told to keep
- * them. One whose map was replaced is left out: it may have started on the old
- * map.
+ * The `projectLoadCount` whose plugins were restored last. Unlike
+ * `projectGeneration`, a peer's edit in a shared session leaves it alone.
+ */
+let restoredProject: number | null = null;
+
+/**
+ * The plugins `toggle` switched on or off before the open project's plugins
+ * were restored, oldest choice first, with the `projectLoadCount` they belong
+ * to and whether they were switched on. Saving one right away would make the few
+ * plugins that are on so far the project's whole list.
+ */
+const heldChoices = new Map<string, { project: number; on: boolean }>();
+
+/**
+ * The plugins the user switched on or off in the open project that the project
+ * does not know about yet: those still loading, and those that settled before
+ * the project's plugins were restored. A restore has to be told to keep them.
+ * One still loading whose map was replaced is left out: it may have started on
+ * the old map. So is one that was switched on and then displaced by a newer
+ * choice of its exclusive group: passed on, it would count as switched off, and
+ * a project that lists it could not fall back to it if the newer one fails.
  *
  * @param appApi - The app API of the primary map engine.
  * @returns The ids of those plugins.
  */
-export function loadingPluginChoices(appApi: ReturnType<typeof createAppAPI>): string[] {
+export function unsavedPluginChoices(appApi: ReturnType<typeof createAppAPI>): string[] {
   const { projectLoadCount } = useAppStore.getState();
   const map = getControlMap(appApi);
-  return manager.list().flatMap(({ id }) => {
+  const held = [...heldChoices].flatMap(([id, { project, on }]) =>
+    project === projectLoadCount && on === manager.isActive(id) ? [id] : [],
+  );
+  const loading = manager.list().flatMap(({ id }) => {
     const pending = manager.pendingActivation(id);
     const choice = pending && toggledActivations.get(pending);
     if (choice?.project !== projectLoadCount) return [];
     return choice.map === null || choice.map === map ? [id] : [];
   });
+  return [...new Set([...held, ...loading])];
+}
+
+/**
+ * Notes that the open project's plugins are restored, and saves the choices
+ * that waited for it together with them.
+ */
+export function savePluginChoicesAfterRestore(): void {
+  const { projectLoadCount, setProjectPlugins } = useAppStore.getState();
+  restoredProject = projectLoadCount;
+  const waiting = [...heldChoices.values()].some(({ project }) => project === projectLoadCount);
+  heldChoices.clear();
+  if (waiting) setProjectPlugins(projectPluginStateSnapshot());
 }
 
 export function usePluginRegistry() {
@@ -834,7 +880,14 @@ export function usePluginRegistry() {
           const { mapLayout, setMapGrid } = useAppStore.getState();
           if (mapLayout.rows * mapLayout.cols > 1) setMapGrid(1, 1);
         }
-        persistProjectPluginState(before);
+        const { projectLoadCount } = useAppStore.getState();
+        if (restoredProject === projectLoadCount) {
+          persistProjectPluginState(before);
+        } else if (JSON.stringify(projectPluginStateSnapshot()) !== before) {
+          // Delete first, so the newest choice comes last.
+          heldChoices.delete(id);
+          heldChoices.set(id, { project: projectLoadCount, on: manager.isActive(id) });
+        }
       };
       // Plugin controls are imperative MapLibre code, so a throw here escapes
       // React's error boundaries. Contain it so one bad plugin can't break the
@@ -1267,6 +1320,7 @@ async function runEnsureExternalPluginsLoadedWithSettings(
           result.issues.map((issue) => [
             issue.sourceUrl ?? issue.archiveName,
             {
+              pluginId: issue.pluginId,
               message: issue.message,
               ...(issue.policyDenial ? { policyDenial: issue.policyDenial } : {}),
             },

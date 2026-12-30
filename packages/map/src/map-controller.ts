@@ -435,6 +435,7 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     this.awaitingDeferredMapboxStyle = false;
     this.onBasemapStyleRecovered = null;
     this.removeClusterZoomListener();
+    this.removeTerrainListener();
     this.removeBasemapOcclusionZoomListener();
     this.removePendingNativeFilterListener();
     this.selectionDragGuardDispose?.();
