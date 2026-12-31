@@ -391,7 +391,8 @@ def test_zonal_statistics_reprojects_wgs84_geometry(
 @pytest.mark.parametrize(
     ("crs_name", "warning"),
     [
-        ("Custom zone 999999", "could not parse zones CRS 'Custom zone 999999' ("),
+        ("EPSG:999999", "could not parse zones CRS 'EPSG:999999' ("),
+        ("Custom zone 3857", "could not parse zones CRS 'Custom zone 3857';"),
         ("garbage name", "could not parse zones CRS 'garbage name'"),
     ],
 )
@@ -2414,3 +2415,504 @@ def test_terrain_metres_per_unit_rejects_invalid_angular_unit() -> None:
     )
     with pytest.raises(ValueError, match="Unsupported geographic angular unit"):
         terrain_metres_per_unit(fake_src, {})
+
+
+def test_interpolate_skips_malformed_and_non_finite_coordinates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    points = _write_geojson(
+        tmp_path / "bad_coords.geojson",
+        {
+            "type": "FeatureCollection",
+            "features": [
+                _point(0, 0, v=1),
+                _point(10, 0, v=2),
+                _point(0, 10, v=3),
+                {
+                    "type": "Feature",
+                    "properties": {"v": 4},
+                    "geometry": {"type": "Point", "coordinates": ["bad", 5]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"v": 5},
+                    "geometry": {"type": "Point", "coordinates": [None, 5]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"v": 6},
+                    "geometry": {"type": "Point", "coordinates": ["nan", 5]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"v": 7},
+                    "geometry": {"type": "Point", "coordinates": [5, "inf"]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"v": 8},
+                    "geometry": {"type": "Point", "coordinates": {"x": 1, "y": 2}},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"v": None},
+                    "geometry": {"type": "Point", "coordinates": [10**400, 5]},
+                },
+            ],
+        },
+    )
+    out = tmp_path / "clean.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.interpolate",
+        {
+            "input_path": str(points),
+            "output_path": str(out),
+            "field": "v",
+            "method": "idw",
+            "resolution": 5,
+        },
+    )
+    captured = capsys.readouterr().out
+    assert "Skipped 6 feature(s)" in captured
+    with rasterio.open(out) as ds:
+        arr = ds.read(1)
+    assert np.isfinite(arr).all()
+
+
+def test_interpolate_and_clip_mask_parse_crs_from_user_input_not_trailing_digits(
+    tmp_path: Path,
+    ramp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Custom PROJ string is accepted by CRS.from_user_input in both interpolate and clip_mask.
+    pts_proj = _write_geojson(
+        tmp_path / "pts_tmerc.geojson",
+        {
+            "type": "FeatureCollection",
+            "crs": _crs_member(CUSTOM_TMERC),
+            "features": [_point(0, 0, v=1), _point(20, 0, v=2), _point(0, 20, v=3)],
+        },
+    )
+    out_tmerc = tmp_path / "tmerc.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.interpolate",
+        {
+            "input_path": str(pts_proj),
+            "output_path": str(out_tmerc),
+            "field": "v",
+            "resolution": 10,
+        },
+    )
+    assert capsys.readouterr().err == ""
+    with rasterio.open(out_tmerc) as ds:
+        assert ds.crs.to_epsg() is None
+        assert "tmerc" in ds.crs.to_proj4()
+
+    mask_tmerc = _write_geojson(
+        tmp_path / "mask_tmerc.geojson",
+        {
+            "type": "FeatureCollection",
+            "crs": _crs_member(CUSTOM_TMERC),
+            "features": [{"type": "Feature", "properties": {}, "geometry": _box(0, 70, 30, 100)}],
+        },
+    )
+    out_clip_tmerc = tmp_path / "clip_tmerc.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.clip_mask",
+        {"input_path": str(ramp), "output_path": str(out_clip_tmerc), "mask_path": str(mask_tmerc)},
+    )
+    assert capsys.readouterr().err == ""
+    assert out_clip_tmerc.is_file()
+
+    # 1b. Standard legacy OGC/GML/spatialreference EPSG URIs resolve locally without network calls.
+    for uri in (
+        "http://www.opengis.net/def/crs/EPSG/0/3857",
+        "http://www.opengis.net/gml/srs/epsg.xml#3857",
+        "https://spatialreference.org/ref/epsg/3857/",
+    ):
+        pts_ogc_http = _write_geojson(
+            tmp_path / "pts_ogc_http.geojson",
+            {
+                "type": "FeatureCollection",
+                "crs": _crs_member(uri),
+                "features": [_point(0, 0, v=1), _point(20, 0, v=2), _point(0, 20, v=3)],
+            },
+        )
+        out_ogc_http = tmp_path / "ogc_http.tif"
+        _run_worker(
+            monkeypatch,
+            "raster_tools.interpolate",
+            {
+                "input_path": str(pts_ogc_http),
+                "output_path": str(out_ogc_http),
+                "field": "v",
+                "resolution": 10,
+            },
+        )
+        assert capsys.readouterr().err == ""
+        with rasterio.open(out_ogc_http) as ds:
+            assert ds.crs.to_epsg() == 3857
+
+    # 2. Arbitrary strings ending in digits must NOT be misparsed as EPSG:<n>.
+    pts_digits = _write_geojson(
+        tmp_path / "pts_digits.geojson",
+        {
+            "type": "FeatureCollection",
+            "crs": _crs_member("Custom Albers zone 3857"),
+            "features": [_point(0, 0, v=1), _point(1, 0, v=2), _point(0, 1, v=3)],
+        },
+    )
+    out_digits = tmp_path / "digits.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.interpolate",
+        {
+            "input_path": str(pts_digits),
+            "output_path": str(out_digits),
+            "field": "v",
+            "resolution": 0.5,
+        },
+    )
+    assert "could not parse CRS 'Custom Albers zone 3857'" in capsys.readouterr().err
+    with rasterio.open(out_digits) as ds:
+        assert ds.crs.to_epsg() == 4326
+
+    mask_digits = _write_geojson(
+        tmp_path / "mask_digits.geojson",
+        {
+            "type": "Feature",
+            "crs": _crs_member("Custom Albers zone 3857"),
+            "properties": {},
+            "geometry": _box(-0.001, -0.001, 0.001, 0.002),
+        },
+    )
+    out_clip_digits = tmp_path / "clip_digits.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.clip_mask",
+        {
+            "input_path": str(ramp),
+            "output_path": str(out_clip_digits),
+            "mask_path": str(mask_digits),
+        },
+    )
+    assert "could not parse mask CRS 'Custom Albers zone 3857';" in capsys.readouterr().err
+    assert out_clip_digits.is_file()
+
+    # 3. Very long EPSG digit runs must not crash with int-to-str digit limit ValueError.
+    long_epsg = "EPSG:" + ("9" * 5000)
+    pts_long = _write_geojson(
+        tmp_path / "pts_long_epsg.geojson",
+        {
+            "type": "FeatureCollection",
+            "crs": _crs_member(long_epsg),
+            "features": [_point(0, 0, v=1), _point(1, 0, v=2), _point(0, 1, v=3)],
+        },
+    )
+    out_long = tmp_path / "long_epsg.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.interpolate",
+        {
+            "input_path": str(pts_long),
+            "output_path": str(out_long),
+            "field": "v",
+            "resolution": 0.5,
+        },
+    )
+    assert "could not use EPSG:" in capsys.readouterr().err
+    with rasterio.open(out_long) as ds:
+        assert ds.crs.to_epsg() == 4326
+
+    # 4. Loopback URLs and /vsicurl/ CRS names must never trigger outbound GDAL requests.
+    import socket
+    import threading
+
+    connections: list[bytes] = []
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    stop_accept = threading.Event()
+
+    def _accept_loop():
+        listener.settimeout(0.1)
+        while not stop_accept.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                connections.append(conn.recv(256))
+
+    server_thread = threading.Thread(target=_accept_loop, daemon=True)
+    server_thread.start()
+    try:
+        for ssrf_crs in (
+            f"http://127.0.0.1:{port}/crs",
+            f"/vsicurl/http://127.0.0.1:{port}/crs",
+            f"epsg://127.0.0.1:{port}",
+        ):
+            pts_ssrf = _write_geojson(
+                tmp_path / "pts_ssrf.geojson",
+                {
+                    "type": "FeatureCollection",
+                    "crs": _crs_member(ssrf_crs),
+                    "features": [_point(0, 0, v=1), _point(1, 0, v=2), _point(0, 1, v=3)],
+                },
+            )
+            _run_worker(
+                monkeypatch,
+                "raster_tools.interpolate",
+                {
+                    "input_path": str(pts_ssrf),
+                    "output_path": str(tmp_path / "ssrf_interp.tif"),
+                    "field": "v",
+                    "resolution": 0.5,
+                },
+            )
+            assert "could not parse CRS" in capsys.readouterr().err
+
+            mask_ssrf = _write_geojson(
+                tmp_path / "mask_ssrf.geojson",
+                {
+                    "type": "Feature",
+                    "crs": _crs_member(ssrf_crs),
+                    "properties": {},
+                    "geometry": _box(-0.001, -0.001, 0.001, 0.002),
+                },
+            )
+            _run_worker(
+                monkeypatch,
+                "raster_tools.clip_mask",
+                {
+                    "input_path": str(ramp),
+                    "output_path": str(tmp_path / "ssrf_clip.tif"),
+                    "mask_path": str(mask_ssrf),
+                },
+            )
+            assert "could not parse mask CRS" in capsys.readouterr().err
+
+            _run_worker(
+                monkeypatch,
+                "raster_tools.zonal_stats",
+                {
+                    "input_path": str(ramp),
+                    "output_path": str(tmp_path / "ssrf_zonal.geojson"),
+                    "zones_path": str(mask_ssrf),
+                },
+            )
+            assert "could not parse zones CRS" in capsys.readouterr().err
+    finally:
+        stop_accept.set()
+        listener.close()
+        server_thread.join(timeout=2.0)
+    assert connections == []
+
+
+# raster_calc lazy band reads
+
+
+def test_raster_calc_reads_only_referenced_bands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only bands referenced in the expression should be read via DatasetReader.read."""
+    stack = np.stack([np.full((8, 8), float(i * 10), dtype="float32") for i in range(1, 7)])
+    src = _write_raster(tmp_path / "six_band.tif", stack)
+    out = tmp_path / "ndvi.tif"
+
+    read_calls: list[int] = []
+    orig_read = rasterio.io.DatasetReader.read
+
+    def spy_read(self, indexes=None, *args, **kwargs):
+        if Path(self.name) == src:
+            read_calls.append(indexes)
+        return orig_read(self, indexes, *args, **kwargs)
+
+    monkeypatch.setattr(rasterio.io.DatasetReader, "read", spy_read)
+
+    _run_worker(
+        monkeypatch,
+        "raster_tools.raster_calc",
+        {
+            "input_path": str(src),
+            "output_path": str(out),
+            "expression": "(A5 - A2) / (A5 + A2)",
+        },
+    )
+    _result(capsys)
+    assert read_calls == [2, 5]
+    with rasterio.open(out) as ds:
+        expected = (50.0 - 20.0) / (50.0 + 20.0)
+        assert ds.read(1) == pytest.approx(np.full((8, 8), expected, dtype="float32"), rel=1e-5)
+
+
+def test_raster_calc_deduplicates_band1_alias_and_skips_reads_for_constants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`A + A1` reads band 1 once; constant expressions read zero bands."""
+    stack = np.stack([np.full((6, 6), float(i), dtype="float32") for i in range(1, 5)])
+    src = _write_raster(tmp_path / "four_band.tif", stack)
+
+    read_calls: list[int] = []
+    orig_read = rasterio.io.DatasetReader.read
+
+    def spy_read(self, indexes=None, *args, **kwargs):
+        if Path(self.name) == src:
+            read_calls.append(indexes)
+        return orig_read(self, indexes, *args, **kwargs)
+
+    monkeypatch.setattr(rasterio.io.DatasetReader, "read", spy_read)
+
+    out_alias = tmp_path / "alias.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.raster_calc",
+        {"input_path": str(src), "output_path": str(out_alias), "expression": "A + A1"},
+    )
+    _result(capsys)
+    assert read_calls == [1]
+    with rasterio.open(out_alias) as ds:
+        assert ds.read(1) == pytest.approx(np.full((6, 6), 2.0, dtype="float32"))
+
+    read_calls.clear()
+    out_const = tmp_path / "const.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.raster_calc",
+        {"input_path": str(src), "output_path": str(out_const), "expression": "2 ** -1"},
+    )
+    _result(capsys)
+    assert read_calls == []
+    with rasterio.open(out_const) as ds:
+        assert ds.read(1) == pytest.approx(np.full((6, 6), 0.5, dtype="float32"))
+
+
+def test_raster_calc_validates_syntax_bounds_and_alignment_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bad syntax, out-of-range bands, and mismatched B alignment fail without reading bands."""
+    stack = np.stack([np.ones((6, 6), dtype="float32") for _ in range(4)])
+    a = _write_raster(tmp_path / "a.tif", stack, crs="EPSG:3857")
+    b_bad_crs = _write_raster(tmp_path / "b_crs.tif", np.ones((6, 6)), crs="EPSG:4326")
+    b_one_band = _write_raster(tmp_path / "b_one.tif", np.ones((6, 6)), crs="EPSG:3857")
+
+    read_calls: list[tuple[str, object]] = []
+    orig_read = rasterio.io.DatasetReader.read
+
+    def spy_read(self, indexes=None, *args, **kwargs):
+        read_calls.append((self.name, indexes))
+        return orig_read(self, indexes, *args, **kwargs)
+
+    monkeypatch.setattr(rasterio.io.DatasetReader, "read", spy_read)
+
+    # Syntax error fails before any band read.
+    with pytest.raises(SystemExit, match="Failed to evaluate expression"):
+        _run_worker(
+            monkeypatch,
+            "raster_tools.raster_calc",
+            {"input_path": str(a), "output_path": str(tmp_path / "o1.tif"), "expression": "A +"},
+        )
+    assert read_calls == []
+
+    # Out-of-range band on A (A5 and A0) fails with the exact input-raster message before reading.
+    for expr, band_label in (("A1 + A5", "A5"), ("A0 + 1", "A0")):
+        with pytest.raises(
+            SystemExit, match=f"Expression references band {band_label}, which the input"
+        ):
+            _run_worker(
+                monkeypatch,
+                "raster_tools.raster_calc",
+                {"input_path": str(a), "output_path": str(tmp_path / "o2.tif"), "expression": expr},
+            )
+    assert read_calls == []
+
+    # Out-of-range band on B fails without reading B's bands.
+    with pytest.raises(SystemExit, match="Expression references band B2, which Raster B"):
+        _run_worker(
+            monkeypatch,
+            "raster_tools.raster_calc",
+            {
+                "input_path": str(a),
+                "b_path": str(b_one_band),
+                "output_path": str(tmp_path / "o3.tif"),
+                "expression": "A1 + B2",
+            },
+        )
+    assert not any(name == str(b_one_band) for name, _ in read_calls)
+
+    # Mismatched CRS on B is still rejected even if the expression only uses A.
+    with pytest.raises(SystemExit, match="does not match raster A"):
+        _run_worker(
+            monkeypatch,
+            "raster_tools.raster_calc",
+            {
+                "input_path": str(a),
+                "b_path": str(b_bad_crs),
+                "output_path": str(tmp_path / "o4.tif"),
+                "expression": "A1 * 2",
+            },
+        )
+
+
+def test_raster_calc_preserves_short_circuit_for_conditional_band_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unavailable bands in untaken IfExp branches do not fail; taken branches do."""
+    a = _write_raster(tmp_path / "a1.tif", np.full((4, 4), 7.0, dtype="float32"))
+    b = _write_raster(tmp_path / "b1.tif", np.full((4, 4), 3.0, dtype="float32"))
+
+    out_a = tmp_path / "cond_a.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.raster_calc",
+        {"input_path": str(a), "output_path": str(out_a), "expression": "A if True else A2"},
+    )
+    _result(capsys)
+    with rasterio.open(out_a) as ds:
+        assert ds.read(1) == pytest.approx(np.full((4, 4), 7.0, dtype="float32"))
+
+    with pytest.raises(SystemExit, match="Expression references band A2, which the input"):
+        _run_worker(
+            monkeypatch,
+            "raster_tools.raster_calc",
+            {
+                "input_path": str(a),
+                "output_path": str(tmp_path / "cond_a_fail.tif"),
+                "expression": "A if False else A2",
+            },
+        )
+
+    out_b = tmp_path / "cond_b.tif"
+    _run_worker(
+        monkeypatch,
+        "raster_tools.raster_calc",
+        {
+            "input_path": str(a),
+            "b_path": str(b),
+            "output_path": str(out_b),
+            "expression": "A if True else B2",
+        },
+    )
+    _result(capsys)
+    with rasterio.open(out_b) as ds:
+        assert ds.read(1) == pytest.approx(np.full((4, 4), 7.0, dtype="float32"))
+
+    with pytest.raises(SystemExit, match="Expression references band B2, which Raster B"):
+        _run_worker(
+            monkeypatch,
+            "raster_tools.raster_calc",
+            {
+                "input_path": str(a),
+                "b_path": str(b),
+                "output_path": str(tmp_path / "cond_b_fail.tif"),
+                "expression": "A if False else B2",
+            },
+        )

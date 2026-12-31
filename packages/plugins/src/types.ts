@@ -2395,6 +2395,12 @@ export interface GeoLibrePluginAssistantInfo {
   description: string;
 }
 
+/** How a plugin's project state is being applied. */
+export interface GeoLibreApplyStateOptions {
+  /** Only the map style was reloaded; the state is the plugin's own live state. */
+  styleReloaded?: boolean;
+}
+
 export interface GeoLibrePlugin {
   id: string;
   name: string;
@@ -2454,7 +2460,17 @@ export interface GeoLibrePlugin {
     position: GeoLibreMapControlPosition,
   ) => boolean | void;
   getProjectState?: () => unknown;
-  applyProjectState?: (app: GeoLibreAppAPI, state: unknown) => boolean | void;
+  /**
+   * Restore what `getProjectState` returned. `options.styleReloaded` is set when
+   * only the map style was reloaded (a basemap change) and `state` is the
+   * plugin's own live state: draw again what the new style dropped, and leave
+   * anything the state does not carry, such as a running playback, as it is.
+   */
+  applyProjectState?: (
+    app: GeoLibreAppAPI,
+    state: unknown,
+    options?: GeoLibreApplyStateOptions,
+  ) => boolean | void;
   /**
    * Set when the plugin persists its own panel open/collapsed state through
    * getProjectState/applyProjectState.
